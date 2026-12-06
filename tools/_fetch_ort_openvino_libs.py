@@ -10,12 +10,16 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import platform
+import shlex
 import shutil
 import subprocess
 import urllib.request
 import zipfile
 from pathlib import Path
+
+DEFAULT_DOWNLOAD_TIMEOUT = 60
 
 WHEEL_URL = (
     "https://files.pythonhosted.org/packages/50/cf/17ba72de2df0fcba349937d2788f154397bbc2d1a2d67772a97e26f6bc5f/"
@@ -88,12 +92,14 @@ def _make_soname_links(dest: Path) -> None:
     if platform.system().lower() == "windows":
         wsl_dest = _windows_path_as_wsl(dest)
         # Avoid `echo a -> b` which bash treats as redirect and truncates libs!
-        script_lines = ["set -eu", f"cd '{wsl_dest}'"]
+        script_lines = ["set -eu", f"cd {shlex.quote(wsl_dest)}"]
         for real, link in SONAME_LINKS:
+            q_real = shlex.quote(real)
+            q_link = shlex.quote(link)
             script_lines.append(
-                f"if [ -e '{real}' ] || [ -L '{real}' ]; then "
-                f"ln -sfn '{real}' '{link}'; "
-                f"printf 'linked %s to %s\\n' '{link}' '{real}'; fi"
+                f"if [ -e {q_real} ] || [ -L {q_real} ]; then "
+                f"ln -sfn {q_real} {q_link}; "
+                f"printf 'linked %s to %s\\n' {q_link} {q_real}; fi"
             )
         subprocess.run(["wsl", "bash", "-lc", "\n".join(script_lines)], check=True)
         return
@@ -109,7 +115,19 @@ def _make_soname_links(dest: Path) -> None:
         print(f"linked {link} to {real}")
 
 
-def extract(dest: Path, cache_dir: Path) -> list[Path]:
+def _download_file(url: str, dest: Path, timeout: int | float = DEFAULT_DOWNLOAD_TIMEOUT) -> None:
+    temp_dest = dest.with_name(f".{dest.name}.part-{os.getpid()}")
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as src, open(temp_dest, "wb") as dst:
+            shutil.copyfileobj(src, dst, length=1024 * 1024)
+        os.replace(temp_dest, dest)
+    except BaseException:
+        temp_dest.unlink(missing_ok=True)
+        raise
+
+
+def extract(dest: Path, cache_dir: Path, timeout: int | float = DEFAULT_DOWNLOAD_TIMEOUT) -> list[Path]:
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True, exist_ok=True)
@@ -118,7 +136,7 @@ def extract(dest: Path, cache_dir: Path) -> list[Path]:
     if not _valid_wheel(whl):
         whl.unlink(missing_ok=True)
         print(f"downloading {WHEEL_URL}")
-        urllib.request.urlretrieve(WHEEL_URL, whl)
+        _download_file(WHEEL_URL, whl, timeout=timeout)
     if not _valid_wheel(whl):
         whl.unlink(missing_ok=True)
         raise RuntimeError(f"downloaded wheel sha256 mismatch: {whl}")

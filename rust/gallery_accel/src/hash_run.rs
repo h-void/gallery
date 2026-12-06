@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::content_hash::hash_file;
+use crate::content_hash::{hash_file, DEFAULT_HASH_BUFFER_SIZE};
 use crate::db_housekeeping::run_housekeeping_batch;
 use crate::link_index::{is_link_source_file, reindex_scanned_items_links};
 use crate::media_roots::{authorized_media_path, MediaRoots};
@@ -39,29 +39,58 @@ static HISTORY_CURSOR: AtomicI64 = AtomicI64::new(0);
 /// `filters` are complete equality fragments covering the leading index
 /// columns. They are built from string literals in this module only; nothing
 /// from a request or a row ever reaches them.
-fn select_queue_ids(
+const QUEUED_HASH_ROW_COLUMNS: &str =
+    "id, file_path, file_size, file_mtime, st_dev, st_ino, content_hash, hash_status";
+
+struct QueuedHashRow {
+    id: i64,
+    file_path: String,
+    file_size: i64,
+    file_mtime: f64,
+    st_dev: Option<i64>,
+    st_ino: Option<i64>,
+    content_hash: String,
+    hash_status: String,
+}
+
+fn read_queued_hash_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedHashRow> {
+    Ok(QueuedHashRow {
+        id: row.get(0)?,
+        file_path: row.get(1)?,
+        file_size: row.get(2)?,
+        file_mtime: row.get(3)?,
+        st_dev: row.get(4)?,
+        st_ino: row.get(5)?,
+        content_hash: row.get(6)?,
+        hash_status: row.get(7)?,
+    })
+}
+
+fn select_queue_rows(
     conn: &Connection,
     table: &str,
     extra: &str,
     filters: &[&str],
     limit: i64,
-) -> Result<Vec<i64>> {
+) -> Result<Vec<QueuedHashRow>> {
     if limit <= 0 {
         return Ok(Vec::new());
     }
-    let mut ids: Vec<i64> = Vec::new();
+    let mut rows: Vec<QueuedHashRow> = Vec::new();
     for filter in filters {
-        let sql = format!("SELECT id FROM {table} WHERE {filter} {extra} ORDER BY id LIMIT ?1");
+        let sql = format!(
+            "SELECT {QUEUED_HASH_ROW_COLUMNS} FROM {table} WHERE {filter} {extra} ORDER BY id LIMIT ?1"
+        );
         let mut stmt = conn.prepare_cached(&sql)?;
-        ids.extend(
-            stmt.query_map(params![limit], |row| row.get::<_, i64>(0))?
+        rows.extend(
+            stmt.query_map(params![limit], read_queued_hash_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?,
         );
     }
-    ids.sort_unstable();
-    ids.dedup();
-    ids.truncate(limit as usize);
-    Ok(ids)
+    rows.sort_unstable_by_key(|row| row.id);
+    rows.dedup_by_key(|row| row.id);
+    rows.truncate(limit as usize);
+    Ok(rows)
 }
 
 /// Cursor value that starts a sweep from the lowest id.
@@ -73,7 +102,6 @@ const ERROR_CURSOR_START: i64 = i64::MIN;
 const ERROR_BACKOFF_AFTER_FAILURES: u32 = 3;
 const ERROR_BACKOFF_BASE: Duration = Duration::from_secs(30);
 const ERROR_BACKOFF_MAX: Duration = Duration::from_secs(3600);
-
 
 /// Upper bound on the ledger's size.
 ///
@@ -259,50 +287,57 @@ fn error_retry_ledger(conn: &Connection) -> Option<&'static ErrorRetryLedger> {
 /// low ids. The budget is a maximum rather than a quota: a tick whose whole
 /// window is backed off simply does no error work and lets the pending phase
 /// keep the batch.
-fn select_error_ids(
+#[allow(clippy::too_many_arguments)]
+fn select_error_items<T, F>(
     conn: &Connection,
     table: &'static str,
+    columns: &str,
     extra: &str,
     filters: &[&str],
     limit: i64,
     ledger: Option<&'static ErrorRetryLedger>,
-) -> Result<Vec<i64>> {
+    mut map_row: F,
+    id_of: fn(&T) -> i64,
+) -> Result<Vec<T>>
+where
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+{
     if limit <= 0 {
         return Ok(Vec::new());
     }
     let cursor = ledger.map_or(ERROR_CURSOR_START, |ledger| ledger.cursor(table));
-    let mut ids: Vec<i64> = Vec::new();
+    let mut items: Vec<T> = Vec::new();
     // "Exhausted" means every lookup ran out of rows, which is the signal that
     // the sweep has reached the end of the error range and must restart.
     let mut exhausted = true;
     for filter in filters {
         let sql = format!(
-            "SELECT id FROM {table} WHERE {filter} {extra} AND id > ?1 ORDER BY id LIMIT ?2"
+            "SELECT {columns} FROM {table} WHERE {filter} {extra} AND id > ?1 ORDER BY id LIMIT ?2"
         );
         let mut stmt = conn.prepare_cached(&sql)?;
-        let stream: Vec<i64> = stmt
-            .query_map(params![cursor, limit + 1], |row| row.get::<_, i64>(0))?
+        let stream: Vec<T> = stmt
+            .query_map(params![cursor, limit + 1], &mut map_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if stream.len() as i64 > limit {
             exhausted = false;
         }
-        ids.extend(stream);
+        items.extend(stream);
     }
-    ids.sort_unstable();
-    ids.dedup();
-    let has_remaining = ids.len() > limit as usize || !exhausted;
-    ids.truncate(limit as usize);
+    items.sort_unstable_by_key(id_of);
+    items.dedup_by_key(|item| id_of(item));
+    let has_remaining = items.len() > limit as usize || !exhausted;
+    items.truncate(limit as usize);
 
     let selected = match ledger {
-        None => ids,
+        None => items,
         Some(ledger) => {
-            let selected: Vec<i64> = ids
-                .iter()
-                .copied()
-                .filter(|id| !ledger.is_backed_off(table, *id))
+            let last_id = items.last().map(id_of);
+            let selected: Vec<T> = items
+                .into_iter()
+                .filter(|item| !ledger.is_backed_off(table, id_of(item)))
                 .collect();
-            match ids.last() {
-                Some(last) if has_remaining => ledger.advance_cursor(table, *last),
+            match last_id {
+                Some(last) if has_remaining => ledger.advance_cursor(table, last),
                 // The sweep reached the end of the range: restart from the
                 // lowest id so a low-id failure cannot own the phase forever.
                 _ => ledger.advance_cursor(table, ERROR_CURSOR_START),
@@ -313,27 +348,45 @@ fn select_error_ids(
     Ok(selected)
 }
 
-fn stable_file_hash(path: &Path) -> Result<Option<String>> {
-    let before = match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => metadata,
-        _ => return Ok(None),
-    };
-    let digest = hash_file(path, 1024 * 1024)?;
+fn select_error_rows(
+    conn: &Connection,
+    table: &'static str,
+    extra: &str,
+    filters: &[&str],
+    limit: i64,
+    ledger: Option<&'static ErrorRetryLedger>,
+) -> Result<Vec<QueuedHashRow>> {
+    select_error_items(
+        conn,
+        table,
+        QUEUED_HASH_ROW_COLUMNS,
+        extra,
+        filters,
+        limit,
+        ledger,
+        read_queued_hash_row,
+        |row| row.id,
+    )
+}
+
+/// Hash `path` given an already-collected `before` metadata snapshot so each
+/// file pays only two `stat` syscalls (`before` and `after`) instead of four.
+fn stable_file_hash_with_meta(
+    path: &Path,
+    before: &std::fs::Metadata,
+) -> Result<Option<(String, std::fs::Metadata)>> {
+    if !before.is_file() {
+        return Ok(None);
+    }
+    let digest = hash_file(path, DEFAULT_HASH_BUFFER_SIZE)?;
     let after = match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => metadata,
         _ => return Ok(None),
     };
-    if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+    if !file_metadata_matches(before, &after) {
         return Ok(None);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if before.dev() != after.dev() || before.ino() != after.ino() {
-            return Ok(None);
-        }
-    }
-    Ok(Some(digest))
+    Ok(Some((digest, after)))
 }
 
 /// True only when the source is genuinely absent.
@@ -478,10 +531,13 @@ impl ItemHashBatch {
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
             .map_err(|error| anyhow::anyhow!("begin hash result commit: {error}"))?;
         let mut applied = 0usize;
-        for row in &rows {
-            let changed = tx.execute(
-                ITEM_HASH_SUCCESS_UPDATE,
-                params![
+        {
+            // Prepare once per flush (rather than per row via `tx.execute`).
+            // Uses `prepare` instead of `prepare_cached` across flushes so
+            // SQLite's prepare-time authorizer still runs on subsequent flushes.
+            let mut stmt = tx.prepare(ITEM_HASH_SUCCESS_UPDATE)?;
+            for row in &rows {
+                let changed = stmt.execute(params![
                     row.digest,
                     row.id,
                     row.path,
@@ -493,10 +549,10 @@ impl ItemHashBatch {
                     row.st_ino,
                     row.previous_hash,
                     row.previous_status
-                ],
-            )?;
-            if changed == 1 {
-                applied += 1;
+                ])?;
+                if changed == 1 {
+                    applied += 1;
+                }
             }
         }
         tx.commit()?;
@@ -540,7 +596,7 @@ pub fn run_hash_batch_with_budget(
             WHERE mc.scan_candidate_id = scan_candidates.id
               AND mc.status = 'pending'
         )";
-    let mut cand_ids = select_queue_ids(
+    let mut cand_rows = select_queue_rows(
         conn,
         "scan_candidates",
         CANDIDATE_MOVE_GUARD,
@@ -552,8 +608,8 @@ pub fn run_hash_batch_with_budget(
         ],
         limit,
     )?;
-    if (cand_ids.len() as i64) < limit {
-        cand_ids.extend(select_error_ids(
+    if (cand_rows.len() as i64) < limit {
+        cand_rows.extend(select_error_rows(
             conn,
             "scan_candidates",
             CANDIDATE_MOVE_GUARD,
@@ -561,30 +617,14 @@ pub fn run_hash_batch_with_budget(
                 "status='pending' AND hash_status='error'",
                 "status='candidate' AND hash_status='error'",
             ],
-            limit - cand_ids.len() as i64,
+            limit - cand_rows.len() as i64,
             ledger,
         )?);
     }
 
-    for id in cand_ids {
-        let candidate_state: (String, i64, f64, Option<i64>, Option<i64>, String, String) = conn
-            .query_row(
-                "SELECT file_path, file_size, file_mtime, st_dev, st_ino, content_hash, hash_status
-             FROM scan_candidates WHERE id=?",
-                params![id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                },
-            )?;
-        let Ok(path) = authorized_media_path(roots, &candidate_state.0) else {
+    for row in cand_rows {
+        let id = row.id;
+        let Ok(path) = authorized_media_path(roots, &row.file_path) else {
             // Only write when the status actually changes. A candidate whose path
             // stays unauthorized fails on every single tick; without the guard
             // each retry rewrote the same value, appended a WAL frame and bumped
@@ -606,23 +646,22 @@ pub fn run_hash_batch_with_budget(
         // mass-mark rows missing while a mount is flapping.
         let before_meta = std::fs::metadata(&path);
         let source_missing = source_is_missing(&before_meta);
-        let before = before_meta.ok();
-        match stable_file_hash(&path) {
-            Ok(Some(digest)) => {
-                let after = std::fs::metadata(&path).ok();
-                let identity_matches = match (before.as_ref(), after.as_ref()) {
-                    (Some(before), Some(after)) => {
-                        file_metadata_matches(before, after)
-                            && file_matches_snapshot(
-                                before,
-                                candidate_state.1,
-                                candidate_state.2,
-                                candidate_state.3,
-                                candidate_state.4,
-                            )
-                    }
-                    _ => false,
-                };
+        let hash_outcome = match before_meta.as_ref() {
+            Ok(before) => stable_file_hash_with_meta(&path, before),
+            Err(_) => Ok(None),
+        };
+        match hash_outcome {
+            Ok(Some((digest, after))) => {
+                let before = before_meta.as_ref().ok();
+                let identity_matches = before.is_some_and(|before| {
+                    file_matches_snapshot(
+                        before,
+                        row.file_size,
+                        row.file_mtime,
+                        row.st_dev,
+                        row.st_ino,
+                    )
+                });
                 if !identity_matches {
                     // The stored snapshot no longer matches the live file: the file
                     // changed after the scan that recorded the candidate. Refresh the
@@ -631,10 +670,7 @@ pub fn run_hash_batch_with_budget(
                     // every later file until a full rescan happens. A genuinely absent
                     // source is handled by the `Ok(None) | Err(_)` branch below; here
                     // the file is present but its identity drifted.
-                    let Some(live) = after.as_ref().or(before.as_ref()) else {
-                        continue;
-                    };
-                    let (live_size, live_mtime, live_dev, live_ino) = live_snapshot(live);
+                    let (live_size, live_mtime, live_dev, live_ino) = live_snapshot(&after);
                     conn.execute(
                         "UPDATE scan_candidates
                          SET file_size=?, file_mtime=?, st_dev=?, st_ino=?
@@ -646,8 +682,8 @@ pub fn run_hash_batch_with_budget(
                             live_dev,
                             live_ino,
                             id,
-                            candidate_state.0,
-                            candidate_state.5
+                            row.file_path,
+                            row.content_hash
                         ],
                     )?;
                     if let Some(ledger) = ledger {
@@ -665,15 +701,15 @@ pub fn run_hash_batch_with_budget(
                     params![
                         digest,
                         id,
-                        candidate_state.0,
-                        candidate_state.1,
-                        candidate_state.2,
-                        candidate_state.3,
-                        candidate_state.3,
-                        candidate_state.4,
-                        candidate_state.4,
-                        candidate_state.5,
-                        candidate_state.6
+                        row.file_path,
+                        row.file_size,
+                        row.file_mtime,
+                        row.st_dev,
+                        row.st_dev,
+                        row.st_ino,
+                        row.st_ino,
+                        row.content_hash,
+                        row.hash_status
                     ],
                 )?;
                 if changed != 1 {
@@ -686,7 +722,17 @@ pub fn run_hash_batch_with_budget(
                 if let Some(ledger) = ledger {
                     ledger.note_success("scan_candidates", id);
                 }
-                match resolve_scan_candidate_response_with_roots(conn, roots, id) {
+                let proof = crate::scan_candidates_write::VerifiedCandidateProof::from_metadata(
+                    path,
+                    &after,
+                    Some(digest),
+                );
+                match crate::scan_candidates_write::resolve_scan_candidate_response_with_proof(
+                    conn,
+                    roots,
+                    id,
+                    Some(proof),
+                ) {
                     Ok(v) => {
                         if record_resolution(conn, &v, &mut link_items)? {
                             resolved += 1;
@@ -796,43 +842,27 @@ pub fn run_hash_batch_with_budget(
     // writes because their resolution step is not part of this change.
     let mut batch = ItemHashBatch::new();
 
-    let mut item_ids = select_queue_ids(
+    let mut item_rows = select_queue_rows(
         conn,
         "items",
         "AND missing=0",
         &["hash_status='pending'", "hash_status=''"],
         limit,
     )?;
-    if (item_ids.len() as i64) < limit {
-        item_ids.extend(select_error_ids(
+    if (item_rows.len() as i64) < limit {
+        item_rows.extend(select_error_rows(
             conn,
             "items",
             "AND missing=0",
             &["hash_status='error'"],
-            limit - item_ids.len() as i64,
+            limit - item_rows.len() as i64,
             ledger,
         )?);
     }
 
-    for id in item_ids {
-        let item_state: (String, i64, f64, Option<i64>, Option<i64>, String, String) = conn
-            .query_row(
-                "SELECT file_path, file_size, file_mtime, st_dev, st_ino, content_hash, hash_status
-             FROM items WHERE id=?",
-                params![id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                },
-            )?;
-        let Ok(path) = authorized_media_path(roots, &item_state.0) else {
+    for row in item_rows {
+        let id = row.id;
+        let Ok(path) = authorized_media_path(roots, &row.file_path) else {
             conn.execute(
                 "UPDATE items SET hash_status='error'
                  WHERE id=? AND missing=0 AND COALESCE(hash_status,'') <> 'error'",
@@ -845,39 +875,39 @@ pub fn run_hash_batch_with_budget(
         };
         let before_meta = std::fs::metadata(&path);
         let source_missing = source_is_missing(&before_meta);
-        let before = before_meta.ok();
         // The wait threshold is only consulted after a hash completes, so a
         // single slow file would otherwise stretch a batch far past it. Commit
         // what is already buffered before starting a large read.
         if !batch.is_empty()
-            && before.as_ref().map(|meta| meta.len() as i64).unwrap_or(0) >= budget.large_file_bytes
+            && before_meta
+                .as_ref()
+                .map(|meta| meta.len() as i64)
+                .unwrap_or(0)
+                >= budget.large_file_bytes
         {
             items_done += batch.flush(conn)? as i64;
         }
-        match stable_file_hash(&path) {
-            Ok(Some(digest)) => {
-                let after = std::fs::metadata(&path).ok();
-                let identity_matches = match (before.as_ref(), after.as_ref()) {
-                    (Some(before), Some(after)) => {
-                        file_metadata_matches(before, after)
-                            && file_matches_snapshot(
-                                before,
-                                item_state.1,
-                                item_state.2,
-                                item_state.3,
-                                item_state.4,
-                            )
-                    }
-                    _ => false,
-                };
+        let hash_outcome = match before_meta.as_ref() {
+            Ok(before) => stable_file_hash_with_meta(&path, before),
+            Err(_) => Ok(None),
+        };
+        match hash_outcome {
+            Ok(Some((digest, after))) => {
+                let before = before_meta.as_ref().ok();
+                let identity_matches = before.is_some_and(|before| {
+                    file_matches_snapshot(
+                        before,
+                        row.file_size,
+                        row.file_mtime,
+                        row.st_dev,
+                        row.st_ino,
+                    )
+                });
                 if !identity_matches {
                     // Same drift handling as the scan-candidate loop: refresh the
                     // stale snapshot in place so the row is not a perpetual `pending`
                     // head blocking later files. A missing source is handled below.
-                    let Some(live) = after.as_ref().or(before.as_ref()) else {
-                        continue;
-                    };
-                    let (live_size, live_mtime, live_dev, live_ino) = live_snapshot(live);
+                    let (live_size, live_mtime, live_dev, live_ino) = live_snapshot(&after);
                     conn.execute(
                         "UPDATE items
                          SET file_size=?, file_mtime=?, st_dev=?, st_ino=?
@@ -889,8 +919,8 @@ pub fn run_hash_batch_with_budget(
                             live_dev,
                             live_ino,
                             id,
-                            item_state.0,
-                            item_state.5
+                            row.file_path,
+                            row.content_hash
                         ],
                     )?;
                     if let Some(ledger) = ledger {
@@ -898,19 +928,20 @@ pub fn run_hash_batch_with_budget(
                     }
                     continue;
                 }
+                let row_size = row.file_size;
                 batch.push(
                     PendingItemHash {
                         id,
                         digest,
-                        path: item_state.0,
-                        size: item_state.1,
-                        mtime: item_state.2,
-                        st_dev: item_state.3,
-                        st_ino: item_state.4,
-                        previous_hash: item_state.5,
-                        previous_status: item_state.6,
+                        path: row.file_path,
+                        size: row_size,
+                        mtime: row.file_mtime,
+                        st_dev: row.st_dev,
+                        st_ino: row.st_ino,
+                        previous_hash: row.content_hash,
+                        previous_status: row.hash_status,
                     },
-                    item_state.1,
+                    row_size,
                 );
                 if batch.budget_reached(&budget) {
                     items_done += batch.flush(conn)? as i64;
@@ -923,11 +954,14 @@ pub fn run_hash_batch_with_budget(
                 if source_missing {
                     // File is gone: mark the item missing instead of looping on
                     // 'error' forever. The scan/missing pipeline reconciles it.
-                    conn.execute(
+                    let changed = conn.execute(
                         "UPDATE items SET missing=1, missing_at=strftime('%s','now')
                          WHERE id=? AND missing=0",
                         params![id],
                     )?;
+                    if changed > 0 {
+                        crate::artists::invalidate_artists_cache();
+                    }
                     if let Some(ledger) = ledger {
                         ledger.note_success("items", id);
                     }

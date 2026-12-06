@@ -10,6 +10,7 @@ use crate::natural_sort::natural_compare;
 pub(crate) struct CharacterSummaryCharacterRow {
     pub(crate) id: i64,
     pub(crate) name: String,
+    pub(crate) series: Option<String>,
     pub(crate) created_at: f64,
     pub(crate) reference_count: i64,
     pub(crate) current_model_reference_count: i64,
@@ -70,6 +71,12 @@ fn list_character_summary_characters(
     model_file: &str,
 ) -> Result<Vec<CharacterSummaryCharacterRow>> {
     let has_verified = has_verified_column(conn);
+    let has_series = crate::characters::has_characters_series_column(conn);
+    let series_expr = if has_series {
+        "c.series"
+    } else {
+        "NULL AS series"
+    };
     let unverified_expr = if has_verified {
         "COUNT(CASE WHEN cr.id IS NOT NULL AND COALESCE(cr.verified, 1) = 0 THEN 1 END)"
     } else {
@@ -80,6 +87,7 @@ fn list_character_summary_characters(
         SELECT
             c.id,
             c.name,
+            {series_expr},
             c.created_at,
             COUNT(cr.id) AS reference_count,
             COUNT(
@@ -123,6 +131,10 @@ fn list_character_summary_characters(
                 Ok(CharacterSummaryCharacterRow {
                     id: row.get("id")?,
                     name: row.get("name")?,
+                    series: row
+                        .get::<_, Option<String>>("series")?
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
                     created_at: row.get("created_at")?,
                     reference_count: row.get("reference_count")?,
                     current_model_reference_count: row.get("current_model_reference_count")?,

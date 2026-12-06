@@ -325,10 +325,93 @@ pub(crate) fn move_file_no_overwrite(src: &Path, dest: &Path) -> Result<(PathBuf
     }
 }
 
-fn canonical_path_is_within_existing_root(canonical_path: &Path, root: &Path) -> bool {
-    safe_canonicalize(root)
-        .ok()
-        .is_some_and(|root| canonical_path == root || canonical_path.starts_with(root))
+fn has_parent_dir_segment(path: &Path) -> bool {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return true;
+    }
+    normalize_slashes(&path.to_string_lossy())
+        .split('/')
+        .any(|part| part == "..")
+}
+
+fn plain_normalized_path(path: &Path) -> String {
+    let norm = normalize_slashes(&path.to_string_lossy());
+    let plain = norm.strip_prefix("//?/").unwrap_or(&norm);
+    plain.trim_end_matches('/').to_string()
+}
+
+fn path_starts_with_root(path_trimmed: &str, root_trimmed: &str) -> Option<usize> {
+    if path_trimmed.is_empty() || root_trimmed.is_empty() {
+        return None;
+    }
+    let prefix = format!("{root_trimmed}/");
+    let matches = {
+        #[cfg(windows)]
+        {
+            path_trimmed
+                .to_ascii_lowercase()
+                .starts_with(&prefix.to_ascii_lowercase())
+        }
+        #[cfg(not(windows))]
+        {
+            path_trimmed.starts_with(&prefix)
+        }
+    };
+    matches.then_some(prefix.len())
+}
+
+fn has_symlink_between_root_and_path(path: &Path, root: &Path) -> bool {
+    let path_trimmed = plain_normalized_path(path);
+    let root_trimmed = plain_normalized_path(root);
+    let Some(prefix_len) = path_starts_with_root(&path_trimmed, &root_trimmed) else {
+        return false;
+    };
+    let rel = &path_trimmed[prefix_len..];
+    let mut cursor = root.to_path_buf();
+    for segment in rel.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        cursor.push(segment);
+        if std::fs::symlink_metadata(&cursor).is_ok_and(|m| m.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn canonical_path_is_within_existing_root(
+    canonical_path: &Path,
+    raw_recycled: &Path,
+    root: &Path,
+) -> bool {
+    if std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
+    let Ok(canon_root) = safe_canonicalize(root) else {
+        return false;
+    };
+    if canonical_path != canon_root && !canonical_path.starts_with(&canon_root) {
+        return false;
+    }
+    // Check intermediate junctions/symlinks under `root` too: on Windows volumes
+    // where `GetFinalPathNameByHandleW` is unsupported (e.g. ImDisk RamDisk),
+    // `safe_canonicalize` preserves logical directory junctions rather than
+    // resolving them outside the root.
+    !has_symlink_between_root_and_path(raw_recycled, root)
+        && !has_symlink_between_root_and_path(canonical_path, &canon_root)
+}
+
+fn lexical_path_is_within_root(path: &Path, root: &Path) -> bool {
+    let path_trimmed = plain_normalized_path(path);
+    let root_trimmed = plain_normalized_path(root);
+    if path_starts_with_root(&path_trimmed, &root_trimmed).is_none() {
+        return false;
+    }
+    if std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
+    !has_symlink_between_root_and_path(path, root)
 }
 
 pub(crate) fn recycle_source_is_trusted(
@@ -336,46 +419,45 @@ pub(crate) fn recycle_source_is_trusted(
     original: &Path,
     roots: Option<&MediaRoots>,
 ) -> bool {
-    if let Ok(canonical_recycled) = safe_canonicalize(recycled) {
-        if canonical_path_is_within_existing_root(&canonical_recycled, &gallery_recycle_dir()) {
-            return true;
+    if has_parent_dir_segment(recycled) || has_parent_dir_segment(original) {
+        return false;
+    }
+
+    let mut trusted_roots = vec![gallery_recycle_dir()];
+    for (trash, _) in candidate_recycle_targets(original, roots) {
+        if !trusted_roots.iter().any(|existing| existing == &trash) {
+            trusted_roots.push(trash);
         }
-        for (trash, _) in candidate_recycle_targets(original, roots) {
-            if canonical_path_is_within_existing_root(&canonical_recycled, &trash) {
-                return true;
-            }
-        }
-        if let Some(roots) = roots {
-            for root_str in roots.allowed_roots() {
-                let root = PathBuf::from(root_str);
-                for folder in [".gallery_recycle", ".recycle", "#recycle", ".Recycle_bin"] {
-                    if canonical_path_is_within_existing_root(
-                        &canonical_recycled,
-                        &root.join(folder),
-                    ) {
-                        return true;
-                    }
+    }
+    if let Some(roots) = roots {
+        for root_str in roots.allowed_roots() {
+            let root = PathBuf::from(root_str);
+            for folder in [".gallery_recycle", ".recycle", "#recycle", ".Recycle_bin"] {
+                let trash = root.join(folder);
+                if !trusted_roots.iter().any(|existing| existing == &trash) {
+                    trusted_roots.push(trash);
                 }
             }
         }
     }
-    if let (Some(rec_str), Some(orig_str)) = (recycled.to_str(), original.to_str()) {
-        let rec_norm = normalize_slashes(rec_str);
-        let orig_norm = normalize_slashes(orig_str);
-        for marker in [
-            "/.gallery_recycle/",
-            "/.recycle/",
-            "/.Recycle_bin/",
-            "/#recycle/",
-        ] {
-            if let Some((prefix, _)) = rec_norm.split_once(marker) {
-                if orig_norm.starts_with(prefix) {
-                    return true;
-                }
+
+    match std::fs::symlink_metadata(recycled) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return false;
             }
+            let Ok(canonical_recycled) = safe_canonicalize(recycled) else {
+                return false;
+            };
+            trusted_roots.iter().any(|trash| {
+                canonical_path_is_within_existing_root(&canonical_recycled, recycled, trash)
+            })
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => trusted_roots
+            .iter()
+            .any(|trash| lexical_path_is_within_root(recycled, trash)),
+        Err(_) => false,
     }
-    false
 }
 
 pub(crate) fn move_file_exact_no_overwrite(src: &Path, dest: &Path) -> std::io::Result<()> {
@@ -442,19 +524,8 @@ fn authorized_file_path(
 ) -> std::io::Result<AuthorizedFilePath> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::raw::{c_char, c_int, c_uint};
     use std::os::unix::ffi::OsStrExt;
 
-    unsafe extern "C" {
-        fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
-        fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
-        fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: c_uint) -> c_int;
-    }
-
-    const O_CLOEXEC: c_int = 0o2000000;
-    const O_DIRECTORY: c_int = 0o200000;
-    const O_NOFOLLOW: c_int = 0o400000;
-    const O_PATH: c_int = 0o10000000;
     let root = roots
         .allowed_roots()
         .into_iter()
@@ -470,9 +541,9 @@ fn authorized_file_path(
         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     let slash = CString::new("/").unwrap();
     let root_fd = unsafe {
-        open(
+        libc::open(
             slash.as_ptr(),
-            O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW,
+            libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
         )
     };
     if root_fd < 0 {
@@ -491,10 +562,10 @@ fn authorized_file_path(
         let name = CString::new(component.as_bytes())
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
         let next = unsafe {
-            openat(
+            libc::openat(
                 current.as_raw_fd(),
                 name.as_ptr(),
-                O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW,
+                libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
             )
         };
         let next = if next >= 0 {
@@ -502,16 +573,16 @@ fn authorized_file_path(
         } else if create_parent
             && std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound
         {
-            if unsafe { mkdirat(current.as_raw_fd(), name.as_ptr(), 0o755) } != 0
+            if unsafe { libc::mkdirat(current.as_raw_fd(), name.as_ptr(), 0o755) } != 0
                 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists
             {
                 return Err(std::io::Error::last_os_error());
             }
             unsafe {
-                openat(
+                libc::openat(
                     current.as_raw_fd(),
                     name.as_ptr(),
-                    O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW,
+                    libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
                 )
             }
         } else {
@@ -670,19 +741,16 @@ fn same_path_identity(path: &Path, expected: &std::fs::Metadata) -> bool {
 fn open_source_file(path: &Path) -> std::io::Result<std::fs::File> {
     use std::ffi::CString;
     use std::os::fd::FromRawFd;
-    use std::os::raw::{c_char, c_int};
     use std::os::unix::ffi::OsStrExt;
 
-    unsafe extern "C" {
-        fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
-    }
-
-    const O_RDONLY: c_int = 0;
-    const O_CLOEXEC: c_int = 0o2000000;
-    const O_NOFOLLOW: c_int = 0o400000;
     let path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let fd = unsafe { open(path.as_ptr(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW) };
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
     if fd < 0 {
         Err(std::io::Error::last_os_error())
     } else {
@@ -739,7 +807,6 @@ fn retire_source_if_unchanged_linux(
         ) -> c_int;
     }
 
-    const AT_FDCWD: c_int = -100;
     const RENAME_EXCHANGE: c_uint = 2;
     let parent = src
         .parent()
@@ -758,9 +825,9 @@ fn retire_source_if_unchanged_linux(
     let exchange = || {
         if unsafe {
             renameat2(
-                AT_FDCWD,
+                libc::AT_FDCWD,
                 source.as_ptr(),
-                AT_FDCWD,
+                libc::AT_FDCWD,
                 temporary.as_ptr(),
                 RENAME_EXCHANGE,
             )
@@ -1013,11 +1080,21 @@ pub(crate) fn move_into_recycle(
     move_file_no_overwrite(full, &flat)
 }
 
-
 pub fn delete_item_to_recycle(
     conn: &rusqlite::Connection,
     path: &str,
     roots: &MediaRoots,
+) -> Result<Value, (StatusCode, Value)> {
+    let ctx = crate::recycle::RecycleBatchContext::prepare(conn).map_err(internal)?;
+    delete_item_to_recycle_with_ctx(conn, path, roots, &ctx, false)
+}
+
+pub(crate) fn delete_item_to_recycle_with_ctx(
+    conn: &rusqlite::Connection,
+    path: &str,
+    roots: &MediaRoots,
+    ctx: &crate::recycle::RecycleBatchContext,
+    defer_post_hooks: bool,
 ) -> Result<Value, (StatusCode, Value)> {
     let full = resolve_allowed_path(path, roots)
         .map_err(|e| (StatusCode::NOT_FOUND, json!({"error": e.to_string()})))?;
@@ -1037,9 +1114,8 @@ pub fn delete_item_to_recycle(
     };
 
     let original = full.clone();
-    ensure_recycle_schema(conn).map_err(internal)?;
     let (mut item_snapshot, tag_ids, favorite) =
-        capture_item_snapshot(conn, item_id).map_err(internal)?;
+        crate::recycle::capture_item_snapshot_with_ctx(conn, item_id, ctx).map_err(internal)?;
     let (tag_single_refs, non_tag_single_ref_ids) =
         capture_character_ref_snapshot(conn, item_id).map_err(internal)?;
     if let Some(object) = item_snapshot.as_object_mut() {
@@ -1052,43 +1128,45 @@ pub fn delete_item_to_recycle(
         String,
         Option<String>,
     ) = conn
-        .query_row(
+        .prepare_cached(
             "SELECT i.artist_id, i.file_path, i.folder_name, a.path
              FROM items i LEFT JOIN artists a ON a.id = i.artist_id
              WHERE i.id = ?",
-            [item_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
+        .map_err(internal)?
+        .query_row([item_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
         .map_err(internal)?;
 
     // Phase 1: record the delete intent before touching the filesystem. A
     // crash between the file move and the DB commit then leaves a recoverable
     // 'moving' marker (reconciled at next startup) instead of an untracked
     // file in trash that fnOS retention could purge silently.
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO recycle_entries
          (original_item_id, artist_id, original_path, recycled_path, item_snapshot,
           tag_ids_snapshot, tag_single_refs_snapshot, non_tag_single_ref_ids, status)
          VALUES (?,?,?,?,?,?,?,?, 'moving')",
-        rusqlite::params![
-            item_id,
-            artist_id,
-            original_s,
-            "",
-            serde_json::to_string(&item_snapshot).map_err(internal)?,
-            serde_json::to_string(&tag_ids).map_err(internal)?,
-            &tag_single_refs,
-            &non_tag_single_ref_ids,
-        ],
     )
+    .map_err(internal)?
+    .execute(rusqlite::params![
+        item_id,
+        artist_id,
+        original_s,
+        "",
+        serde_json::to_string(&item_snapshot).map_err(internal)?,
+        serde_json::to_string(&tag_ids).map_err(internal)?,
+        &tag_single_refs,
+        &non_tag_single_ref_ids,
+    ])
     .map_err(internal)?;
     let moving_id = conn.last_insert_rowid();
 
     // Phase 2: move the file into recycle storage (dir fsyncs inside). A
     // source-side cleanup warning must reach the result: it means the move
     // succeeded but a placeholder may linger at the source path.
-    let recycle_target = crate::recycle::get_recycle_target_setting(conn);
-    let prefer_system = recycle_target != "app";
+    let prefer_system = ctx.prefer_system;
     let (recycled, move_cleanup_warning) = match move_into_recycle(
         &full,
         Some(roots),
@@ -1136,25 +1214,27 @@ pub fn delete_item_to_recycle(
         log_error!("media: delete of {original_s} completed with cleanup warning: {warning}");
     }
 
-
     // Phase 3: finalize the record and remove the item row atomically.
     let db_result = (|| -> Result<(i64, i64)> {
         conn.execute("BEGIN IMMEDIATE", [])?;
         let tx = (|| -> Result<(i64, i64)> {
-            let changed = conn.execute(
-                "UPDATE recycle_entries SET status='recycled', recycled_path=?, last_error=''
-                 WHERE id=? AND status='moving'",
-                rusqlite::params![recycled_s, moving_id],
-            )?;
+            let changed = conn
+                .prepare_cached(
+                    "UPDATE recycle_entries SET status='recycled', recycled_path=?, last_error=''
+                     WHERE id=? AND status='moving'",
+                )?
+                .execute(rusqlite::params![recycled_s, moving_id])?;
             if changed != 1 {
                 return Err(anyhow!("recycle record changed during delete"));
             }
-            let deleted_refs = conn.execute(
-                "DELETE FROM character_references WHERE item_id=? AND source_type='tag_single'",
-                rusqlite::params![item_id],
-            )? as i64;
-            let deleted_items =
-                conn.execute("DELETE FROM items WHERE id=?", rusqlite::params![item_id])? as i64;
+            let deleted_refs = conn
+                .prepare_cached(
+                    "DELETE FROM character_references WHERE item_id=? AND source_type='tag_single'",
+                )?
+                .execute(rusqlite::params![item_id])? as i64;
+            let deleted_items = conn
+                .prepare_cached("DELETE FROM items WHERE id=?")?
+                .execute(rusqlite::params![item_id])? as i64;
             if deleted_items == 0 {
                 return Err(anyhow!("item disappeared during delete"));
             }
@@ -1189,9 +1269,12 @@ pub fn delete_item_to_recycle(
 
     match db_result {
         Ok((deleted_refs, _)) => {
-            if deleted_refs > 0 {
-                // Best-effort index refresh path (no-op metadata rebuild today).
-                let _ = crate::product_ui::rebuild_character_index(conn);
+            if !defer_post_hooks {
+                crate::artists::invalidate_artists_cache();
+                if deleted_refs > 0 {
+                    // Best-effort index refresh path (no-op metadata rebuild today).
+                    let _ = crate::product_ui::rebuild_character_index(conn);
+                }
             }
             Ok(json!({
                 "ok": true,
@@ -1261,6 +1344,26 @@ pub fn delete_to_recycle(
 }
 
 /// Recycle all items and loose files in an artist's subfolder, then remove the folder.
+fn insert_path_keys(set: &mut HashSet<String>, raw_path: &str, roots: &MediaRoots) {
+    set.insert(normalize_slashes(raw_path));
+    set.insert(path_key(raw_path));
+    if let Ok(mapped) = roots.map_to_real(raw_path) {
+        let mapped_text = mapped.to_string_lossy();
+        set.insert(normalize_slashes(&mapped_text));
+        set.insert(path_key(&mapped_text));
+        if let Ok(canon) = safe_canonicalize(&mapped) {
+            let canon_text = canon.to_string_lossy();
+            set.insert(normalize_slashes(&canon_text));
+            set.insert(path_key(&canon_text));
+        }
+    }
+    if let Ok(canon) = safe_canonicalize(Path::new(raw_path)) {
+        let canon_text = canon.to_string_lossy();
+        set.insert(normalize_slashes(&canon_text));
+        set.insert(path_key(&canon_text));
+    }
+}
+
 pub fn delete_folder_to_recycle(
     conn: &rusqlite::Connection,
     roots: &MediaRoots,
@@ -1309,7 +1412,8 @@ pub fn delete_folder_to_recycle(
     let disk_folder_result =
         crate::scan::resolve_scan_scope(&artist_path, Some(&norm_folder), roots);
 
-    // Look for items in the database under this folder
+    // Look for items in the database under this folder (virtual, real, and any
+    // virtual-root aliases mapping to the same real directory).
     let base_virtual = artist_path
         .replace('\\', "/")
         .trim_end_matches('/')
@@ -1323,8 +1427,29 @@ pub fn delete_folder_to_recycle(
             .trim_end_matches('/')
             .to_string();
         let prefix_real = format!("{base_real}/{norm_folder}/");
-        if prefix_real != prefixes[0] {
+        if !prefixes.contains(&prefix_real) {
             prefixes.push(prefix_real);
+        }
+        for (idx, virt_root) in roots.roots.iter().enumerate() {
+            let virt_norm = normalize_slashes(virt_root)
+                .trim_end_matches('/')
+                .to_string();
+            if virt_norm.is_empty() {
+                continue;
+            }
+            if let Some(real_root) = roots.real_root_at(idx) {
+                let real_norm = normalize_slashes(real_root)
+                    .trim_end_matches('/')
+                    .to_string();
+                if let Some(suffix) = base_real.strip_prefix(&real_norm) {
+                    if suffix.is_empty() || suffix.starts_with('/') {
+                        let alias_prefix = format!("{virt_norm}{suffix}/{norm_folder}/");
+                        if !prefixes.contains(&alias_prefix) {
+                            prefixes.push(alias_prefix);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1337,10 +1462,28 @@ pub fn delete_folder_to_recycle(
     let mut item_paths: Vec<(i64, String)> = Vec::new();
     let mut foreign_item_keys: HashSet<String> = HashSet::new();
     for prefix in &prefixes {
+        let trimmed = prefix.trim_end_matches('/');
+        let slash_prefix = format!("{trimmed}/");
+        let slash_upper = format!("{trimmed}0");
+        let bs_trimmed = trimmed.replace('/', "\\");
+        let bs_prefix = format!("{bs_trimmed}\\");
+        let bs_upper = format!("{bs_trimmed}]");
+        // Cover Windows mixed-separator paths where artist_path uses `/` and
+        // subfolder segments use `\` (e.g. `C:/root\sub\file.jpg`).
+        let (mixed_prefix, mixed_upper) = match trimmed.rfind('/') {
+            Some(pos) => {
+                let head = &trimmed[..pos];
+                let tail = trimmed[pos + 1..].replace('/', "\\");
+                (format!("{head}\\{tail}\\"), format!("{head}\\{tail}]"))
+            }
+            None => (bs_prefix.clone(), bs_upper.clone()),
+        };
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, artist_id, file_path FROM items
-                 WHERE substr(replace(file_path,'\\','/'), 1, length(?)) = ? COLLATE BINARY",
+                 WHERE (file_path >= ?1 AND file_path < ?2)
+                    OR (file_path >= ?3 AND file_path < ?4)
+                    OR (file_path >= ?5 AND file_path < ?6)",
             )
             .map_err(|e| {
                 (
@@ -1349,27 +1492,46 @@ pub fn delete_folder_to_recycle(
                 )
             })?;
         let rows = stmt
-            .query_map(rusqlite::params![prefix, prefix], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Option<i64>>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
+            .query_map(
+                rusqlite::params![
+                    slash_prefix,
+                    slash_upper,
+                    bs_prefix,
+                    bs_upper,
+                    mixed_prefix,
+                    mixed_upper,
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
             .map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({"error": e.to_string()}),
                 )
             })?;
-        for (id, row_artist_id, path) in rows.into_iter().flatten() {
+        for row in rows {
+            let (id, row_artist_id, path) = row.map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": format!("decode folder item row failed: {e}")}),
+                )
+            })?;
+            let norm_path = normalize_slashes(&path);
+            if !norm_path.starts_with(slash_prefix.as_str()) {
+                continue;
+            }
             if row_artist_id == Some(artist_id) {
                 if !item_paths.iter().any(|(existing_id, _)| *existing_id == id) {
                     item_paths.push((id, path));
                 }
             } else {
-                foreign_item_keys.insert(normalize_slashes(&path));
-                foreign_item_keys.insert(path_key(&path));
+                insert_path_keys(&mut foreign_item_keys, &path, roots);
             }
         }
     }
@@ -1383,8 +1545,10 @@ pub fn delete_folder_to_recycle(
     let mut failed: usize = 0;
     // Read once for the whole request: the getter re-runs the recycle schema
     // DDL probe on every call, and the loose-file walk below would otherwise
-    // repeat it per loose file in a large folder.
-    let prefer_system = crate::recycle::get_recycle_target_setting(conn) != "app";
+    // Prepare recycle schema/setting/columns once before iterating items and
+    // loose files instead of repeating DDL/PRAGMA probes per item.
+    let batch_ctx = crate::recycle::RecycleBatchContext::prepare(conn).map_err(internal)?;
+    let prefer_system = batch_ctx.prefer_system;
     // Paths whose item row went to recycle successfully, in the same normalized
     // form the walk below produces. The walk must not touch them: the per-item
     // delete already committed them, and moving them again would leave a second,
@@ -1393,16 +1557,17 @@ pub fn delete_folder_to_recycle(
     // Non-item files that stay put, so the response and the toast can name them
     // instead of only reporting a count.
     let mut failed_paths: Vec<String> = Vec::new();
+    let mut failed_keys: HashSet<String> = HashSet::new();
 
     for (_id, file_path) in &item_paths {
-        match delete_item_to_recycle(conn, file_path, roots) {
+        match delete_item_to_recycle_with_ctx(conn, file_path, roots, &batch_ctx, true) {
             Ok(_) => {
                 recycled_items += 1;
-                handled_paths.insert(normalize_slashes(file_path));
-                handled_paths.insert(path_key(file_path));
+                insert_path_keys(&mut handled_paths, file_path, roots);
             }
             Err((_status, _err)) => {
                 failed += 1;
+                insert_path_keys(&mut failed_keys, file_path, roots);
                 failed_paths.push(file_path.clone());
             }
         }
@@ -1417,6 +1582,7 @@ pub fn delete_folder_to_recycle(
                 if entry.file_type().is_file() {
                     let loose_path = entry.path();
                     let loose_text = loose_path.to_string_lossy();
+                    let loose_norm = normalize_slashes(&loose_text);
                     let loose_key = path_key(&loose_text);
                     // A file this call could not delete as an item — a row
                     // computed as `missing`, or one owned by another artist —
@@ -1424,17 +1590,19 @@ pub fn delete_folder_to_recycle(
                     // of the library with the item row left active and no
                     // recycle record to restore from, so it is left where it is
                     // and reported as a failure.
-                    let was_refused = failed_paths.iter().any(|path| {
-                        normalize_slashes(path) == normalize_slashes(&loose_text)
-                            || path_key(path) == loose_key
-                    });
-                    if handled_paths.contains(&loose_key) || was_refused {
+                    let was_handled =
+                        handled_paths.contains(&loose_norm) || handled_paths.contains(&loose_key);
+                    let was_refused =
+                        failed_keys.contains(&loose_norm) || failed_keys.contains(&loose_key);
+                    if was_handled || was_refused {
                         continue;
                     }
-                    if foreign_item_keys.contains(&normalize_slashes(&loose_text))
+                    if foreign_item_keys.contains(&loose_norm)
                         || foreign_item_keys.contains(&loose_key)
                     {
                         failed += 1;
+                        failed_keys.insert(loose_norm);
+                        failed_keys.insert(loose_key);
                         failed_paths.push(loose_text.to_string());
                         continue;
                     }
@@ -1444,6 +1612,8 @@ pub fn delete_folder_to_recycle(
                         }
                         Err(_e) => {
                             failed += 1;
+                            failed_keys.insert(loose_norm);
+                            failed_keys.insert(loose_key);
                             failed_paths.push(loose_path.to_string_lossy().to_string());
                         }
                     }
@@ -1473,6 +1643,8 @@ pub fn delete_folder_to_recycle(
     };
 
     if recycled_items > 0 {
+        crate::artists::invalidate_artists_cache();
+        crate::db::bump_db_write_generation();
         let _ = crate::product_ui::rebuild_character_index(conn);
         let _ = crate::folder_archive::invalidate_plans_after_item_date_change(
             conn,

@@ -1,12 +1,66 @@
+use std::cell::Cell;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+static DB_WRITE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+const DIRTY_TX: u8 = 1;
+const DIRTY_CONN: u8 = 2;
+
+thread_local! {
+    static SUPPRESS_ITEM_COUNT_INVALIDATION: Cell<u32> = const { Cell::new(0) };
+}
+
+pub(crate) struct ItemCountInvalidationGuard;
+
+impl Drop for ItemCountInvalidationGuard {
+    fn drop(&mut self) {
+        SUPPRESS_ITEM_COUNT_INVALIDATION.with(|depth| {
+            depth.set(depth.get().saturating_sub(1));
+        });
+    }
+}
+
+/// Temporarily suppress `db_write_generation()` invalidation on the current
+/// thread for `items` column writes (such as intrinsic `width`/`height`
+/// persistence) that cannot alter any filtered item count.
+pub(crate) fn suppress_item_count_invalidation() -> ItemCountInvalidationGuard {
+    SUPPRESS_ITEM_COUNT_INVALIDATION.with(|depth| {
+        depth.set(depth.get().saturating_add(1));
+    });
+    ItemCountInvalidationGuard
+}
+
+fn item_count_invalidation_suppressed() -> bool {
+    SUPPRESS_ITEM_COUNT_INVALIDATION.with(|depth| depth.get() > 0)
+}
+
+fn is_item_count_table(table: &str) -> bool {
+    matches!(
+        table,
+        "items" | "artists" | "tags" | "item_tags" | "item_favorites"
+    )
+}
+
+pub fn db_write_generation() -> u64 {
+    {
+        DB_WRITE_GENERATION.load(Ordering::Acquire)
+    }
+}
+
+pub fn bump_db_write_generation() {
+    {
+        DB_WRITE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+}
 
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
-
 use crate::natural_sort::natural_compare;
 
 /// Hard cap for SQLite connection pool size (plan: limit pool).
@@ -27,8 +81,14 @@ pub struct DbPool {
 }
 
 #[derive(Debug)]
+struct PoolEntry {
+    conn: Connection,
+    dirty_flags: Arc<AtomicU8>,
+}
+
+#[derive(Debug)]
 struct PoolState {
-    idle: Vec<Connection>,
+    idle: Vec<PoolEntry>,
     /// Total live connections (idle + checked out). Never exceeds
     /// `config.pool_size`, so a request burst cannot grow the pool without
     /// bound and re-run WAL PRAGMAs per open.
@@ -46,6 +106,7 @@ fn pool_acquire_timeout() -> Duration {
 pub struct PooledConn {
     pool: Arc<DbPool>,
     conn: Option<Connection>,
+    dirty_flags: Arc<AtomicU8>,
 }
 pub fn env_db_path() -> PathBuf {
     if let Ok(path) = env::var("GALLERY_ACCEL_DB_PATH") {
@@ -76,28 +137,29 @@ impl DbPool {
                 .unwrap_or(true);
         let mut conns = Vec::with_capacity(size);
         for _ in 0..size {
-            conns.push(open_db(&db_path, config.read_only)?);
+            let (conn, dirty_flags) = open_db_tracked(&db_path, config.read_only)?;
+            conns.push(PoolEntry { conn, dirty_flags });
         }
         // Writable primary process must ensure schema exists (fail closed).
         if !config.read_only {
-            ensure_product_schema(&conns[0], fresh_database)?;
-            crate::artist_profile_links::ensure_artist_profile_links_schema(&conns[0])?;
-            crate::link_index::ensure_link_schema(&conns[0])?;
-            crate::archive_ops::ensure_archive_password_schema(&conns[0])?;
-            crate::ingest_publish::ensure_ingest_publish_schema(&conns[0])?;
-            crate::netdisk::ensure_netdisk_bridge_schema(&conns[0])?;
-            crate::pawchive::ensure_pawchive_schema(&conns[0])?;
+            ensure_product_schema(&conns[0].conn, fresh_database)?;
+            crate::artist_profile_links::ensure_artist_profile_links_schema(&conns[0].conn)?;
+            crate::link_index::ensure_link_schema(&conns[0].conn)?;
+            crate::archive_ops::ensure_archive_password_schema(&conns[0].conn)?;
+            crate::ingest_publish::ensure_ingest_publish_schema(&conns[0].conn)?;
+            crate::netdisk::ensure_netdisk_bridge_schema(&conns[0].conn)?;
+            crate::pawchive::ensure_pawchive_schema(&conns[0].conn)?;
             // The content-group ledger is read on the read-only path (the panel
             // and the pairing preview), so the tables have to exist before any
             // reader looks for them. The writers self-ensure as well; this is
             // what makes a read of a never-grouped library an empty answer
             // instead of "no such table".
-            crate::pawchive_groups::ensure_content_group_schema(&conns[0])?;
+            crate::pawchive_groups::ensure_content_group_schema(&conns[0].conn)?;
             // A legacy database keeps its old scan_state shape (no stable
             // per-run scan_id) until some scan happens to write it. Migrate
             // at writable startup so health, /api/scan/state, WebSocket
             // polling, and idle workers can read the schema immediately.
-            crate::scan::ensure_scan_state(&conns[0])
+            crate::scan::ensure_scan_state(&conns[0].conn)
                 .context("writable startup scan_state migration failed")?;
             // Statistics have to be collected before the first slow query runs,
             // and refreshed as the library grows. This also covers a fresh
@@ -105,13 +167,39 @@ impl DbPool {
             // the database would grow to full size before its first restart and
             // serve the mis-planned tag search in the meantime. A failure must
             // not block startup: the data stays correct, just slowly queried.
-            if let Err(error) = ensure_query_planner_stats(&conns[0]) {
+            if let Err(error) = ensure_query_planner_stats(&conns[0].conn) {
                 log_error!("query planner statistics bootstrap failed: {error}");
             }
+            conns[0].dirty_flags.store(0, Ordering::Release);
         } else {
             // Read-only: require at least artists table so empty files fail early.
-            require_core_schema(&conns[0])?;
+            require_core_schema(&conns[0].conn)?;
         }
+        Ok(Self {
+            db_path,
+            config: DbConfig {
+                read_only: config.read_only,
+                pool_size: size,
+            },
+            conns: Mutex::new(PoolState {
+                idle: conns,
+                live: size,
+            }),
+            available: Condvar::new(),
+        })
+    }
+
+    /// Open a pool against an already-initialized database without re-running
+    /// startup schema DDL migrations or `ANALYZE`. Fails closed if the core
+    /// schema is absent.
+    pub fn open_existing(db_path: PathBuf, config: DbConfig) -> Result<Self> {
+        let size = config.pool_size.clamp(1, MAX_POOL_SIZE);
+        let mut conns = Vec::with_capacity(size);
+        for _ in 0..size {
+            let (conn, dirty_flags) = open_db_tracked(&db_path, config.read_only)?;
+            conns.push(PoolEntry { conn, dirty_flags });
+        }
+        require_core_schema(&conns[0].conn)?;
         Ok(Self {
             db_path,
             config: DbConfig {
@@ -130,14 +218,20 @@ impl DbPool {
         self.config
     }
 
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
     pub fn get(self: &Arc<Self>) -> Result<PooledConn> {
         let deadline = Instant::now() + pool_acquire_timeout();
         let mut state = self.conns.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(conn) = state.idle.pop() {
+            if let Some(entry) = state.idle.pop() {
+                entry.dirty_flags.store(0, Ordering::Release);
                 return Ok(PooledConn {
                     pool: Arc::clone(self),
-                    conn: Some(conn),
+                    conn: Some(entry.conn),
+                    dirty_flags: entry.dirty_flags,
                 });
             }
             // Pool fully checked out: wait for a return instead of opening an
@@ -164,12 +258,25 @@ impl DbPool {
                 }
                 continue;
             }
-            let conn = open_db(&self.db_path, self.config.read_only)?;
+            // Reserve the slot before dropping the pool mutex so opening the
+            // SQLite handle and running PRAGMAs never blocks other borrowers.
             state.live += 1;
-            return Ok(PooledConn {
-                pool: Arc::clone(self),
-                conn: Some(conn),
-            });
+            drop(state);
+            match open_db_tracked(&self.db_path, self.config.read_only) {
+                Ok((conn, dirty_flags)) => {
+                    return Ok(PooledConn {
+                        pool: Arc::clone(self),
+                        conn: Some(conn),
+                        dirty_flags,
+                    });
+                }
+                Err(error) => {
+                    let mut guard = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.live = guard.live.saturating_sub(1);
+                    self.available.notify_one();
+                    return Err(error);
+                }
+            }
         }
     }
 }
@@ -188,23 +295,33 @@ impl std::ops::Deref for PooledConn {
 impl Drop for PooledConn {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
+            let dirty = self.dirty_flags.swap(0, Ordering::AcqRel);
             // A connection returned mid-transaction would leak its locks and
             // uncommitted state into the next borrower (a failed COMMIT on a
             // call site leaves the transaction open). Roll any open
             // transaction back before re-pooling; if even the rollback fails,
             // discard the connection entirely.
             if !conn.is_autocommit() && conn.execute_batch("ROLLBACK").is_err() {
+                if dirty != 0 {
+                    bump_db_write_generation();
+                }
                 if let Ok(mut state) = self.pool.conns.lock() {
                     state.live = state.live.saturating_sub(1);
                 }
                 self.pool.available.notify_one();
                 return;
             }
+            if dirty != 0 {
+                bump_db_write_generation();
+            }
             if let Ok(mut state) = self.pool.conns.lock() {
                 // Do not grow the idle list beyond configured size; a surplus
                 // connection is closed instead (and stops counting as live).
                 if state.idle.len() < self.pool.config.pool_size {
-                    state.idle.push(conn);
+                    state.idle.push(PoolEntry {
+                        conn,
+                        dirty_flags: Arc::clone(&self.dirty_flags),
+                    });
                 } else {
                     state.live = state.live.saturating_sub(1);
                 }
@@ -214,11 +331,11 @@ impl Drop for PooledConn {
     }
 }
 
-fn open_db(path: &Path, read_only: bool) -> Result<Connection> {
+fn open_db_tracked(path: &Path, read_only: bool) -> Result<(Connection, Arc<AtomicU8>)> {
     if read_only {
-        open_readonly_db(path)
+        Ok((open_readonly_db(path)?, Arc::new(AtomicU8::new(0))))
     } else {
-        open_writable_db(path)
+        open_writable_db_tracked(path)
     }
 }
 
@@ -244,7 +361,7 @@ fn open_readonly_db(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-pub fn open_writable_db(path: &Path) -> Result<Connection> {
+fn open_writable_db_tracked(path: &Path) -> Result<(Connection, Arc<AtomicU8>)> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create data dir {}", parent.display()))?;
@@ -255,7 +372,44 @@ pub fn open_writable_db(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, flags)
         .with_context(|| format!("open read-write sqlite database {}", path.display()))?;
     configure_connection(&conn, false)?;
-    Ok(conn)
+    let dirty_flags = Arc::new(AtomicU8::new(0));
+    install_catalog_write_hooks(&conn, &dirty_flags);
+    Ok((conn, dirty_flags))
+}
+
+pub fn open_writable_db(path: &Path) -> Result<Connection> {
+    open_writable_db_tracked(path).map(|(conn, _)| conn)
+}
+
+fn install_catalog_write_hooks(conn: &Connection, dirty_flags: &Arc<AtomicU8>) {
+    let update_flags = Arc::clone(dirty_flags);
+    conn.update_hook(Some(
+        move |_action: rusqlite::hooks::Action, db: &str, table: &str, _rowid: i64| {
+            if db == "main" && is_item_count_table(table) && !item_count_invalidation_suppressed() {
+                let prev = update_flags.load(Ordering::Relaxed);
+                if (prev & DIRTY_TX) == 0 {
+                    update_flags.store(prev | DIRTY_TX | DIRTY_CONN, Ordering::Release);
+                    bump_db_write_generation();
+                }
+            }
+        },
+    ));
+    let commit_flags = Arc::clone(dirty_flags);
+    conn.commit_hook(Some(move || {
+        let prev = commit_flags.load(Ordering::Acquire);
+        if (prev & DIRTY_TX) != 0 {
+            commit_flags.store(prev & !DIRTY_TX, Ordering::Release);
+            bump_db_write_generation();
+        }
+        false
+    }));
+    let rollback_flags = Arc::clone(dirty_flags);
+    conn.rollback_hook(Some(move || {
+        let prev = rollback_flags.load(Ordering::Acquire);
+        if (prev & DIRTY_TX) != 0 {
+            rollback_flags.store(prev & !DIRTY_TX, Ordering::Release);
+        }
+    }));
 }
 
 fn require_core_schema(conn: &Connection) -> Result<()> {
@@ -275,7 +429,7 @@ fn require_core_schema(conn: &Connection) -> Result<()> {
 }
 
 /// Minimal product schema for pure-Rust first boot (mirrors Python init_db core).
-fn ensure_product_schema(conn: &Connection, create_indexes: bool) -> Result<()> {
+fn ensure_product_schema(conn: &Connection, _create_indexes: bool) -> Result<()> {
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS artists (
@@ -395,6 +549,26 @@ fn ensure_product_schema(conn: &Connection, create_indexes: bool) -> Result<()> 
             item_id INTEGER REFERENCES items(id) ON DELETE SET NULL,
             created_at REAL NOT NULL DEFAULT (strftime('%s','now'))
         );
+        CREATE TABLE IF NOT EXISTS character_recognition_results (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_id INTEGER NOT NULL UNIQUE,
+            character_id INTEGER,
+            status TEXT NOT NULL,
+            top_score REAL,
+            second_score REAL,
+            gap REAL,
+            threshold REAL,
+            reference_count INTEGER NOT NULL DEFAULT 0,
+            checked_at REAL NOT NULL DEFAULT (strftime('%s','now')),
+            error TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS ccip_item_embeddings (
+            content_hash TEXT NOT NULL,
+            model_key TEXT NOT NULL,
+            embedding BLOB NOT NULL,
+            updated_at REAL NOT NULL DEFAULT (strftime('%s','now')),
+            PRIMARY KEY (content_hash, model_key)
+        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS scan_seen (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             scan_id TEXT NOT NULL,
@@ -494,80 +668,175 @@ fn ensure_product_schema(conn: &Connection, create_indexes: bool) -> Result<()> 
         CREATE INDEX IF NOT EXISTS idx_items_active_date
             ON items(date DESC, id DESC)
             WHERE missing = 0;
+        CREATE INDEX IF NOT EXISTS idx_items_artist_active_date
+            ON items(artist_id, date DESC, id DESC)
+            WHERE missing = 0;
+        DROP INDEX IF EXISTS idx_items_artist_active_media;
+        CREATE INDEX IF NOT EXISTS idx_items_artist_active_media_date
+            ON items(artist_id, media_type, is_archive, date DESC, id DESC)
+            WHERE missing = 0;
+        CREATE INDEX IF NOT EXISTS idx_items_artist_active_path
+            ON items(artist_id, file_path, media_type, is_archive)
+            WHERE missing = 0;
+        CREATE INDEX IF NOT EXISTS idx_items_active_media_date
+            ON items(media_type, is_archive, date DESC, id DESC)
+            WHERE missing = 0;
+        DROP INDEX IF EXISTS idx_items_active_archive_date;
+        CREATE INDEX IF NOT EXISTS idx_items_archive_active_date
+            ON items(date DESC, id DESC)
+            WHERE missing = 0 AND (media_type = 'archive' OR is_archive = 1);
+        CREATE INDEX IF NOT EXISTS idx_items_active_scanned
+            ON items(scanned_at DESC, id DESC)
+            WHERE missing = 0;
+        CREATE INDEX IF NOT EXISTS idx_items_active_size
+            ON items(file_size DESC, id DESC)
+            WHERE missing = 0;
+        CREATE INDEX IF NOT EXISTS idx_items_missing_size
+            ON items(file_size, artist_id)
+            WHERE missing = 1;
+        CREATE INDEX IF NOT EXISTS idx_items_active_undated
+            ON items(date DESC, id DESC, artist_id, media_type, is_archive)
+            WHERE missing = 0
+              AND COALESCE(manual_date, '') = ''
+              AND COALESCE(detected_date, '') = ''
+              AND (COALESCE(date, '') = '' OR substr(date, 1, 4) = '0000');
+        CREATE INDEX IF NOT EXISTS idx_items_missing_dimensions
+            ON items(id)
+            WHERE missing = 0 AND media_type IN ('image', 'video') AND (width <= 0 OR height <= 0);
+        CREATE INDEX IF NOT EXISTS idx_tags_name
+            ON tags(name, artist_id);
+        CREATE INDEX IF NOT EXISTS idx_folder_rename_plans_active_log
+            ON folder_rename_plans(id DESC)
+            WHERE execution_log != '[]' OR status = 'manual_review';
+        DROP INDEX IF EXISTS idx_folder_rename_plans_history;
+        CREATE INDEX IF NOT EXISTS idx_folder_rename_plans_history_v2
+            ON folder_rename_plans(
+                MAX(COALESCE(executed_at, 0.0), COALESCE(updated_at, 0.0), COALESCE(created_at, 0.0)) DESC,
+                id DESC
+            )
+            WHERE executed_at IS NOT NULL OR execution_log != '[]';
+        CREATE INDEX IF NOT EXISTS idx_move_history_recent
+            ON move_history(COALESCE(reverted_at, applied_at, created_at) DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_move_history_created
+            ON move_history(created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_move_history_status_created
+            ON move_history(status, created_at DESC, id DESC);
+        DROP INDEX IF EXISTS idx_items_path;
+        DROP INDEX IF EXISTS idx_items_role;
+        DROP INDEX IF EXISTS idx_items_auto_role;
+        DROP INDEX IF EXISTS idx_item_tags_item;
+        DROP INDEX IF EXISTS idx_tags_artist;
+        DROP INDEX IF EXISTS idx_items_artist;
+        DROP INDEX IF EXISTS idx_items_date;
+        DROP INDEX IF EXISTS idx_items_media;
+        CREATE INDEX IF NOT EXISTS idx_items_st_dev_ino
+            ON items(st_dev, st_ino, artist_id)
+            WHERE st_dev IS NOT NULL AND st_ino IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_items_archive ON items(artist_id, is_archive);
+        CREATE INDEX IF NOT EXISTS idx_items_missing ON items(artist_id, missing);
+        CREATE INDEX IF NOT EXISTS idx_items_hash_missing
+            ON items(artist_id, content_hash, missing);
+        CREATE INDEX IF NOT EXISTS idx_items_inode_missing
+            ON items(artist_id, st_dev, st_ino, missing);
+        CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_id);
+        CREATE INDEX IF NOT EXISTS idx_characters_name_nocase
+            ON characters(name COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS idx_character_references_character
+            ON character_references(character_id);
+        CREATE INDEX IF NOT EXISTS idx_character_references_item
+            ON character_references(item_id);
+        CREATE INDEX IF NOT EXISTS idx_character_references_source
+            ON character_references(source_type);
+        CREATE INDEX IF NOT EXISTS idx_character_references_sig
+            ON character_references(verified, item_id, id);
+        CREATE INDEX IF NOT EXISTS idx_character_references_model
+            ON character_references(
+                embedding_model_repo_id,
+                embedding_model_variant,
+                embedding_model_file,
+                embedding_dim
+            );
+        CREATE INDEX IF NOT EXISTS idx_ccip_item_embeddings_key
+            ON ccip_item_embeddings(model_key, content_hash);
+        CREATE INDEX IF NOT EXISTS idx_scan_seen_hash
+            ON scan_seen(scan_id, artist_id, content_hash);
+        CREATE INDEX IF NOT EXISTS idx_scan_candidates_status
+            ON scan_candidates(status, artist_id);
+        CREATE INDEX IF NOT EXISTS idx_scan_candidates_scan_status
+            ON scan_candidates(scan_id, status);
+        CREATE INDEX IF NOT EXISTS idx_scan_candidates_path
+            ON scan_candidates(file_path);
+        CREATE INDEX IF NOT EXISTS idx_scan_candidates_hash
+            ON scan_candidates(artist_id, content_hash, status);
+        CREATE INDEX IF NOT EXISTS idx_scan_candidates_hash_queue
+            ON scan_candidates(status, hash_status, id);
+        CREATE INDEX IF NOT EXISTS idx_move_candidates_status
+            ON move_candidates(status, artist_id);
+        CREATE INDEX IF NOT EXISTS idx_move_candidates_status_created
+            ON move_candidates(status, created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_move_candidates_scan_candidate_status
+            ON move_candidates(scan_candidate_id, status);
+        CREATE INDEX IF NOT EXISTS idx_move_candidates_new_path
+            ON move_candidates(new_path);
+        CREATE INDEX IF NOT EXISTS idx_move_candidates_new_path_status
+            ON move_candidates(new_path, status);
+        CREATE INDEX IF NOT EXISTS idx_move_history_item ON move_history(item_id);
+        CREATE INDEX IF NOT EXISTS idx_move_history_status ON move_history(status);
+        CREATE INDEX IF NOT EXISTS idx_folder_rename_artist_status
+            ON folder_rename_plans(artist_id, status);
         "#,
     )?;
-    if create_indexes {
-        conn.execute_batch(
-            r#"
-            CREATE INDEX IF NOT EXISTS idx_artists_missing ON artists(missing);
-            CREATE INDEX IF NOT EXISTS idx_items_artist ON items(artist_id);
-            CREATE INDEX IF NOT EXISTS idx_items_role ON items(artist_id, manual_role);
-            CREATE INDEX IF NOT EXISTS idx_items_auto_role ON items(artist_id, auto_role);
-            CREATE INDEX IF NOT EXISTS idx_items_date ON items(artist_id, date);
-            CREATE INDEX IF NOT EXISTS idx_items_archive ON items(artist_id, is_archive);
-            CREATE INDEX IF NOT EXISTS idx_items_path ON items(file_path);
-            CREATE INDEX IF NOT EXISTS idx_items_missing ON items(artist_id, missing);
-            CREATE INDEX IF NOT EXISTS idx_items_hash_missing
-                ON items(artist_id, content_hash, missing);
-            CREATE INDEX IF NOT EXISTS idx_items_content_hash_global
-                ON items(content_hash, missing, artist_id, id)
-                WHERE hash_status='done' AND content_hash != '';
-            CREATE INDEX IF NOT EXISTS idx_items_active_date
-                ON items(date DESC, id DESC)
-                WHERE missing = 0;
-            CREATE INDEX IF NOT EXISTS idx_items_inode_missing
-                ON items(artist_id, st_dev, st_ino, missing);
-            CREATE INDEX IF NOT EXISTS idx_items_media
-                ON items(artist_id, media_type, missing);
-            CREATE INDEX IF NOT EXISTS idx_items_hash_queue
-                ON items(missing, hash_status, id);
-            CREATE INDEX IF NOT EXISTS idx_tags_artist ON tags(artist_id);
-            CREATE INDEX IF NOT EXISTS idx_item_tags_item ON item_tags(item_id);
-            CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_id);
-            CREATE INDEX IF NOT EXISTS idx_character_references_character
-                ON character_references(character_id);
-            CREATE INDEX IF NOT EXISTS idx_character_references_item
-                ON character_references(item_id);
-            CREATE INDEX IF NOT EXISTS idx_character_references_source
-                ON character_references(source_type);
-            CREATE INDEX IF NOT EXISTS idx_character_references_model
-                ON character_references(
-                    embedding_model_repo_id,
-                    embedding_model_variant,
-                    embedding_model_file,
-                    embedding_dim
-                );
-            CREATE INDEX IF NOT EXISTS idx_scan_seen_scan_artist
-                ON scan_seen(scan_id, artist_id);
-            CREATE INDEX IF NOT EXISTS idx_scan_seen_hash
-                ON scan_seen(scan_id, artist_id, content_hash);
-            CREATE INDEX IF NOT EXISTS idx_scan_seen_path
-                ON scan_seen(scan_id, file_path);
-            CREATE INDEX IF NOT EXISTS idx_scan_candidates_status
-                ON scan_candidates(status, artist_id);
-            CREATE INDEX IF NOT EXISTS idx_scan_candidates_scan_status
-                ON scan_candidates(scan_id, status);
-            CREATE INDEX IF NOT EXISTS idx_scan_candidates_path
-                ON scan_candidates(file_path);
-            CREATE INDEX IF NOT EXISTS idx_scan_candidates_hash
-                ON scan_candidates(artist_id, content_hash, status);
-            CREATE INDEX IF NOT EXISTS idx_scan_candidates_hash_queue
-                ON scan_candidates(status, hash_status, id);
-            CREATE INDEX IF NOT EXISTS idx_move_candidates_status
-                ON move_candidates(status, artist_id);
-            CREATE INDEX IF NOT EXISTS idx_move_candidates_scan_candidate_status
-                ON move_candidates(scan_candidate_id, status);
-            CREATE INDEX IF NOT EXISTS idx_move_candidates_new_path
-                ON move_candidates(new_path);
-            CREATE INDEX IF NOT EXISTS idx_move_history_item ON move_history(item_id);
-            CREATE INDEX IF NOT EXISTS idx_move_history_status ON move_history(status);
-            CREATE INDEX IF NOT EXISTS idx_folder_rename_artist_status
-                ON folder_rename_plans(artist_id, status);
-            "#,
+    if table_has_column(conn, "artists", "missing")? {
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_artists_missing ON artists(missing)",
+            [],
         )?;
     }
+    ensure_partial_hash_queue_index(conn)?;
     cleanup_legacy_missing_archive_plans(conn)?;
     require_core_schema(conn)?;
+    Ok(())
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let table = sql_ident(table);
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(columns.iter().any(|candidate| candidate == column))
+}
+
+fn ensure_partial_hash_queue_index(conn: &Connection) -> Result<()> {
+    let existing_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_items_hash_queue'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let already_partial = existing_sql.as_deref().is_some_and(|sql| {
+        let lower = sql.to_ascii_lowercase();
+        lower.contains("where") && lower.contains("hash_status = 'pending'")
+    });
+    if already_partial {
+        return Ok(());
+    }
+    if existing_sql.is_some() {
+        conn.execute("DROP INDEX IF EXISTS idx_items_hash_queue", [])?;
+    }
+    // Use an explicit disjunction of non-'done' statuses rather than
+    // `hash_status != 'done'`: SQLite's partial-index implication prover
+    // matches equality predicates against `OR` branches (`hash_status = 'pending'`,
+    // `''`, `'error'`, `'processing'`), whereas `hash_status = 'pending'` does
+    // not prove `hash_status != 'done'` and fell back to a full `SCAN items`.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_items_hash_queue
+         ON items(hash_status, id)
+         WHERE missing = 0
+           AND (hash_status = 'pending' OR hash_status = '' OR hash_status = 'error' OR hash_status = 'processing')",
+        [],
+    )?;
     Ok(())
 }
 
@@ -608,8 +877,12 @@ fn refresh_query_planner_stats(conn: &Connection) -> Result<bool> {
         return Ok(false);
     }
     let started = Instant::now();
-    conn.execute_batch("ANALYZE")
-        .context("refresh query planner statistics failed")?;
+    let _ = conn.pragma_update(None, "analysis_limit", 1000i64);
+    let analyze_res = conn
+        .execute_batch("ANALYZE")
+        .context("refresh query planner statistics failed");
+    let _ = conn.pragma_update(None, "analysis_limit", 0i64);
+    analyze_res?;
     record_analyzed_items(conn, live_items, live_item_tags)?;
     // Only report work that was actually done. A fresh install analyzes an
     // empty database in well under a millisecond, and logging it would create
@@ -641,11 +914,17 @@ fn query_planner_stats_are_current(
     let Some(analyzed_items) = recorded_analyzed_items(conn)? else {
         return Ok(false);
     };
-    // A database written before the tag baseline existed reads as "never
-    // collected" and re-analyzes once, then records both keys.
+    // A database written before the tag baseline or current index-set version
+    // existed reads as "never collected" and re-analyzes once, then records all
+    // baseline keys so new indexes gain sqlite_stat1 entries on upgrade.
     let Some(analyzed_item_tags) = recorded_analyzed_item_tags(conn)? else {
         return Ok(false);
     };
+    if recorded_setting_count(conn, ANALYZED_SCHEMA_VERSION_SETTING)?
+        != Some(CURRENT_STATS_SCHEMA_VERSION)
+    {
+        return Ok(false);
+    }
     Ok(cardinality_is_current(live_items, analyzed_items)
         && cardinality_is_current(live_item_tags, analyzed_item_tags))
 }
@@ -682,6 +961,12 @@ const ANALYZED_ITEMS_SETTING: &str = "query_planner_analyzed_items";
 /// `ANALYZE`. A database written before this key existed simply reads as
 /// "never collected" once, re-analyzes, and records both keys.
 const ANALYZED_ITEM_TAGS_SETTING: &str = "query_planner_analyzed_item_tags";
+
+/// `app_settings.key` tracking the index-schema generation covered by the last
+/// `ANALYZE`, ensuring newly introduced indexes get `sqlite_stat1` statistics
+/// on upgrade without waiting for a 4x library size change.
+const ANALYZED_SCHEMA_VERSION_SETTING: &str = "query_planner_stats_schema_version";
+const CURRENT_STATS_SCHEMA_VERSION: i64 = 3;
 
 /// Bounded-rate gate for the runtime statistics refresh.
 ///
@@ -809,6 +1094,11 @@ fn recorded_setting_count(conn: &Connection, key: &str) -> Result<Option<i64>> {
 fn record_analyzed_items(conn: &Connection, items: i64, item_tags: i64) -> Result<()> {
     record_setting_count(conn, ANALYZED_ITEMS_SETTING, items)?;
     record_setting_count(conn, ANALYZED_ITEM_TAGS_SETTING, item_tags)?;
+    record_setting_count(
+        conn,
+        ANALYZED_SCHEMA_VERSION_SETTING,
+        CURRENT_STATS_SCHEMA_VERSION,
+    )?;
     Ok(())
 }
 
@@ -1077,6 +1367,12 @@ fn configure_connection(conn: &Connection, read_only: bool) -> Result<()> {
     })
     .context("register NATURAL_NOCASE collation")?;
 
+    // Set `busy_timeout` before any PRAGMA that touches the database header or
+    // WAL locks (`journal_mode`, `journal_size_limit`) so concurrent writes or
+    // checkpoints wait up to the configured timeout instead of failing early
+    // with `SQLITE_BUSY` (Error code 5).
+    conn.pragma_update(None, "busy_timeout", busy_timeout as i64)?;
+
     if read_only {
         conn.pragma_update(None, "query_only", "ON")?;
     } else {
@@ -1085,10 +1381,12 @@ fn configure_connection(conn: &Connection, read_only: bool) -> Result<()> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_size_limit", journal_size_limit)?;
     }
-    conn.pragma_update(None, "busy_timeout", busy_timeout as i64)?;
     conn.pragma_update(None, "mmap_size", mmap_size)?;
     conn.pragma_update(None, "cache_size", cache_size)?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
+    // Raise rusqlite's default 16-entry prepared statement cache to avoid
+    // constant eviction across >45 static and dynamic hot-path queries.
+    conn.set_prepared_statement_cache_capacity(256);
     Ok(())
 }
 
@@ -1121,4 +1419,3 @@ fn sqlite_immutable_uri(path: &Path) -> String {
     }
     format!("file:{encoded}?mode=ro&immutable=1")
 }
-

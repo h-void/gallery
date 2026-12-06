@@ -17,29 +17,25 @@ pub(crate) fn operation_folder_rename_history(
     limit: i64,
     artist_names: &HashMap<i64, String>,
 ) -> Result<Vec<Value>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "
         SELECT id, artist_id, source_folder, target_folder, status, executed_at, execution_log, plan_kind
         FROM folder_rename_plans
         WHERE executed_at IS NOT NULL OR execution_log != '[]'
-        ORDER BY COALESCE(executed_at, updated_at, created_at) DESC, id DESC
+        ORDER BY MAX(COALESCE(executed_at, 0.0), COALESCE(updated_at, 0.0), COALESCE(created_at, 0.0)) DESC, id DESC
         LIMIT ?
         ",
     )?;
     let rows = stmt.query_map([limit], |row| {
         Ok((
-            row.get::<_, i64>("id")?,
-            row.get::<_, i64>("artist_id")?,
-            row.get::<_, Option<String>>("source_folder")?
-                .unwrap_or_default(),
-            row.get::<_, Option<String>>("target_folder")?
-                .unwrap_or_default(),
-            row.get::<_, Option<String>>("status")?.unwrap_or_default(),
-            row.get::<_, Option<f64>>("executed_at")?,
-            row.get::<_, Option<String>>("execution_log")?
-                .unwrap_or_default(),
-            row.get::<_, Option<String>>("plan_kind")?
-                .unwrap_or_default(),
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            row.get::<_, Option<f64>>(5)?,
+            row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+            row.get::<_, Option<String>>(7)?.unwrap_or_default(),
         ))
     })?;
     let mut history = Vec::new();

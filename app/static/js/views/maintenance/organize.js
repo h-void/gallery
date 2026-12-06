@@ -3,14 +3,15 @@
 
 import { API } from '../../api.js';
 import { state, isActionBusy, setActionBusy, isCurrentRequestSeq } from '../../store.js';
-import { $, escHtml, formatBytes, formatSize, joinUiMeta, isAbortError, copyText, folderTreeHasPath, buttonIcon } from '../../utils.js';
+import { $, $$, escHtml, formatBytes, formatSize, joinUiMeta, isAbortError, copyText, folderTreeHasPath, buttonIcon, searchableTextMatches } from '../../utils.js';
 import { toast } from '../../logging.js';
 import { t } from '../../i18n.js';
+import { createArtistSelectCombobox } from '../../combobox.js';
 import { loadArtists, selectArtist } from '../../router.js';
 import { applyMode } from '../../events.js';
 import { selectFolder } from '../sidebar.js';
 import { renderDownloadArtistFolder } from './downloads.js';
-import { syncMaintenanceTabBadges } from './index.js';
+import { syncMaintenanceTabBadges, setHtmlIfChanged, invalidateRenderedHtml } from './index.js';
 
 export async function loadArtistFolderMove(options = {}) {
   try {
@@ -191,6 +192,26 @@ export function renderOrganizeScopeArtist() {
   renderOrganizeArtistSelect();
 }
 
+export const organizeArtistCombobox = createArtistSelectCombobox({
+  inputSelector: '#organizeArtistInput',
+  selectSelector: '#organizeArtistSelect',
+  listboxSelector: '#organizeArtistListbox',
+  comboSelector: '#organizeArtistCombo',
+  getArtists: () => state.artists,
+  onPick: val => {
+    if (val) switchOrganizeArtist(val);
+  },
+  idPrefix: 'organize-artist-option-',
+});
+
+export function bindOrganizeArtistCombo() {
+  organizeArtistCombobox.bind();
+}
+
+export function closeOrganizeArtistComboIfOutside(target) {
+  organizeArtistCombobox.closeIfOutside(target);
+}
+
 export function renderOrganizeArtistSelect() {
   const select = $('#organizeArtistSelect');
   const prevBtn = $('#organizeArtistPrevBtn');
@@ -205,8 +226,11 @@ export function renderOrganizeArtistSelect() {
     // `data-i18n-skip`: the option label is the artist name (user data).
     ...artists.map(a => `<option value="${Number(a.id)}"${currentId === Number(a.id) ? ' selected' : ''} data-i18n-skip>${escHtml(a.name || a.path || t('画师 #{id}', {id: a.id}))}</option>`),
   ];
-  select.innerHTML = options.join('');
-  if (currentId != null) select.value = String(currentId);
+  const nextSelectValue = currentId != null ? String(currentId) : '';
+  setHtmlIfChanged(select, options.join(''));
+  if (select.value !== nextSelectValue) select.value = nextSelectValue;
+  organizeArtistCombobox.bind();
+  organizeArtistCombobox.sync();
 
   if (prevBtn) {
     prevBtn.disabled = currentIndex <= 0;
@@ -219,13 +243,23 @@ export function renderOrganizeArtistSelect() {
 export async function switchOrganizeArtist(targetArtistId) {
   const id = Number(targetArtistId);
   if (!id) return;
+  state.archivePlanSearch = '';
+  state.archivePlanFilter = 'all';
+  state.archivePlansExpanded = false;
+  const planSearch = $('#archivePlanSearch');
+  if (planSearch) planSearch.value = '';
+  const beforeSeq = state.maintenanceLoadSeq || 0;
   await selectArtist(id, {history: false, loadItems: false});
-  await Promise.all([
-    loadArtistFolderMove(),
-    loadArchiveWorkbench(),
-  ]);
-  renderArtistFolderMove();
-  renderArchiveWorkbench();
+  // `selectArtist` already refreshes the organize workbench via
+  // `loadMoveWorkbench` when `state.mode === 'moves'`; avoid duplicate loads.
+  if (state.mode !== 'moves' || (state.maintenanceLoadSeq || 0) === beforeSeq) {
+    await Promise.all([
+      loadArtistFolderMove(),
+      loadArchiveWorkbench(),
+    ]);
+    renderArtistFolderMove();
+    renderArchiveWorkbench();
+  }
 }
 
 export async function stepOrganizeArtist(direction) {
@@ -266,13 +300,14 @@ export function renderArtistFolderMove() {
     ? ''
     : String(rootSelect?.value ?? state.artistFolderMovePreview?.target_root_index ?? '');
   if (rootSelect) {
-    rootSelect.innerHTML = state.artistFolderMoveRoots.map(root => (
+    const nextRootsHtml = state.artistFolderMoveRoots.map(root => (
       // Media-root labels are operator data; the `目录 N` fallback is already
       // translated here, so skipping the auto pass keeps both intact.
       `<option value="${Number(root.index)}" data-i18n-skip>${escHtml(root.label || root.path || t('目录 {index}', {index: +root.index + 1}))}</option>`
     )).join('');
+    setHtmlIfChanged(rootSelect, nextRootsHtml);
     if (selectedRoot && state.artistFolderMoveRoots.some(root => String(root.index) === selectedRoot)) {
-      rootSelect.value = selectedRoot;
+      if (rootSelect.value !== selectedRoot) rootSelect.value = selectedRoot;
     }
   }
 
@@ -301,10 +336,13 @@ export function renderArtistFolderMove() {
 
   if (!result) return;
   if (!artist) {
+    invalidateRenderedHtml(result);
     result.textContent = '先选择画师';
   } else if (state.artistFolderMoveError) {
+    invalidateRenderedHtml(result);
     result.textContent = `${t('读取失败：{state}', {state: state.artistFolderMoveError})}`;
   } else if (!preview || Number(preview.artist_id) !== Number(artist.id)) {
+    invalidateRenderedHtml(result);
     result.textContent = '';
   } else {
     const conflicts = Array.isArray(preview.conflicts) ? preview.conflicts : [];
@@ -316,14 +354,14 @@ export function renderArtistFolderMove() {
       ? `<div class="move-warning">${escHtml(conflictPaths.join('；'))}${conflicts.length > 2 ? ` ${t('等 {count} 处', {count: conflicts.length})}` : ''}</div>`
       : '';
     // P6: 来源与去向并排展示，容量随 P1 的 formatSize。
-    result.innerHTML = `
+    setHtmlIfChanged(result, `
       <strong>${escHtml(status)}</strong>
       <div class="artist-folder-move-paths">
         <div><span>${t('来源')}</span><code title="${escHtml(preview.source || '')}">${escHtml(preview.source || '')}</code></div>
         <div><span>${t('去向')}</span><code title="${escHtml(preview.target || '')}">${escHtml(preview.target || '')}</code></div>
       </div>
       <span>${joinUiMeta([t('{count} 个文件', {count: Number(preview.item_count || 0)}), preview.total_size != null ? formatSize(preview.total_size) : t('容量未上报')])}</span>
-      ${conflictNote}`;
+      ${conflictNote}`);
   }
 }
 
@@ -403,7 +441,7 @@ function archiveProfileById(profileId, settings = archiveSettingsPayload()) {
 }
 
 function cloneArchiveSettings(settings = archiveSettingsPayload()) {
-  return JSON.parse(JSON.stringify(settings || {}));
+  return structuredClone(settings || {});
 }
 
 // The rule editor holds a user draft between saves: a re-render (the debounced
@@ -552,17 +590,19 @@ export async function previewArchivePlans(options = {}) {
 export async function applyArchiveTemplate() {
   const artistId = archiveCurrentArtistId();
   if (!artistId || isActionBusy('archive-apply')) return;
+  const profileId = archiveSelectedProfileId();
   setActionBusy('archive-apply', '', true);
   try {
     await persistArchiveSettings(artistId);
     const result = await API.postJson('/api/folder-renames/apply-template', {
       artist_id: artistId,
-      profile_id: archiveSelectedProfileId(),
+      profile_id: profileId,
     }, {timeoutMs: 120000});
-    state.archivePreview = result.preview || result;
-    await loadArchiveWorkbench({keepRun: true});
     const updated = Number(result.updated || result.applied || 0);
     toast(updated ? `${t('已更新 {updated} 个整理项', {updated: updated})}` : '没有可更新的整理项', updated ? 'success' : 'info');
+    if (archiveCurrentArtistId() !== artistId) return;
+    state.archivePreview = result.preview || result;
+    await loadArchiveWorkbench({keepRun: true});
   } catch (e) {
     toast('更新整理项失败：' + (e.message || e), 'error');
   } finally {
@@ -697,6 +737,16 @@ export async function loadArchiveWorkbench(options = {}) {
 
 export const ARCHIVE_PLANS_FOLD_THRESHOLD = 5;
 
+function archivePlanNeedsAttention(plan) {
+  return ['needs_date', 'date_conflict', 'needs_tags', 'inconsistent_tags', 'manual_review', 'blocked', 'error'].includes(plan?.status);
+}
+
+export function setArchivePlanFilter(filter) {
+  state.archivePlanFilter = ['ready', 'attention', 'confirmed'].includes(filter) ? filter : 'all';
+  state.archivePlansExpanded = false;
+  renderArchiveWorkbench();
+}
+
 export function toggleArchivePlansFold() {
   state.archivePlansExpanded = !state.archivePlansExpanded;
   renderArchiveWorkbench();
@@ -737,7 +787,11 @@ export function renderArchiveWorkbench() {
     ruleStatus.textContent = '选择画师后编辑 Default 命名规则';
     planSummary.textContent = '选择画师后读取整理项';
     previewSummary.textContent = '';
-    planList.innerHTML = '<div class="move-empty small">选择画师后管理待整理的文件夹</div>';
+    setHtmlIfChanged(planList, '<div class="move-empty small">选择画师后管理待整理的文件夹</div>');
+    const toolsWrap = $('#archivePlanTools');
+    if (toolsWrap) toolsWrap.hidden = true;
+    const foldWrapEmpty = $('#archivePlansFoldWrap');
+    if (foldWrapEmpty) foldWrapEmpty.hidden = true;
     return;
   }
 
@@ -830,26 +884,81 @@ export function renderArchiveWorkbench() {
     }
   }
 
+  const toolsWrap = $('#archivePlanTools');
+  const searchInput = $('#archivePlanSearch');
+  const planQuery = String(searchInput?.value ?? state.archivePlanSearch ?? '').trim();
+  const planFilter = ['ready', 'attention', 'confirmed'].includes(state.archivePlanFilter)
+    ? state.archivePlanFilter
+    : 'all';
+  if (toolsWrap) {
+    toolsWrap.hidden = plans.length <= ARCHIVE_PLANS_FOLD_THRESHOLD && !planQuery && planFilter === 'all';
+  }
+
+  const searchedPlans = planQuery
+    ? plans.filter(plan => searchableTextMatches(
+        planQuery,
+        plan.source_folder,
+        plan.target_folder,
+        ...(Array.isArray(plan.target_folders) ? plan.target_folders : []),
+        archiveStatusLabel(plan.status),
+      ))
+    : plans;
+
+  const filterCounts = {
+    all: searchedPlans.length,
+    ready: searchedPlans.filter(plan => plan.status === 'ready').length,
+    attention: searchedPlans.filter(archivePlanNeedsAttention).length,
+    confirmed: searchedPlans.filter(plan => plan.status === 'confirmed').length,
+  };
+  const countAllEl = $('#archivePlanCountAll');
+  if (countAllEl) countAllEl.textContent = filterCounts.all ? `（${filterCounts.all}）` : '';
+  const countReadyEl = $('#archivePlanCountReady');
+  if (countReadyEl) countReadyEl.textContent = filterCounts.ready ? `（${filterCounts.ready}）` : '';
+  const countAttnEl = $('#archivePlanCountAttention');
+  if (countAttnEl) countAttnEl.textContent = filterCounts.attention ? `（${filterCounts.attention}）` : '';
+  const countConfEl = $('#archivePlanCountConfirmed');
+  if (countConfEl) countConfEl.textContent = filterCounts.confirmed ? `（${filterCounts.confirmed}）` : '';
+  if (typeof $$ === 'function') {
+    const btns = $$('#archivePlanFilterTags [data-archive-plan-filter]');
+    if (btns) {
+      btns.forEach(btn => {
+        const active = btn.dataset.archivePlanFilter === planFilter;
+        btn.classList.toggle('active', active);
+        btn.setAttribute?.('aria-pressed', active ? 'true' : 'false');
+      });
+    }
+  }
+
+  let filteredPlans = searchedPlans;
+  if (planFilter === 'ready') filteredPlans = searchedPlans.filter(plan => plan.status === 'ready');
+  else if (planFilter === 'attention') filteredPlans = searchedPlans.filter(archivePlanNeedsAttention);
+  else if (planFilter === 'confirmed') filteredPlans = searchedPlans.filter(plan => plan.status === 'confirmed');
+
   const foldWrap = $('#archivePlansFoldWrap');
   const foldBtn = $('#archivePlansFoldBtn');
 
-  const shouldFold = plans.length > ARCHIVE_PLANS_FOLD_THRESHOLD;
+  const shouldFold = !planQuery && planFilter === 'all' && filteredPlans.length > ARCHIVE_PLANS_FOLD_THRESHOLD;
   const isExpanded = Boolean(state.archivePlansExpanded);
   const visiblePlans = (shouldFold && !isExpanded)
-    ? plans.slice(0, ARCHIVE_PLANS_FOLD_THRESHOLD)
-    : plans;
+    ? filteredPlans.slice(0, ARCHIVE_PLANS_FOLD_THRESHOLD)
+    : filteredPlans;
 
   if (foldWrap && foldBtn) {
     if (shouldFold) {
       foldWrap.hidden = false;
-      const hiddenCount = plans.length - ARCHIVE_PLANS_FOLD_THRESHOLD;
+      const hiddenCount = filteredPlans.length - ARCHIVE_PLANS_FOLD_THRESHOLD;
+      foldBtn.setAttribute?.('aria-expanded', isExpanded ? 'true' : 'false');
       foldBtn.textContent = isExpanded ? '收起' : `${t('展开剩余 {hiddenCount} 项', {hiddenCount: hiddenCount})}`;
     } else {
       foldWrap.hidden = true;
     }
   }
 
-  planList.innerHTML = visiblePlans.length ? visiblePlans.map(plan => {
+  const emptyMessage = plans.length && !filteredPlans.length
+    ? '<div class="move-empty small">没有匹配的整理项</div>'
+    : '<div class="move-empty small">暂无待整理的文件夹</div>';
+
+  setHtmlIfChanged(planList, visiblePlans.length ? visiblePlans.map(plan => {
     const planId = Number(plan.id);
     const locked = plan.status === 'executed';
     const isSplit = plan.plan_kind === 'split_by_tag';
@@ -908,7 +1017,7 @@ export function renderArchiveWorkbench() {
           </div>
         </div>
       </div>`;
-  }).join('') : '<div class="move-empty small">暂无待整理的文件夹</div>';
+  }).join('') : emptyMessage);
 }
 
 export async function jumpToArchivePlanFolder(planId) {
@@ -946,7 +1055,7 @@ export async function jumpToArchivePlanFolder(planId) {
   const exists = folderTreeHasPath(folders, targetFolder);
   if (exists) {
     state.returnToView = 'organize';
-    applyMode('browse');
+    applyMode('browse', {skipLoad: true});
     await selectArtist(aid, {loadItems: false});
     selectFolder(targetFolder);
   } else {
@@ -1055,7 +1164,9 @@ export async function executeArchivePlans(dryRun) {
     if (!dryRun && isDirty) {
       try {
         await persistArchiveSettings(artistId);
-        syncArchiveRuleDirtyState();
+        if (archiveCurrentArtistId() === artistId) {
+          syncArchiveRuleDirtyState();
+        }
       } catch (saveErr) {
         toast('保存整理规则失败，已中止整理：' + (saveErr.message || saveErr), 'error');
         return;
@@ -1073,8 +1184,6 @@ export async function executeArchivePlans(dryRun) {
       }
     }
     const result = await API.postJson('/api/folder-renames/execute', {artist_id: artistId, dry_run: Boolean(dryRun)}, {timeoutMs: 600000});
-    state.archiveRun = {dry_run: Boolean(dryRun), results: result.results || [], execution: result};
-    await loadArchiveWorkbench({keepRun: true});
     const rows = result.results || [];
     const successful = rows.filter(row => row.status === (dryRun ? 'dry_run' : 'executed')).length;
     const failed = rows.filter(row => row.status === 'error').length;
@@ -1094,6 +1203,9 @@ export async function executeArchivePlans(dryRun) {
     } else {
       toast(dryRun ? `${t('检查完成：{successful} 个整理项可执行', {successful: successful})}` : `${t('整理完成：{successful} 个整理项', {successful: successful})}`, successful ? 'success' : 'info');
     }
+    if (archiveCurrentArtistId() !== artistId) return;
+    state.archiveRun = {dry_run: Boolean(dryRun), results: result.results || [], execution: result};
+    await loadArchiveWorkbench({keepRun: true});
   } catch (e) {
     toast((dryRun ? '执行检查失败：' : '整理操作失败：') + (e.message || e), 'error');
   } finally {

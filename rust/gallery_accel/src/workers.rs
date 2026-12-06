@@ -19,9 +19,33 @@ pub struct WorkerStatus {
     /// never kill the background loops: recover and keep recording, but keep
     /// health degraded until restart.
     poisoned: Arc<AtomicBool>,
+    /// Single-flight gate shared between scheduled backups and `POST /api/backup`.
+    backup_in_flight: Arc<AtomicBool>,
+}
+
+/// Releases the shared database-backup single-flight lock on drop.
+pub struct BackupFlightGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for BackupFlightGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
 }
 
 impl WorkerStatus {
+    /// Claim the single-flight database backup slot. Returns `None` when a
+    /// manual or scheduled backup is already in flight.
+    pub fn try_claim_backup(&self) -> Option<BackupFlightGuard> {
+        self.backup_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| BackupFlightGuard {
+                flag: Arc::clone(&self.backup_in_flight),
+            })
+    }
+
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Value>> {
         match self.inner.lock() {
             Ok(guard) => guard,
@@ -96,8 +120,38 @@ fn enabled_env(name: &str) -> bool {
     )
 }
 
-fn run_backup(pool: &Arc<DbPool>) -> Result<Value> {
-    let conn = pool.get()?;
+enum WorkerConn {
+    Pooled(crate::db::PooledConn),
+    Dedicated(rusqlite::Connection),
+}
+
+impl std::ops::Deref for WorkerConn {
+    type Target = rusqlite::Connection;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            WorkerConn::Pooled(conn) => conn,
+            WorkerConn::Dedicated(conn) => conn,
+        }
+    }
+}
+
+/// Long-running background ticks (scan, hash, backup, Pawchive import) use a
+/// dedicated writable connection so multi-minute tasks never starve the 6-slot
+/// HTTP `DbPool`. In-memory or read-only pools fall back to `pool.get()`.
+fn open_worker_conn(pool: &Arc<DbPool>) -> Result<WorkerConn> {
+    let path = pool.db_path();
+    if !pool.config().read_only && path != std::path::Path::new(":memory:") {
+        return crate::db::open_writable_db(path).map(WorkerConn::Dedicated);
+    }
+    pool.get().map(WorkerConn::Pooled)
+}
+
+fn run_backup(pool: &Arc<DbPool>, status: &WorkerStatus) -> Result<Value> {
+    let Some(_guard) = status.try_claim_backup() else {
+        return Ok(json!({"ok": true, "skipped": "backup_active"}));
+    };
+    let conn = open_worker_conn(pool)?;
     let backup = create_db_backup(&conn)?;
     Ok(json!({"ok": true, "backup": backup}))
 }
@@ -215,7 +269,7 @@ fn spawn_pawchive_import_loop(
             let roots = roots.clone();
             let scan = Arc::clone(&scan);
             let result = tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
-                let conn = pool.get()?;
+                let conn = open_worker_conn(&pool)?;
                 let mut imported = 0;
                 for post in crate::pawchive_import::pending_posts(&conn)? {
                     if scan.is_shutting_down() {
@@ -256,16 +310,19 @@ fn spawn_pawchive_loop(
             if scan.is_shutting_down() {
                 break;
             }
-            let due = {
-                let conn = match pool.get() {
+            let check_pool = Arc::clone(&pool);
+            let due = tokio::task::spawn_blocking(move || {
+                let conn = match check_pool.get() {
                     Ok(conn) => conn,
-                    Err(_) => continue,
+                    Err(_) => return false,
                 };
                 match get_pawchive_settings(&conn) {
                     Ok(settings) => settings.enabled && pawchive_round_due(settings.interval_hours),
                     Err(_) => false,
                 }
-            };
+            })
+            .await
+            .unwrap_or(false);
             if scan.is_shutting_down() {
                 break;
             }
@@ -313,7 +370,7 @@ fn spawn_scan_loop(
                     let gate = stats_gate.clone();
                     tokio::task::spawn_blocking(move || -> Result<Value> {
                         let _slot = guard;
-                        let conn = pool.get()?;
+                        let conn = open_worker_conn(&pool)?;
                         let result = run_full_library_scan_claimed(&conn, &roots, &scan);
                         // A scan is the main way a library grows, so this is the
                         // trigger that closes the "fresh install imports 750k
@@ -369,7 +426,7 @@ fn spawn_startup_scan(
         };
         let result = tokio::task::spawn_blocking(move || -> Result<Value> {
             let _slot = guard;
-            let conn = pool.get()?;
+            let conn = open_worker_conn(&pool)?;
             let result = run_full_library_scan_claimed(&conn, &roots, &scan);
             stats_gate.refresh_after_work(&conn);
             result
@@ -421,7 +478,7 @@ fn spawn_hash_loop(
                     let gate = stats_gate.clone();
                     tokio::task::spawn_blocking(move || -> Result<Value> {
                         let _slot = guard;
-                        let conn = pool.get()?;
+                        let conn = open_worker_conn(&pool)?;
                         let result = run_hash_batch_with_roots(&conn, &roots, batch_size);
                         // Candidates that the scan discovered are only promoted
                         // into `items` here, so the hash loop is the other half
@@ -472,7 +529,8 @@ fn spawn_backup_loop(
                 return;
             }
             let pool = pool.clone();
-            let result = tokio::task::spawn_blocking(move || run_backup(&pool))
+            let backup_status = status.clone();
+            let result = tokio::task::spawn_blocking(move || run_backup(&pool, &backup_status))
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|result| result);
@@ -492,7 +550,8 @@ fn spawn_backup_loop(
                 break;
             }
             let pool = pool.clone();
-            let result = tokio::task::spawn_blocking(move || run_backup(&pool))
+            let backup_status = status.clone();
+            let result = tokio::task::spawn_blocking(move || run_backup(&pool, &backup_status))
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|result| result);

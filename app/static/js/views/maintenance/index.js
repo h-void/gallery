@@ -5,12 +5,12 @@ import { API } from '../../api.js';
 import { state, nextRequestSeq, isCurrentRequestSeq } from '../../store.js';
 import { $, $$ } from '../../utils.js';
 import { toast, logUiAction } from '../../logging.js';
-import { loadHealthSummary, loadHashStatus, loadFolderRenameAutoStatus, loadErrorArtistsSummary, loadMlRuntime, loadDimensionBackfillStatus, renderHealthSummary, renderHashStatus, renderFolderRenameAutoStatus, renderMlRuntime, renderOverviewActions, renderDimensionBackfillStatus } from './overview.js';
+import { loadHealthSummary, loadHashStatus, deriveHashStatusFromHealth, loadFolderRenameAutoStatus, loadErrorArtistsSummary, loadMlRuntime, loadDimensionBackfillStatus, stopDimensionBackfillPolling, renderHealthSummary, renderHashStatus, renderFolderRenameAutoStatus, renderMlRuntime, renderOverviewActions, renderDimensionBackfillStatus } from './overview.js';
 import { renderMovePathSummary, renderMoveCandidates, renderMoveCandidateGroups, renderMoveHistory } from './paths.js';
-import { loadArtistFolderMove, loadArchiveWorkbench, renderArtistFolderMove, renderArchiveWorkbench, archiveCurrentArtistId } from './organize.js';
-import { loadCharacterLibrary, characterImportJobBusy, renderCharacterLibrary, stopCharacterImportPolling } from './characters.js';
+import { loadArtistFolderMove, loadArchiveWorkbench, renderArtistFolderMove, renderArchiveWorkbench, renderOrganizeScopeArtist, archiveCurrentArtistId } from './organize.js';
+import { loadCharacterLibrary, characterImportJobBusy, renderCharacterLibrary, renderCharacterClusterPanel, stopCharacterImportPolling } from './characters.js';
 import { loadDownloadsPanel, renderDownloadsPanel, stopDownloadSyncPolling, openDownloadAllWorks } from './downloads.js';
-import { loadNetdiskPanel, renderNetdiskPanel } from './netdisk.js';
+import { loadNetdiskPanel, renderNetdiskPanel, bindNetdiskDispatchArtistCombo } from './netdisk.js';
 import { loadOperationLog, loadRecycleBin, renderOperationLog, renderRecycleBin } from './records.js';
 import { syncBrowseUrl } from '../../router.js';
 
@@ -22,6 +22,210 @@ let maintenanceAutoRefreshInFlight = false;
 let activeMaintenanceController = null;
 let activeMaintenanceRequest = null;
 let maintenanceConsecutiveRefreshFailures = 0;
+let pendingInnerScrollRestoreFrame = 0;
+
+// Fast HTML equality cache for maintenance renderers so 10s/60s auto-refresh
+// skips no-op `innerHTML` teardown when rendered markup has not changed.
+const lastRenderedHtml = new WeakMap();
+
+export function invalidateRenderedHtml(el) {
+  if (el) lastRenderedHtml.delete(el);
+}
+
+export function setHtmlIfChanged(el, html) {
+  if (!el) return false;
+  const next = String(html ?? '');
+  if (lastRenderedHtml.has(el) && lastRenderedHtml.get(el) === next) {
+    // Detect external DOM clearing (`el.innerHTML = ''` or `replaceChildren()`)
+    // without serializing DOM in browsers (`firstChild` is O(1)).
+    const externallyCleared = next !== '' && (
+      'firstChild' in el ? !el.firstChild : !el.innerHTML
+    );
+    if (!externallyCleared) return false;
+  }
+  el.innerHTML = next;
+  lastRenderedHtml.set(el, next);
+  return true;
+}
+
+const MAINTENANCE_INNER_SCROLLPORTS = [
+  '.download-subscription-list',
+  '.download-works-list',
+  '.archive-plan-list',
+  '.netdisk-job-list',
+  '.character-cluster-list',
+  '.move-group-list',
+  '.move-list',
+  '.operation-history-list',
+  '.operation-error-list',
+  '#characterList',
+  '#characterReferenceList',
+  '.recycle-bin-list',
+];
+
+const MAINTENANCE_FOCUS_ATTRS = [
+  'data-character-select',
+  'data-download-subscription-mode',
+  'data-download-subscription-toggle',
+  'data-download-day',
+  'data-cluster-name',
+  'data-cluster-series',
+  'data-cluster-verdict',
+  'data-cluster-multi',
+  'data-archive-plan-id',
+  'data-recycle-id',
+  'data-recent-errors-jump',
+  'data-maintenance-view',
+];
+
+function cancelPendingInnerScrollRestore() {
+  if (pendingInnerScrollRestoreFrame && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(pendingInnerScrollRestoreFrame);
+  }
+  pendingInnerScrollRestoreFrame = 0;
+}
+
+function collectMaintenanceDetails() {
+  const seen = new Set();
+  const list = [];
+  const pushAll = nodes => {
+    for (const el of nodes || []) {
+      if (!el || seen.has(el)) continue;
+      // Subscription calendars manage their own persisted open state.
+      if (el.classList?.contains?.('download-subscription-calendar-details')) continue;
+      seen.add(el);
+      list.push(el);
+    }
+  };
+  pushAll($$('#movePanel details'));
+  pushAll($$('.health-detail'));
+  pushAll($$('.error-lines'));
+  return list;
+}
+
+function maintenanceDetailsKey(el, index) {
+  if (el.id) return `id:${el.id}`;
+  const planHost = el.closest?.('[data-archive-plan-id]');
+  if (planHost?.dataset?.archivePlanId) {
+    return `plan:${planHost.dataset.archivePlanId}:${el.className || ''}`;
+  }
+  if (el.classList?.contains?.('health-detail')) {
+    const card = el.closest?.('.status-card');
+    const heading = card?.querySelector?.('b')?.textContent?.trim() || '';
+    return heading ? `health-detail:${heading}` : `health-detail:#${index}`;
+  }
+  if (el.classList?.contains?.('error-lines')) {
+    return `error-lines:#${index}`;
+  }
+  return `details:${el.className || ''}:#${index}`;
+}
+
+function focusSelectorForElement(el) {
+  if (!el || el === document.body || el === document.documentElement) return null;
+  if (el.id) return `#${String(el.id).replace(/([^A-Za-z0-9_-])/g, '\\$1')}`;
+  for (const attr of MAINTENANCE_FOCUS_ATTRS) {
+    const val = el.getAttribute?.(attr);
+    if (val != null && val !== '') {
+      return `[${attr}="${String(val).replace(/["\\]/g, '\\$&')}"]`;
+    }
+  }
+  return null;
+}
+
+function snapshotMaintenanceUiState() {
+  const scrollports = [];
+  for (const selector of MAINTENANCE_INNER_SCROLLPORTS) {
+    const nodes = selector.startsWith('#')
+      ? (($(selector) ? [$(selector)] : []))
+      : Array.from($$(selector) || []);
+    nodes.forEach((node, index) => {
+      if (node && typeof node.scrollTop === 'number' && node.scrollTop > 0) {
+        scrollports.push({selector, index, scrollTop: node.scrollTop});
+      }
+    });
+  }
+
+  const openDetails = new Set();
+  const detailsList = collectMaintenanceDetails();
+  detailsList.forEach((el, index) => {
+    if (el.open) openDetails.add(maintenanceDetailsKey(el, index));
+  });
+
+  let focus = null;
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  const panel = $('#movePanel');
+  if (active && active !== document.body && active !== document.documentElement) {
+    const inPanel = !panel || typeof panel.contains !== 'function' || panel.contains(active);
+    if (inPanel) {
+      const selector = focusSelectorForElement(active);
+      let selectionStart = null;
+      let selectionEnd = null;
+      try {
+        if (typeof active.selectionStart === 'number') selectionStart = active.selectionStart;
+        if (typeof active.selectionEnd === 'number') selectionEnd = active.selectionEnd;
+      } catch (_) {}
+      focus = {el: active, selector, selectionStart, selectionEnd};
+    }
+  }
+  return {scrollports, openDetails, focus};
+}
+
+function applyScrollportsSnapshot(scrollports) {
+  for (const entry of scrollports) {
+    const node = entry.selector.startsWith('#')
+      ? $(entry.selector)
+      : (Array.from($$(entry.selector) || [])[entry.index] || null);
+    if (node && typeof node.scrollTop === 'number') {
+      node.scrollTop = entry.scrollTop;
+    }
+  }
+}
+
+function restoreMaintenanceUiState(snapshot) {
+  if (!snapshot) return;
+  if (snapshot.openDetails.size > 0) {
+    const detailsList = collectMaintenanceDetails();
+    detailsList.forEach((el, index) => {
+      if (snapshot.openDetails.has(maintenanceDetailsKey(el, index))) {
+        el.open = true;
+      }
+    });
+  }
+  if (snapshot.scrollports.length > 0) {
+    applyScrollportsSnapshot(snapshot.scrollports);
+    cancelPendingInnerScrollRestore();
+    if (typeof requestAnimationFrame === 'function') {
+      pendingInnerScrollRestoreFrame = requestAnimationFrame(() => {
+        pendingInnerScrollRestoreFrame = 0;
+        applyScrollportsSnapshot(snapshot.scrollports);
+      });
+    }
+  }
+  if (snapshot.focus) {
+    const {el, selector, selectionStart, selectionEnd} = snapshot.focus;
+    const lostFocus = el.isConnected === false
+      || (typeof document !== 'undefined' && document.activeElement !== el);
+    if (lostFocus && selector) {
+      const replacement = $(selector);
+      if (replacement && typeof replacement.focus === 'function') {
+        try {
+          replacement.focus({preventScroll: true});
+        } catch (_) {
+          replacement.focus();
+        }
+        if (
+          typeof selectionStart === 'number'
+          && typeof selectionEnd === 'number'
+          && typeof replacement.setSelectionRange === 'function'
+        ) {
+          try {
+            replacement.setSelectionRange(selectionStart, selectionEnd);
+          } catch (_) {}
+        }
+      }
+    }
+  }
+}
 
 // Scroll capture/restore stays eagerly loaded (shared.js) so artist switches
 // can read the panel offset before this lazy workbench module has loaded; the
@@ -44,27 +248,36 @@ function abortActiveMaintenanceRequest() {
 
 const maintenanceLoaders = {
   overview: async loadOptions => {
-    await Promise.all([
+    const fetchOptions = loadOptions.signal ? {signal: loadOptions.signal} : {};
+    // Fold the lightweight pending-move count into Overview's parallel wave.
+    const pendingPromise = API.get(
+      '/api/move-candidates?status=pending&hide_grouped=true&limit=1&offset=0',
+      fetchOptions
+    ).then(
+      pending => {
+        state.movePendingTotal = pending.total ?? 0;
+        state.moveWaitingHashCount = pending.waiting_hash_count || 0;
+      },
+      e => {
+        if (isAbortError(e)) throw e;
+        // Keep last known counts if the overview card request fails.
+      }
+    );
+    const [health] = await Promise.all([
       loadHealthSummary(loadOptions),
-      loadHashStatus(loadOptions),
       loadFolderRenameAutoStatus(loadOptions),
       loadErrorArtistsSummary(loadOptions),
       loadMlRuntime(loadOptions),
       loadDimensionBackfillStatus(loadOptions),
+      pendingPromise,
     ]);
-    // Lightweight pending count for the overview "接下来做什么" cards.
-    try {
-      const fetchOptions = loadOptions.signal ? {signal: loadOptions.signal} : {};
-      const pending = await API.get(
-        '/api/move-candidates?status=pending&hide_grouped=true&limit=1&offset=0',
-        fetchOptions
-      );
-      state.movePendingTotal = pending.total ?? 0;
-      state.moveWaitingHashCount = pending.waiting_hash_count || 0;
-    } catch (e) {
-      if (!isAbortError(e)) {
-        // Keep last known counts if the overview card request fails.
-      }
+    // Reuse `/api/health`'s embedded hash status when equivalent instead of
+    // firing a redundant full-table `/api/hash/status` count on every tick.
+    const derivedHash = deriveHashStatusFromHealth(health);
+    if (derivedHash) {
+      state.hashStatus = derivedHash;
+    } else {
+      await loadHashStatus(loadOptions);
     }
   },
   paths: async loadOptions => {
@@ -170,41 +383,46 @@ export function syncMaintenanceTabBadges() {
 }
 
 function renderActiveMaintenanceView(view) {
-  syncMaintenanceTabBadges();
-  if (view === 'overview') {
-    renderHealthSummary();
-    renderHashStatus();
-    renderFolderRenameAutoStatus();
-    renderMlRuntime();
-    renderDimensionBackfillStatus();
-    renderOverviewActions();
-    return;
-  }
-  if (view === 'paths') {
-    renderMovePathSummary();
-    renderHashStatus();
-    renderMoveCandidateGroups();
-    renderMoveCandidates();
-    renderMoveHistory();
-    return;
-  }
-  if (view === 'organize') {
-    renderArtistFolderMove();
-    renderArchiveWorkbench();
-    return;
-  }
-  if (view === 'characters') {
-    renderCharacterLibrary();
-    return;
-  }
-  if (view === 'downloads') {
-    renderDownloadsPanel();
-    renderNetdiskPanel();
-    return;
-  }
-  if (view === 'records') {
-    renderOperationLog();
-    renderRecycleBin();
+  const uiSnapshot = snapshotMaintenanceUiState();
+  try {
+    syncMaintenanceTabBadges();
+    if (view === 'overview') {
+      renderHealthSummary();
+      renderHashStatus();
+      renderFolderRenameAutoStatus();
+      renderMlRuntime();
+      renderDimensionBackfillStatus();
+      renderOverviewActions();
+      return;
+    }
+    if (view === 'paths') {
+      renderMovePathSummary();
+      renderHashStatus();
+      renderMoveCandidateGroups();
+      renderMoveCandidates();
+      renderMoveHistory();
+      return;
+    }
+    if (view === 'organize') {
+      renderArtistFolderMove();
+      renderArchiveWorkbench();
+      return;
+    }
+    if (view === 'characters') {
+      renderCharacterLibrary();
+      return;
+    }
+    if (view === 'downloads') {
+      renderDownloadsPanel();
+      renderNetdiskPanel();
+      return;
+    }
+    if (view === 'records') {
+      renderOperationLog();
+      renderRecycleBin();
+    }
+  } finally {
+    restoreMaintenanceUiState(uiSnapshot);
   }
 }
 
@@ -299,6 +517,10 @@ export function startMaintenanceAutoRefresh() {
 
 export function stopMaintenanceAutoRefresh() {
   abortActiveMaintenanceRequest();
+  cancelPendingInnerScrollRestore();
+  stopDownloadSyncPolling();
+  stopCharacterImportPolling();
+  stopDimensionBackfillPolling();
   if (!maintenanceAutoRefreshTimer) return;
   clearTimeout(maintenanceAutoRefreshTimer);
   maintenanceAutoRefreshTimer = null;
@@ -338,18 +560,24 @@ export function setMaintenanceView(view, options = {}) {
   // the progress it reports is invisible, and its own stop paths only run when
   // the job ends or five polls fail in a row.
   if (selected !== 'characters') stopCharacterImportPolling();
+  if (selected !== 'overview') stopDimensionBackfillPolling();
   // 全部作品 is read when the panel is shown, not on every auto-refresh tick:
   // it is a paged list the user is building a selection in. The call is
   // fire-and-forget because the view renders from store state, and its own error
   // state is where a failure shows.
   if (selected === 'downloads') {
+    bindNetdiskDispatchArtistCombo();
     openDownloadAllWorks().catch(() => {});
   }
   if (selected === 'organize') {
+    renderOrganizeScopeArtist();
     const workbenchPanel = $('#archiveWorkbenchPanel');
     if (workbenchPanel && !workbenchPanel.open) {
       workbenchPanel.open = true;
     }
+  }
+  if (selected === 'characters') {
+    renderCharacterClusterPanel();
   }
   if (selected === 'paths') {
     const target = $('.maintenance-workbench');

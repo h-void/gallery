@@ -13,15 +13,13 @@ use crate::media_roots::MediaRoots;
 #[cfg(target_os = "linux")]
 pub(crate) fn rename_dir_no_overwrite(source: &Path, target: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
-    use std::os::raw::c_int;
     use std::os::unix::ffi::OsStrExt;
 
-    const AT_FDCWD: c_int = -100;
     let source = CString::new(source.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     let target = CString::new(target.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    renameat2_no_replace(AT_FDCWD, &source, AT_FDCWD, &target)
+    renameat2_no_replace(libc::AT_FDCWD, &source, libc::AT_FDCWD, &target)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -173,12 +171,7 @@ pub(crate) fn create_authorized_directory_no_follow(
     roots: &MediaRoots,
 ) -> std::io::Result<AuthorizedDirectory> {
     use std::os::fd::AsRawFd;
-    use std::os::raw::{c_char, c_int, c_uint};
     use std::os::unix::ffi::OsStrExt;
-
-    unsafe extern "C" {
-        fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: c_uint) -> c_int;
-    }
 
     let (root, relative) = authorized_root_relative(path, roots)?;
     let name = relative
@@ -192,7 +185,7 @@ pub(crate) fn create_authorized_directory_no_follow(
     )?;
     let name = std::ffi::CString::new(name.as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    if unsafe { mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o755) } != 0 {
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o755) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     let fd = open_dir_at(parent.as_raw_fd(), &name)?;
@@ -296,20 +289,12 @@ fn open_dir_at_with_access(
     access_flags: std::os::raw::c_int,
 ) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
-    use std::os::raw::{c_char, c_int};
 
-    unsafe extern "C" {
-        fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
-    }
-
-    const O_CLOEXEC: c_int = 0o2000000;
-    const O_DIRECTORY: c_int = 0o200000;
-    const O_NOFOLLOW: c_int = 0o400000;
     let fd = unsafe {
-        openat(
+        libc::openat(
             parent,
             name.as_ptr(),
-            access_flags | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW,
+            access_flags | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
         )
     };
     if fd < 0 {
@@ -324,7 +309,7 @@ pub(crate) fn open_dir_at(
     parent: std::os::raw::c_int,
     name: &std::ffi::CStr,
 ) -> std::io::Result<std::os::fd::OwnedFd> {
-    open_dir_at_with_access(parent, name, 0)
+    open_dir_at_with_access(parent, name, libc::O_RDONLY)
 }
 
 #[cfg(target_os = "linux")]
@@ -332,18 +317,16 @@ fn open_path_dir_at(
     parent: std::os::raw::c_int,
     name: &std::ffi::CStr,
 ) -> std::io::Result<std::os::fd::OwnedFd> {
-    const O_PATH: std::os::raw::c_int = 0o10000000;
-    open_dir_at_with_access(parent, name, O_PATH)
+    open_dir_at_with_access(parent, name, libc::O_PATH)
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn open_absolute_dir(path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
-    const AT_FDCWD: std::os::raw::c_int = -100;
     if !path.is_absolute() {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
     }
     let slash = std::ffi::CString::new("/").unwrap();
-    let root = open_path_dir_at(AT_FDCWD, &slash)?;
+    let root = open_path_dir_at(libc::AT_FDCWD, &slash)?;
     open_relative_dir(&root, path.strip_prefix("/").unwrap_or(path), false)
 }
 
@@ -354,12 +337,7 @@ fn open_relative_dir(
     create: bool,
 ) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::AsRawFd;
-    use std::os::raw::{c_char, c_int, c_uint};
     use std::os::unix::ffi::OsStrExt;
-
-    unsafe extern "C" {
-        fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: c_uint) -> c_int;
-    }
 
     let dot = std::ffi::CString::new(".").unwrap();
     let mut current = open_path_dir_at(root.as_raw_fd(), &dot)?;
@@ -372,7 +350,7 @@ fn open_relative_dir(
         let next = match open_path_dir_at(current.as_raw_fd(), &name) {
             Ok(fd) => fd,
             Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
-                let created = unsafe { mkdirat(current.as_raw_fd(), name.as_ptr(), 0o755) };
+                let created = unsafe { libc::mkdirat(current.as_raw_fd(), name.as_ptr(), 0o755) };
                 if created != 0 {
                     let mkdir_error = std::io::Error::last_os_error();
                     if mkdir_error.kind() != std::io::ErrorKind::AlreadyExists {
@@ -388,10 +366,8 @@ fn open_relative_dir(
     Ok(current)
 }
 
-
 #[cfg(target_os = "linux")]
 pub(super) fn rename_permission_denied_parent(source: &Path, target: &Path) -> Option<PathBuf> {
-
 
     let source_parent = source.parent()?;
     if directory_write_access_error(source_parent)
@@ -410,26 +386,23 @@ pub(super) fn rename_permission_denied_parent(source: &Path, target: &Path) -> O
 
 #[cfg(not(target_os = "linux"))]
 pub(super) fn rename_permission_denied_parent(_source: &Path, _target: &Path) -> Option<PathBuf> {
-
     None
 }
 
 #[cfg(target_os = "linux")]
 fn directory_write_access_error(path: &Path) -> Option<std::io::Error> {
-    use std::os::raw::c_int;
     use std::os::unix::ffi::OsStrExt;
 
-    unsafe extern "C" {
-        fn faccessat(dirfd: c_int, pathname: *const c_char, mode: c_int, flags: c_int) -> c_int;
-    }
-
-    use std::os::raw::c_char;
-    const AT_FDCWD: c_int = -100;
-    const AT_EACCESS: c_int = 0x200;
-    const W_OK: c_int = 2;
-    const X_OK: c_int = 1;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    if unsafe { faccessat(AT_FDCWD, path.as_ptr(), W_OK | X_OK, AT_EACCESS) } == 0 {
+    if unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::W_OK | libc::X_OK,
+            libc::AT_EACCESS,
+        )
+    } == 0
+    {
         None
     } else {
         Some(std::io::Error::last_os_error())
@@ -534,7 +507,5 @@ pub(super) fn rollback_undo_folder_rename(
     source: &str,
     target: &str,
 ) -> std::io::Result<()> {
-
     rename_artist_dir_no_overwrite(artist, roots, source, target)
 }
-

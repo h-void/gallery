@@ -38,15 +38,15 @@ pub fn character_references_response(
     Ok(json!({ "references": list_character_references(conn, character_id, limit)? }))
 }
 
-fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
-    conn.prepare(&format!("PRAGMA table_info({table})"))
-        .and_then(|mut s| {
-            let cols = s
-                .query_map([], |r| r.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(cols.iter().any(|c| c == col))
-        })
-        .unwrap_or(false)
+fn has_column(conn: &Connection, table: &str, col: &str) -> Result<bool> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .with_context(|| format!("inspect {table} schema"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .with_context(|| format!("read {table} columns"))?;
+    Ok(cols.iter().any(|c| c == col))
 }
 
 fn list_character_references(
@@ -55,8 +55,8 @@ fn list_character_references(
     limit: Option<i64>,
 ) -> Result<Vec<CharacterReferenceRow>> {
     let limit = limit.unwrap_or(200).clamp(1, 500);
-    let has_verified = has_column(conn, "character_references", "verified");
-    let has_role = has_column(conn, "character_references", "prototype_role");
+    let has_verified = has_column(conn, "character_references", "verified")?;
+    let has_role = has_column(conn, "character_references", "prototype_role")?;
     let verified_expr = if has_verified {
         "COALESCE(cr.verified, 1) != 0"
     } else {

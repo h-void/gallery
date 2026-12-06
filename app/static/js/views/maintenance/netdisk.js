@@ -12,9 +12,12 @@
 
 import { API } from '../../api.js';
 import { state, isActionBusy, setActionBusy } from '../../store.js';
-import { $, $$, escHtml, isAbortError, copyText } from '../../utils.js';
+import {
+  $, $$, escHtml, isAbortError, copyText, prepareSearchQuery, preparedSearchMatches, setHtmlIfChanged,
+} from '../../utils.js';
 import { toast, logUiAction } from '../../logging.js';
 import { t } from '../../i18n.js';
+import { createArtistSelectCombobox } from '../../combobox.js';
 
 let netdiskPanelRequest = null;
 let netdiskSettingsEditRevision = 0;
@@ -93,11 +96,14 @@ export async function loadNetdiskPanel(options = {}) {
       listNetdiskJobs(fetchOptions),
     ]);
     if (netdiskPanelRequest !== request) return;
-    if (settings.status === 'fulfilled' && !state.netdiskSettingsDirty
+    if (settings.status === 'fulfilled'
+      && settings.value && typeof settings.value === 'object'
+      && Object.keys(settings.value).length > 0
+      && !state.netdiskSettingsDirty
       && !isActionBusy('netdiskSave')
       && saveRevision === netdiskSettingsSaveRevision
       && editRevision === netdiskSettingsEditRevision) {
-      state.netdiskSettings = {...NETDISK_DEFAULTS, ...(settings.value || {})};
+      state.netdiskSettings = {...NETDISK_DEFAULTS, ...settings.value};
     }
     if (connection.status === 'fulfilled') {
       state.netdiskConnection = connection.value || null;
@@ -259,11 +265,23 @@ export function renderNetdiskJobs() {
   const list = $('#netdiskJobList');
   const count = $('#netdiskJobCount');
   const allJobs = Array.isArray(state.netdiskJobs) ? state.netdiskJobs : [];
+  const searchInput = $('#netdiskJobSearch');
+  const jobSearch = String(searchInput?.value ?? state.netdiskJobSearch ?? '').trim();
+  const preparedJobSearch = jobSearch ? prepareSearchQuery(jobSearch) : null;
+  const searchedJobs = preparedJobSearch
+    ? allJobs.filter(job => preparedSearchMatches(
+        preparedJobSearch,
+        job?.package_name,
+        job?.task_id,
+        job?.state_label,
+        job?.attention,
+      ))
+    : allJobs;
 
-  const completedJobs = allJobs.filter(isNetdiskJobCompleted);
-  const pendingJobs = allJobs.filter(j => !isNetdiskJobCompleted(j));
+  const completedJobs = searchedJobs.filter(isNetdiskJobCompleted);
+  const pendingJobs = searchedJobs.filter(j => !isNetdiskJobCompleted(j));
   const counts = {
-    all: allJobs.length,
+    all: searchedJobs.length,
     pending: pendingJobs.length,
     completed: completedJobs.length,
   };
@@ -280,18 +298,22 @@ export function renderNetdiskJobs() {
     const tagButtons = $$('#netdiskJobTags [data-netdisk-filter]');
     if (tagButtons) {
       tagButtons.forEach(btn => {
-        btn.classList.toggle('active', btn.dataset.netdiskFilter === currentFilter);
+        const active = btn.dataset.netdiskFilter === currentFilter;
+        btn.classList.toggle('active', active);
+        btn.setAttribute?.('aria-pressed', active ? 'true' : 'false');
       });
     }
   }
 
-  let filteredJobs = allJobs;
+  let filteredJobs = searchedJobs;
   if (currentFilter === 'pending') filteredJobs = pendingJobs;
   else if (currentFilter === 'completed') filteredJobs = completedJobs;
 
   if (count) {
     if (!allJobs.length) {
       count.textContent = '';
+    } else if (jobSearch) {
+      count.textContent = `${t('找到 {filtered} / 共 {allJobs} 个任务', {filtered: filteredJobs.length, allJobs: allJobs.length})}`;
     } else if (currentFilter === 'all') {
       count.textContent = `${t('共 {allJobs} 个任务', {allJobs: allJobs.length})}`;
     } else if (currentFilter === 'pending') {
@@ -307,19 +329,21 @@ export function renderNetdiskJobs() {
   if (!list) return;
 
   if (!allJobs.length) {
-    list.innerHTML = '<div class="move-empty small">还没有网盘任务</div>';
+    setHtmlIfChanged(list, '<div class="move-empty small">还没有网盘任务</div>');
     if (foldWrap) foldWrap.hidden = true;
     return;
   }
 
   if (!filteredJobs.length) {
-    const emptyText = currentFilter === 'pending' ? '没有未完成的任务' : '没有已完成的任务';
-    list.innerHTML = `<div class="move-empty small">${emptyText}</div>`;
+    const emptyText = jobSearch
+      ? '未找到匹配的网盘任务'
+      : (currentFilter === 'pending' ? '没有未完成的任务' : '没有已完成的任务');
+    setHtmlIfChanged(list, `<div class="move-empty small">${emptyText}</div>`);
     if (foldWrap) foldWrap.hidden = true;
     return;
   }
 
-  const shouldFold = filteredJobs.length > NETDISK_JOBS_FOLD_THRESHOLD;
+  const shouldFold = !jobSearch && filteredJobs.length > NETDISK_JOBS_FOLD_THRESHOLD;
   const isExpanded = Boolean(state.netdiskJobsExpanded);
   const visibleJobs = (shouldFold && !isExpanded)
     ? filteredJobs.slice(0, NETDISK_JOBS_FOLD_THRESHOLD)
@@ -329,17 +353,16 @@ export function renderNetdiskJobs() {
     if (shouldFold) {
       foldWrap.hidden = false;
       const hiddenCount = filteredJobs.length - NETDISK_JOBS_FOLD_THRESHOLD;
+      foldBtn.setAttribute?.('aria-expanded', isExpanded ? 'true' : 'false');
       foldBtn.textContent = isExpanded ? '收起' : `${t('展开剩余 {hiddenCount} 项', {hiddenCount: hiddenCount})}`;
     } else {
       foldWrap.hidden = true;
     }
   }
 
-  list.innerHTML = visibleJobs.map(job => {
+  const html = visibleJobs.map(job => {
     const id = escHtml(String(job.task_id ?? ''));
     const name = escHtml(String(job.package_name || job.task_id || '未命名任务'));
-    // Only the approved wording reaches the screen. A label the backend did not
-    // produce becomes 待核对 rather than being printed as-is.
     const rawLabel = String(job.state_label || '');
     const label = escHtml(NETDISK_JOB_STATES.includes(rawLabel) ? rawLabel : '待核对');
     const links = Number(job.link_count ?? 0);
@@ -347,8 +370,6 @@ export function renderNetdiskJobs() {
     const linked = Number(job.linked ?? 0);
     const meta = [`${t('状态 {label}', {label: label})}`];
     if (links > 0) meta.push(`${t('{links} 条链接', {links: links})}`);
-    // Reported as "linked / total", never as a percentage: the plan forbids a
-    // bar that reaches 100% while files are still unbound.
     if (total > 0) meta.push(`${t('已入库 {linked}/{total}', {linked: linked, total: total})}`);
     if (job.attention) meta.push(escHtml(String(job.attention)));
     const actions = NETDISK_JOB_ACTIONS.map(item => {
@@ -366,6 +387,7 @@ export function renderNetdiskJobs() {
         <div class="netdisk-job-actions">${actions}</div>
       </div>`;
   }).join('');
+  setHtmlIfChanged(list, html);
 }
 
 export function renderNetdiskScript() {
@@ -568,8 +590,7 @@ export async function generateNetdiskScript() {
     // Retrieve the existing pairing; only the first setup creates a key.
     const body = await API.postJson('/api/netdisk/script', {});
     state.netdiskScript = body || null;
-    await loadNetdiskPanel();
-    renderNetdiskPanel();
+    await loadNetdiskPanel({render: false});
   } catch (e) {
     toast(String(e?.message || e), 'error');
   } finally {
@@ -591,7 +612,7 @@ export async function resetNetdiskPairing() {
   } catch (e) {
     toast(String(e?.message || e), 'error');
   } finally {
-    await loadNetdiskPanel();
+    await loadNetdiskPanel({render: false});
     setActionBusy('netdiskResetPairing', '', false);
     renderNetdiskPanel();
   }
@@ -610,7 +631,7 @@ export async function runNetdiskJobAction(taskId, action) {
   if (isActionBusy(`netdiskJob:${taskId}:${action}`)) return;
   const item = NETDISK_JOB_ACTIONS.find(entry => entry.action === action);
   if (item?.confirm && typeof window !== 'undefined' && typeof window.confirm === 'function') {
-    if (!window.confirm(item.confirm)) return;
+    if (!window.confirm(t(item.confirm))) return;
   }
   setActionBusy(`netdiskJob:${taskId}:${action}`, '', true);
   renderNetdiskJobs();
@@ -646,6 +667,21 @@ async function netdiskDispatchConnection() {
   return state.netdiskConnection;
 }
 
+async function netdiskDispatchSettings() {
+  if (!state.netdiskSettings) {
+    try {
+      const res = await API.get('/api/netdisk/settings');
+      if (res && typeof res === 'object' && typeof res.enabled === 'boolean') {
+        state.netdiskSettings = {...NETDISK_DEFAULTS, ...res};
+      }
+    } catch (e) {
+      if (!isAbortError(e)) return null;
+      return null;
+    }
+  }
+  return state.netdiskSettings;
+}
+
 // Shared pre-check for every netdisk dispatch entry: the backend refuses an
 // unpaired bridge or a disabled netdisk download anyway, but the user should
 // hear it before submitting rather than through a rejected request.
@@ -656,28 +692,100 @@ export async function ensureNetdiskDispatchReady() {
     toast('下载器未连接，请先在网盘面板完成配对', 'warn');
     return false;
   }
+  const settings = await netdiskDispatchSettings();
+  if (settings && settings.enabled === false) {
+    toast('网盘下载未开启', 'warn');
+    return false;
+  }
   return true;
 }
+
+export const netdiskDispatchArtistCombobox = createArtistSelectCombobox({
+  inputSelector: '#netdiskDispatchArtistInput',
+  selectSelector: '#netdiskDispatchArtistSelect',
+  listboxSelector: '#netdiskDispatchArtistListbox',
+  comboSelector: '#netdiskDispatchArtistCombo',
+  emptyLabel: '自动匹配作品',
+  getArtists: () => state.artists,
+  idPrefix: 'netdisk-dispatch-artist-option-',
+});
+
+export function bindNetdiskDispatchArtistCombo() {
+  netdiskDispatchArtistCombobox.bind();
+}
+
+export function closeNetdiskDispatchArtistComboIfOutside(target) {
+  netdiskDispatchArtistCombobox.closeIfOutside(target);
+}
+
+async function syncNetdiskDispatchArtistOptions() {
+  const select = $('#netdiskDispatchArtistSelect');
+  if (!select) return;
+  let artists = Array.isArray(state.artists) && state.artists.length ? state.artists : [];
+  if (!artists.length) {
+    try {
+      const res = await API.get('/api/artists');
+      artists = Array.isArray(res) ? res : (Array.isArray(res?.artists) ? res.artists : []);
+      if (artists.length) state.artists = artists;
+    } catch (_) {
+      artists = [];
+    }
+  }
+  const previous = String(select.value || '');
+  const fallback = !previous && state.currentArtist?.id ? String(state.currentArtist.id) : previous;
+  const optionsHtml = [
+    `<option value="">${escHtml(t('自动匹配作品'))}</option>`,
+    ...artists.map(artist => {
+      const id = String(artist.id);
+      const selected = id === fallback ? ' selected' : '';
+      return `<option value="${escHtml(id)}" data-i18n-skip${selected}>${escHtml(artist.name || `画师 #${id}`)}</option>`;
+    }),
+  ].join('');
+  select.innerHTML = optionsHtml;
+  if (fallback && artists.some(a => String(a.id) === fallback)) {
+    select.value = fallback;
+  } else {
+    select.value = '';
+  }
+  netdiskDispatchArtistCombobox.bind();
+  netdiskDispatchArtistCombobox.sync();
+}
+
+function setNetdiskDispatchAdhocVisible(visible) {
+  const adhoc = $('#netdiskDispatchAdhocFields');
+  if (!adhoc) return;
+  adhoc.hidden = !visible;
+  if (visible) {
+    syncNetdiskDispatchArtistOptions();
+  }
+}
+
+let netdiskDispatchResolveSeq = 0;
 
 export async function resolveNetdiskDispatchPost() {
   const input = $('#netdiskDispatchInput');
   const preview = $('#netdiskDispatchPreview');
   const submitBtn = $('#netdiskDispatchSubmitBtn');
   if (!input || !preview) return;
+  const resolveSeq = ++netdiskDispatchResolveSeq;
   const raw = input.value.trim();
   if (!raw) {
     toast('请输入作品 ID 或链接', 'warn');
     return;
   }
+  const extractedUrlMatch = raw.match(/https?:\/\/[^\s"'<>，。；！）)]+/i);
+  const inlineCodeMatch = raw.match(/(?:提取码|解压密码|密码|passcode|pwd|pw)\s*[:：=\-]?\s*([A-Za-z0-9._-]{3,64})/i);
+  const candidateUrl = extractedUrlMatch ? extractedUrlMatch[0] : '';
   const idMatch = raw.match(/\/post\/(\d+)/) || raw.match(/^(\d+)$/);
   const postId = idMatch ? Number(idMatch[1]) : null;
-  const isLink = /^https?:\/\//i.test(raw);
+  const isLink = Boolean(candidateUrl) || /^https?:\/\//i.test(raw);
   // A scheme-prefixed non-http input (file://, ftp://, ...) is neither a post
   // id nor a deliverable link; naming the protocol beats the generic
   // "未在画库中找到该作品" answer the fall-through would give.
   const schemeMatch = raw.match(/^([a-z][a-z0-9+.-]*):\/\//i);
   if (schemeMatch && !isLink) {
     preview.hidden = true;
+    setNetdiskDispatchAdhocVisible(false);
     toast(`${t('仅支持 http 或 https 链接，不支持 {schemeMatch}://', {schemeMatch: schemeMatch[1]})}`, 'warn');
     return;
   }
@@ -686,16 +794,20 @@ export async function resolveNetdiskDispatchPost() {
   state.netdiskResolvedLink = null;
   if (submitBtn) submitBtn.disabled = true;
 
+  const isStaleResolve = () => resolveSeq !== netdiskDispatchResolveSeq || input.value.trim() !== raw;
+
   if (postId) {
     // The list search matches title, source-site post_id, and the internal
     // numeric id (pawchive.rs matches id exactly for a numeric query), so one
     // pass covers every id shape a user can paste.
     try {
       const res = await API.get(`/api/pawchive/posts?search=${encodeURIComponent(String(postId))}&limit=20`);
+      if (isStaleResolve()) return;
       const posts = Array.isArray(res?.posts) ? res.posts : [];
       const matched = posts.find(p => Number(p.id) === postId || String(p.post_id) === String(postId));
       if (matched) {
         state.netdiskResolvedPost = matched;
+        setNetdiskDispatchAdhocVisible(false);
         preview.hidden = false;
         const extCount = matched.external_link_count || (matched.has_external_links ? 1 : 0);
         preview.innerHTML = `<strong>${escHtml(matched.title || matched.post_id || '作品')}</strong>
@@ -705,19 +817,31 @@ export async function resolveNetdiskDispatchPost() {
         return;
       }
     } catch (e) {
+      if (isStaleResolve()) return;
       // Fall through
     }
   }
 
-  if (/^https?:\/\//i.test(raw)) {
-    state.netdiskResolvedLink = raw;
+  if (isStaleResolve()) return;
+
+  const effectiveLink = candidateUrl || (/^https?:\/\//i.test(raw) ? raw : '');
+  if (effectiveLink) {
+    state.netdiskResolvedLink = effectiveLink;
+    if (inlineCodeMatch && inlineCodeMatch[1]) {
+      const pwdInput = $('#netdiskDispatchPasswordInput');
+      if (pwdInput && !pwdInput.value.trim()) {
+        pwdInput.value = inlineCodeMatch[1];
+      }
+    }
+    setNetdiskDispatchAdhocVisible(true);
     preview.hidden = false;
-    preview.innerHTML = `<strong>直接投递链接</strong><div>${escHtml(raw)}</div>`;
+    preview.innerHTML = `<strong>直接投递链接</strong><div>${escHtml(effectiveLink)}</div>`;
     if (submitBtn) submitBtn.disabled = false;
     toast('链接已就绪', 'info');
     return;
   }
 
+  setNetdiskDispatchAdhocVisible(false);
   preview.hidden = true;
   toast('未在画库中找到该作品，且不是有效链接', 'warn');
 }
@@ -733,9 +857,21 @@ export async function submitNetdiskDispatch() {
   // submitted. A resolution that no longer validates refuses the submit.
   function buildPayload() {
     const resolvedPost = state.netdiskResolvedPost;
-    const currentLink = state.netdiskResolvedLink
-      || (input?.value.trim().match(/^https?:\/\//i) ? input.value.trim() : null);
-    return resolvedPost ? { post_id: Number(resolvedPost.id) } : (currentLink ? { link: currentLink } : null);
+    if (resolvedPost) {
+      return { post_id: Number(resolvedPost.id) };
+    }
+    const rawTrimmed = input?.value.trim() || '';
+    const extracted = rawTrimmed.match(/https?:\/\/[^\s"'<>，。；！）)]+/i);
+    const currentLink = state.netdiskResolvedLink || (extracted ? extracted[0] : null);
+    if (!currentLink) return null;
+    const payload = { link: currentLink };
+    const artistVal = Number($('#netdiskDispatchArtistSelect')?.value || 0);
+    if (Number.isFinite(artistVal) && artistVal > 0) payload.artist_id = artistVal;
+    const pwdVal = ($('#netdiskDispatchPasswordInput')?.value || '').trim();
+    if (pwdVal) payload.password = pwdVal;
+    const titleVal = ($('#netdiskDispatchTitleInput')?.value || '').trim();
+    if (titleVal) payload.title = titleVal;
+    return payload;
   }
 
   if (!buildPayload()) {
@@ -743,18 +879,28 @@ export async function submitNetdiskDispatch() {
     return;
   }
 
-  if (!(await ensureNetdiskDispatchReady())) return;
-
   if (isActionBusy('netdiskDispatchSubmit')) return;
   setActionBusy('netdiskDispatchSubmit', '', true);
   if (submitBtn) submitBtn.disabled = true;
+
+  try {
+    if (!(await ensureNetdiskDispatchReady())) {
+      setActionBusy('netdiskDispatchSubmit', '', false);
+      if (submitBtn) submitBtn.disabled = !buildPayload();
+      return;
+    }
+  } catch (err) {
+    setActionBusy('netdiskDispatchSubmit', '', false);
+    if (submitBtn) submitBtn.disabled = !buildPayload();
+    throw err;
+  }
 
   async function doSubmit(extra = {}) {
     const payload = buildPayload();
     if (!payload) {
       toast('投递目标已改变，请重新解析后再提交', 'warn');
       setActionBusy('netdiskDispatchSubmit', '', false);
-      if (submitBtn) submitBtn.disabled = false;
+      if (submitBtn) submitBtn.disabled = true;
       return null;
     }
     // Set when a 409 confirmation started a forced retry: that nested call owns
@@ -767,18 +913,28 @@ export async function submitNetdiskDispatch() {
       } else {
         toast('已投递到 JDownloader 收集器，请在网盘面板或链接收集器中确认开始', 'info');
       }
+      netdiskDispatchResolveSeq += 1;
       state.netdiskResolvedPost = null;
       state.netdiskResolvedLink = null;
       if (input) input.value = '';
+      const pwdInput = $('#netdiskDispatchPasswordInput');
+      if (pwdInput) pwdInput.value = '';
+      const titleInput = $('#netdiskDispatchTitleInput');
+      if (titleInput) titleInput.value = '';
+      setNetdiskDispatchAdhocVisible(false);
       if (preview) {
         preview.hidden = true;
-        preview.innerHTML = '';
+        preview.replaceChildren();
       }
       await loadNetdiskPanel();
       renderNetdiskPanel();
       return res;
     } catch (err) {
-      const retryResult = confirmNetdiskForceRetry(err, () => doSubmit({ force: true }));
+      const retryResult = confirmNetdiskForceRetry(
+        err,
+        () => doSubmit({ force: true }),
+        { alreadyForced: Boolean(extra.force) },
+      );
       if (retryResult !== undefined) {
         // null means the operator declined the retry: release normally. A
         // Promise means the forced submit is still in flight, so the outer
@@ -791,7 +947,7 @@ export async function submitNetdiskDispatch() {
     } finally {
       if (!retried) {
         setActionBusy('netdiskDispatchSubmit', '', false);
-        if (submitBtn) submitBtn.disabled = false;
+        if (submitBtn) submitBtn.disabled = !buildPayload();
       }
     }
   }
@@ -799,8 +955,11 @@ export async function submitNetdiskDispatch() {
   return doSubmit();
 }
 
-export function confirmNetdiskForceRetry(err, onRetry) {
-  if (err && (err.status === 409 || err.message?.includes('409') || err.message?.includes('已有活跃投递任务') || err.message?.includes('进行中'))) {
+export function confirmNetdiskForceRetry(err, onRetry, options = {}) {
+  const alreadyForced = Boolean(options && options.alreadyForced);
+  if (alreadyForced) return undefined;
+  const existingTaskId = err?.body?.existing_task_id;
+  if (err && err.status === 409 && existingTaskId) {
     const retry = window.confirm(t('该作品已有投递任务正在进行中，是否重新投递？'));
     if (retry && typeof onRetry === 'function') {
       return onRetry();

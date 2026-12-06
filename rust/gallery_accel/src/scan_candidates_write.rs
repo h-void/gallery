@@ -70,29 +70,138 @@ fn metadata_identity(_metadata: &std::fs::Metadata) -> Option<(i64, i64)> {
     None
 }
 
-fn candidate_file_is_current(
+/// Snapshot of a file's filesystem identity captured immediately after its
+/// bytes were verified outside any SQLite write lock.
+///
+/// Inside `BEGIN IMMEDIATE`, matching this snapshot (`size`, `mtime_ns`,
+/// `dev`/`ino`, and on Unix `ctime_ns`, which advances on any in-place write
+/// even if `utime` spoofs `mtime`) confirms the file has not been modified
+/// since the pre-transaction hash without holding SQLite's global write lock
+/// across a full-file disk read.
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedCandidateProof {
+    path: std::path::PathBuf,
+    file_size: i64,
+    mtime_ns: Option<i128>,
+    identity: Option<(i64, i64)>,
+    ctime_ns: Option<i128>,
+    verified_hash: Option<String>,
+}
+
+fn metadata_mtime_ns(metadata: &std::fs::Metadata) -> Option<i128> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos() as i128)
+}
+
+#[cfg(unix)]
+fn metadata_ctime_ns(metadata: &std::fs::Metadata) -> Option<i128> {
+    use std::os::unix::fs::MetadataExt;
+    Some(
+        (metadata.ctime() as i128)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(metadata.ctime_nsec() as i128),
+    )
+}
+
+#[cfg(not(unix))]
+fn metadata_ctime_ns(_metadata: &std::fs::Metadata) -> Option<i128> {
+    None
+}
+
+impl VerifiedCandidateProof {
+    pub(crate) fn from_metadata(
+        path: std::path::PathBuf,
+        metadata: &std::fs::Metadata,
+        verified_hash: Option<String>,
+    ) -> Self {
+        Self {
+            path,
+            file_size: metadata.len() as i64,
+            mtime_ns: metadata_mtime_ns(metadata),
+            identity: metadata_identity(metadata),
+            ctime_ns: metadata_ctime_ns(metadata),
+            verified_hash,
+        }
+    }
+
+    fn covers_candidate(&self, candidate: &MoveTargetCandidate) -> bool {
+        if candidate.hash_status == "done"
+            && (candidate.content_hash.is_empty()
+                || self.verified_hash.as_deref() != Some(candidate.content_hash.as_str()))
+        {
+            return false;
+        }
+        self.matches_live_stat()
+    }
+
+    fn matches_live_stat(&self) -> bool {
+        let Some(metadata) = std::fs::metadata(&self.path).ok().filter(|m| m.is_file()) else {
+            return false;
+        };
+        if metadata.len() as i64 != self.file_size {
+            return false;
+        }
+        if metadata_mtime_ns(&metadata) != self.mtime_ns {
+            return false;
+        }
+        if metadata_identity(&metadata) != self.identity {
+            return false;
+        }
+        if self.ctime_ns.is_some() && metadata_ctime_ns(&metadata) != self.ctime_ns {
+            return false;
+        }
+        true
+    }
+}
+
+fn candidate_file_is_current_proof(
     roots: Option<&MediaRoots>,
     candidate: &MoveTargetCandidate,
-) -> Result<bool> {
+    existing_proof: Option<&VerifiedCandidateProof>,
+) -> Result<Option<VerifiedCandidateProof>> {
     let path = match roots {
         // Outside the configured media roots: treat as stale evidence without
         // touching the filesystem; callers supersede the row conservatively.
         Some(roots) => match authorized_media_path(roots, &candidate.file_path) {
             Ok(path) => path,
-            Err(_) => return Ok(false),
+            Err(_) => return Ok(None),
         },
         None => Path::new(&candidate.file_path).to_path_buf(),
     };
-    candidate_file_is_current_path(&path, candidate)
+    if let Some(proof) = existing_proof {
+        if proof.path == path && proof.covers_candidate(candidate) {
+            let meta_ok = candidate.file_size == proof.file_size
+                && proof.mtime_ns.is_some_and(|ns| {
+                    let secs = (ns as f64) / 1_000_000_000.0;
+                    (candidate.file_mtime - secs).abs() < crate::scan::MTIME_REUSE_EPSILON
+                })
+                && match ((candidate.st_dev, candidate.st_ino), proof.identity) {
+                    ((Some(expected_dev), Some(expected_ino)), Some(actual)) => {
+                        (expected_dev, expected_ino) == actual
+                    }
+                    _ => true,
+                };
+            if meta_ok {
+                return Ok(Some(proof.clone()));
+            }
+        }
+    }
+    candidate_file_is_current_path_proof(&path, candidate)
 }
 
-fn candidate_file_is_current_path(path: &Path, candidate: &MoveTargetCandidate) -> Result<bool> {
-    let metadata = match std::fs::metadata(path) {
+fn candidate_file_is_current_path_proof(
+    path: &Path,
+    candidate: &MoveTargetCandidate,
+) -> Result<Option<VerifiedCandidateProof>> {
+    let before = match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => metadata,
-        _ => return Ok(false),
+        _ => return Ok(None),
     };
-    let file_size = metadata.len() as i64;
-    let file_mtime = metadata
+    let file_size = before.len() as i64;
+    let file_mtime = before
         .modified()
         .ok()
         .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
@@ -104,28 +213,56 @@ fn candidate_file_is_current_path(path: &Path, candidate: &MoveTargetCandidate) 
     // the promoted row keep stale size/mtime/dev/ino.
     let metadata_matches = candidate.file_size == file_size
         && (candidate.file_mtime - file_mtime).abs() < crate::scan::MTIME_REUSE_EPSILON;
-    let identity = metadata_identity(&metadata);
+    let identity = metadata_identity(&before);
     let identity_matches = match ((candidate.st_dev, candidate.st_ino), identity) {
         ((Some(expected_dev), Some(expected_ino)), Some(actual)) => {
             (expected_dev, expected_ino) == actual
         }
         _ => true,
     };
-    let hash_matches = candidate.hash_status != "done"
-        || (!candidate.content_hash.is_empty()
-            && hash_file(path, 1024 * 1024).is_ok_and(|digest| digest == candidate.content_hash));
-    if metadata_matches && identity_matches && hash_matches {
-        return Ok(true);
+    if !metadata_matches || !identity_matches {
+        return Ok(None);
     }
-    Ok(false)
+    if candidate.hash_status != "done" {
+        return Ok(Some(VerifiedCandidateProof::from_metadata(
+            path.to_path_buf(),
+            &before,
+            None,
+        )));
+    }
+    if candidate.content_hash.is_empty() {
+        return Ok(None);
+    }
+    let Ok(digest) = hash_file(path, 1024 * 1024) else {
+        return Ok(None);
+    };
+    if digest != candidate.content_hash {
+        return Ok(None);
+    }
+    let after = match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        _ => return Ok(None),
+    };
+    if after.len() != before.len()
+        || metadata_mtime_ns(&after) != metadata_mtime_ns(&before)
+        || metadata_identity(&after) != identity
+        || metadata_ctime_ns(&after) != metadata_ctime_ns(&before)
+    {
+        return Ok(None);
+    }
+    Ok(Some(VerifiedCandidateProof::from_metadata(
+        path.to_path_buf(),
+        &after,
+        Some(digest),
+    )))
 }
 
 /// Stat-only identity check for use INSIDE a write transaction.
 ///
-/// The full content hash runs outside the lock (`candidate_file_is_current`);
-/// inside BEGIN IMMEDIATE we only confirm size/mtime/dev/ino are unchanged,
-/// which shrinks the write-lock hold time from seconds-long hashes to stat
-/// calls. This narrows the TOCTOU window; it is not an atomic file snapshot.
+/// The full content hash runs outside the lock (`candidate_file_is_current_proof`);
+/// inside BEGIN IMMEDIATE we only confirm size/mtime/dev/ino (and Unix ctime)
+/// are unchanged, which shrinks the write-lock hold time from seconds-long
+/// hashes to stat calls.
 fn candidate_stat_is_current(roots: Option<&MediaRoots>, candidate: &MoveTargetCandidate) -> bool {
     let path = match roots {
         Some(roots) => authorized_media_path(roots, &candidate.file_path),
@@ -158,14 +295,9 @@ fn candidate_stat_is_current(roots: Option<&MediaRoots>, candidate: &MoveTargetC
     }
 }
 
-/// In-transaction content verification for durable `hash_status='done'` writes.
-///
-/// `candidate_stat_is_current` cannot detect an in-place rewrite that preserves
-/// size, mtime, and dev/inode, so a digest computed earlier could be committed
-/// for bytes that are no longer on disk. Re-reading the file and comparing with
-/// the candidate hash immediately before the durable write closes that window;
-/// a mismatch fails the transaction as `candidate_stale`, which rolls back and
-/// requeues the candidate for a fresh hash.
+/// Content verification helper comparing a live file's BLAKE3 digest against
+/// `candidate.content_hash`.
+#[allow(dead_code)]
 fn candidate_content_is_current(
     roots: Option<&MediaRoots>,
     candidate: &MoveTargetCandidate,
@@ -434,18 +566,28 @@ fn resolve_existing_scan_candidate_response_inner(
     let Some(candidate) = move_target_candidate(conn, candidate_id)? else {
         return Ok(json!({"action": "no_match"}));
     };
-    if !candidate_file_is_current(roots, &candidate)? {
-        supersede_candidate(conn, roots, &candidate)?;
+    resolve_existing_scan_candidate_loaded(conn, roots, &candidate, None)
+}
+
+fn resolve_existing_scan_candidate_loaded(
+    conn: &Connection,
+    roots: Option<&MediaRoots>,
+    candidate: &MoveTargetCandidate,
+    existing_proof: Option<&VerifiedCandidateProof>,
+) -> Result<Value> {
+    let Some(proof) = candidate_file_is_current_proof(roots, candidate, existing_proof)? else {
+        supersede_candidate(conn, roots, candidate)?;
         return Ok(json!({"action": "no_match", "reason": "candidate_stale"}));
-    }
+    };
 
     conn.execute_batch("BEGIN IMMEDIATE")
         .context("begin same-path scan-candidate resolution")?;
     let result = (|| -> Result<Option<i64>> {
         // Revalidate inside the write lock like the sibling paths: metadata
         // collected outside the transaction may already be stale.
-        if !candidate_row_is_unchanged(conn, &candidate)?
-            || !candidate_stat_is_current(roots, &candidate)
+        if !candidate_row_is_unchanged(conn, candidate)?
+            || !candidate_stat_is_current(roots, candidate)
+            || !proof.matches_live_stat()
         {
             bail!("candidate_stale");
         }
@@ -460,20 +602,6 @@ fn resolve_existing_scan_candidate_response_inner(
         let Some(item_id) = item_id else {
             return Ok(None);
         };
-        // The item row predates this resolution; its stored digest may belong
-        // to different bytes than the file the candidate just verified. Adopt
-        // the candidate's `done` digest only after the same in-transaction
-        // content check the sibling write paths run, and when it cannot be
-        // adopted while the file's stat differs from what the row was hashed
-        // over, drop the row back to the hash queue — the queue only picks
-        // `pending`/empty rows, and the scan's reuse check compares against
-        // the freshly overwritten size/mtime, so a stale `done` here would
-        // otherwise never self-heal.
-        let adopt_candidate_hash =
-            candidate.hash_status == "done" && !candidate.content_hash.is_empty();
-        if adopt_candidate_hash && !candidate_content_is_current(roots, &candidate) {
-            bail!("candidate_stale");
-        }
 
         conn.execute(
             "UPDATE items
@@ -511,7 +639,7 @@ fn resolve_existing_scan_candidate_response_inner(
         if conn.execute(
             "UPDATE scan_candidates SET status='resolved', resolved_at=strftime('%s','now')
              WHERE id=?1 AND status IN ('pending','candidate')",
-            params![candidate_id],
+            params![candidate.id],
         )? != 1
         {
             return Ok(None);
@@ -525,7 +653,7 @@ fn resolve_existing_scan_candidate_response_inner(
         conn.execute(
             "UPDATE move_candidates SET status='superseded', resolved_at=strftime('%s','now')
              WHERE scan_candidate_id=?1 AND status='pending'",
-            params![candidate_id],
+            params![candidate.id],
         )
         .context("close resolved same-path move candidates")?;
         Ok(Some(item_id))
@@ -534,6 +662,7 @@ fn resolve_existing_scan_candidate_response_inner(
     match result {
         Ok(Some(item_id)) => {
             conn.execute_batch("COMMIT")?;
+            crate::artists::invalidate_artists_cache();
             Ok(json!({"action": "existing", "item_id": item_id}))
         }
         Ok(None) => {
@@ -542,7 +671,7 @@ fn resolve_existing_scan_candidate_response_inner(
         }
         Err(error) if error.to_string() == "candidate_stale" => {
             rollback(conn);
-            supersede_candidate(conn, roots, &candidate)?;
+            supersede_candidate(conn, roots, candidate)?;
             Ok(json!({
                 "action": "no_match",
                 "reason": "candidate_stale",
@@ -638,29 +767,36 @@ fn apply_hash_unique_scan_candidate_response_inner(
     let Some(candidate) = move_target_candidate(conn, candidate_id)? else {
         return Ok(json!({"action": "no_match"}));
     };
+    apply_hash_unique_scan_candidate_loaded(conn, roots, &candidate, None)
+}
+
+fn apply_hash_unique_scan_candidate_loaded(
+    conn: &Connection,
+    roots: Option<&MediaRoots>,
+    candidate: &MoveTargetCandidate,
+    existing_proof: Option<&VerifiedCandidateProof>,
+) -> Result<Value> {
     if candidate.hash_status != "done" || candidate.content_hash.is_empty() {
         return Ok(json!({"action": "no_match"}));
     }
-    if !candidate_file_is_current(roots, &candidate)? {
-        supersede_candidate(conn, roots, &candidate)?;
-        return Ok(json!({"action": "no_match"}));
-    }
-    let Some(item_id) = unique_missing_hash_item_id(conn, &candidate)? else {
+    let Some(proof) = candidate_file_is_current_proof(roots, candidate, existing_proof)? else {
+        supersede_candidate(conn, roots, candidate)?;
         return Ok(json!({"action": "no_match"}));
     };
-    if active_duplicate_count(conn, &candidate)? != 0 {
+    let Some(item_id) = unique_missing_hash_item_id(conn, candidate)? else {
+        return Ok(json!({"action": "no_match"}));
+    };
+    if active_duplicate_count(conn, candidate)? != 0 {
         return Ok(json!({"action": "no_match"}));
     }
 
     conn.execute_batch("BEGIN IMMEDIATE")
         .context("begin hash-unique move")?;
     let result = (|| -> Result<Option<String>> {
-        if !candidate_row_is_unchanged(conn, &candidate)?
-            || !candidate_stat_is_current(roots, &candidate)
+        if !candidate_row_is_unchanged(conn, candidate)?
+            || !candidate_stat_is_current(roots, candidate)
+            || !proof.matches_live_stat()
         {
-            bail!("candidate_stale");
-        }
-        if !candidate_content_is_current(roots, &candidate) {
             bail!("candidate_stale");
         }
         let old_path = conn
@@ -686,7 +822,7 @@ fn apply_hash_unique_scan_candidate_response_inner(
             return Ok(None);
         }
 
-        let detected_raw = candidate_detected_raw(&candidate);
+        let detected_raw = candidate_detected_raw(candidate);
         conn.execute(
             "
             UPDATE items
@@ -766,6 +902,7 @@ fn apply_hash_unique_scan_candidate_response_inner(
         Ok(Some(_)) => {
             conn.execute_batch("COMMIT")
                 .context("commit hash-unique move")?;
+            crate::artists::invalidate_artists_cache();
             Ok(json!({"action": "moved", "item_id": item_id, "reason": "hash_unique"}))
         }
         Ok(None) => {
@@ -774,7 +911,7 @@ fn apply_hash_unique_scan_candidate_response_inner(
         }
         Err(error) if error.to_string() == "candidate_stale" => {
             rollback(conn);
-            supersede_candidate(conn, roots, &candidate)?;
+            supersede_candidate(conn, roots, candidate)?;
             Ok(json!({"action": "no_match"}))
         }
         Err(error) => {
@@ -826,25 +963,33 @@ fn create_new_item_response_inner(
     let Some(candidate) = move_target_candidate(conn, candidate_id)? else {
         return Ok(json!({"action": "no_match"}));
     };
-    if !candidate_file_is_current(roots, &candidate)? {
-        supersede_candidate(conn, roots, &candidate)?;
+    create_new_item_loaded(conn, roots, &candidate, inherit_tag_item_ids, None)
+}
+
+fn create_new_item_loaded(
+    conn: &Connection,
+    roots: Option<&MediaRoots>,
+    candidate: &MoveTargetCandidate,
+    inherit_tag_item_ids: &[i64],
+    existing_proof: Option<&VerifiedCandidateProof>,
+) -> Result<Value> {
+    let Some(proof) = candidate_file_is_current_proof(roots, candidate, existing_proof)? else {
+        supersede_candidate(conn, roots, candidate)?;
         return Ok(json!({"action": "no_match"}));
-    }
+    };
 
     // Do media I/O before BEGIN IMMEDIATE; a probe must not hold the SQLite
     // write lock while reading a JPEG header or invoking ffprobe.
     let media_type = inferred_media_type(&candidate.file_name, &candidate.media_type);
-    let (width, height) = candidate_dimensions(roots, &candidate, &media_type);
+    let (width, height) = candidate_dimensions(roots, candidate, &media_type);
 
     conn.execute_batch("BEGIN IMMEDIATE")
         .context("begin scan-candidate create-new-item")?;
     let result = (|| -> Result<Option<i64>> {
-        if !candidate_row_is_unchanged(conn, &candidate)?
-            || !candidate_stat_is_current(roots, &candidate)
+        if !candidate_row_is_unchanged(conn, candidate)?
+            || !candidate_stat_is_current(roots, candidate)
+            || !proof.matches_live_stat()
         {
-            bail!("candidate_stale");
-        }
-        if candidate.hash_status == "done" && !candidate_content_is_current(roots, &candidate) {
             bail!("candidate_stale");
         }
         let occupied = conn
@@ -859,7 +1004,7 @@ fn create_new_item_response_inner(
             return Ok(None);
         }
 
-        let detected_raw = candidate_detected_raw(&candidate);
+        let detected_raw = candidate_detected_raw(candidate);
         let inserted = conn.execute(
             "
             INSERT INTO items
@@ -930,6 +1075,7 @@ fn create_new_item_response_inner(
         Ok(Some(item_id)) => {
             conn.execute_batch("COMMIT")
                 .context("commit scan-candidate create-new-item")?;
+            crate::artists::invalidate_artists_cache();
             Ok(json!({"action": "new", "item_id": item_id}))
         }
         Ok(None) => {
@@ -938,7 +1084,7 @@ fn create_new_item_response_inner(
         }
         Err(error) if error.to_string() == "candidate_stale" => {
             rollback(conn);
-            supersede_candidate(conn, roots, &candidate)?;
+            supersede_candidate(conn, roots, candidate)?;
             Ok(json!({"action": "no_match"}))
         }
         Err(error) => {
@@ -1245,13 +1391,32 @@ pub fn resolve_scan_candidate_response_with_roots(
     roots: &MediaRoots,
     candidate_id: i64,
 ) -> Result<Value> {
-    let existing = resolve_existing_scan_candidate_response_with_roots(conn, roots, candidate_id)?;
-    if existing.get("action").and_then(|value| value.as_str()) != Some("no_match") {
-        return Ok(existing);
-    }
+    resolve_scan_candidate_response_with_proof(conn, roots, candidate_id, None)
+}
+
+pub(crate) fn resolve_scan_candidate_response_with_proof(
+    conn: &Connection,
+    roots: &MediaRoots,
+    candidate_id: i64,
+    existing_proof: Option<VerifiedCandidateProof>,
+) -> Result<Value> {
     let Some(candidate) = move_target_candidate(conn, candidate_id)? else {
         return Ok(json!({"action": "missing"}));
     };
+    let Some(proof) =
+        candidate_file_is_current_proof(Some(roots), &candidate, existing_proof.as_ref())?
+    else {
+        supersede_candidate(conn, Some(roots), &candidate)?;
+        return Ok(json!({"action": "no_match", "reason": "candidate_stale"}));
+    };
+    let existing =
+        resolve_existing_scan_candidate_loaded(conn, Some(roots), &candidate, Some(&proof))?;
+    if existing.get("action").and_then(|value| value.as_str()) != Some("no_match") {
+        return Ok(existing);
+    }
+    if existing.get("reason").and_then(|value| value.as_str()) == Some("candidate_stale") {
+        return Ok(existing);
+    }
 
     let inode_ids = missing_inode_ids(conn, &candidate)?;
     if inode_ids.len() == 1 {
@@ -1259,12 +1424,13 @@ pub fn resolve_scan_candidate_response_with_roots(
             create_scan_move_candidate(conn, &candidate, Some(inode_ids[0]), "target_occupied")?;
             return Ok(json!({"action": "candidate", "reason": "target_occupied"}));
         }
-        return apply_scan_candidate_move_response_with_roots(
+        return apply_scan_candidate_move_loaded(
             conn,
-            roots,
-            candidate.id,
+            Some(roots),
+            &candidate,
             inode_ids[0],
             "inode",
+            Some(&proof),
         );
     }
     if inode_ids.len() > 1 {
@@ -1280,12 +1446,13 @@ pub fn resolve_scan_candidate_response_with_roots(
             create_scan_move_candidate(conn, &candidate, Some(category_ids[0]), "target_occupied")?;
             return Ok(json!({"action": "candidate", "reason": "target_occupied"}));
         }
-        return apply_scan_candidate_move_response_with_roots(
+        return apply_scan_candidate_move_loaded(
             conn,
-            roots,
-            candidate.id,
+            Some(roots),
+            &candidate,
             category_ids[0],
             "category_rename",
+            Some(&proof),
         );
     }
     if category_ids.len() > 1 {
@@ -1299,7 +1466,7 @@ pub fn resolve_scan_candidate_response_with_roots(
         if has_missing_same_size(conn, &candidate)? {
             return waiting_for_hash(conn, candidate.id, "missing_hash_not_ready");
         }
-        return create_new_item_response_with_roots(conn, roots, candidate.id);
+        return create_new_item_loaded(conn, Some(roots), &candidate, &[], Some(&proof));
     }
 
     let hash_ids = missing_hash_ids(conn, &candidate)?;
@@ -1309,7 +1476,12 @@ pub fn resolve_scan_candidate_response_with_roots(
             create_scan_move_candidate(conn, &candidate, Some(hash_ids[0]), "target_occupied")?;
             return Ok(json!({"action": "candidate", "reason": "target_occupied"}));
         }
-        return apply_hash_unique_scan_candidate_response_with_roots(conn, roots, candidate.id);
+        return apply_hash_unique_scan_candidate_loaded(
+            conn,
+            Some(roots),
+            &candidate,
+            Some(&proof),
+        );
     }
     if hash_ids.len() == 1 && active_duplicates > 0 {
         create_scan_move_candidate(conn, &candidate, Some(hash_ids[0]), "hash_duplicate_active")?;
@@ -1332,7 +1504,7 @@ pub fn resolve_scan_candidate_response_with_roots(
     if has_unhashed_missing_same_size(conn, &candidate)? {
         return waiting_for_hash(conn, candidate.id, "missing_hash_not_ready");
     }
-    create_new_item_response_with_roots(conn, roots, candidate.id)
+    create_new_item_loaded(conn, Some(roots), &candidate, &[], Some(&proof))
 }
 
 /// Apply an inode or category-rename move that Python already resolved to a
@@ -1375,20 +1547,32 @@ fn apply_scan_candidate_move_response_inner(
     let Some(candidate) = move_target_candidate(conn, candidate_id)? else {
         return Ok(json!({"action": "no_match"}));
     };
-    if !candidate_file_is_current(roots, &candidate)? {
-        supersede_candidate(conn, roots, &candidate)?;
+    apply_scan_candidate_move_loaded(conn, roots, &candidate, item_id, reason, None)
+}
+
+fn apply_scan_candidate_move_loaded(
+    conn: &Connection,
+    roots: Option<&MediaRoots>,
+    candidate: &MoveTargetCandidate,
+    item_id: i64,
+    reason: &str,
+    existing_proof: Option<&VerifiedCandidateProof>,
+) -> Result<Value> {
+    if !ALLOWED_MOVE_REASONS.contains(&reason) {
         return Ok(json!({"action": "no_match"}));
     }
+    let Some(proof) = candidate_file_is_current_proof(roots, candidate, existing_proof)? else {
+        supersede_candidate(conn, roots, candidate)?;
+        return Ok(json!({"action": "no_match"}));
+    };
 
     conn.execute_batch("BEGIN IMMEDIATE")
         .context("begin scan-candidate move")?;
     let result = (|| -> Result<Option<String>> {
-        if !candidate_row_is_unchanged(conn, &candidate)?
-            || !candidate_stat_is_current(roots, &candidate)
+        if !candidate_row_is_unchanged(conn, candidate)?
+            || !candidate_stat_is_current(roots, candidate)
+            || !proof.matches_live_stat()
         {
-            bail!("candidate_stale");
-        }
-        if candidate.hash_status == "done" && !candidate_content_is_current(roots, &candidate) {
             bail!("candidate_stale");
         }
         let item = conn
@@ -1442,7 +1626,7 @@ fn apply_scan_candidate_move_response_inner(
             return Ok(None);
         }
 
-        let detected_raw = candidate_detected_raw(&candidate);
+        let detected_raw = candidate_detected_raw(candidate);
         conn.execute(
             "
             UPDATE items
@@ -1523,6 +1707,7 @@ fn apply_scan_candidate_move_response_inner(
         Ok(Some(_)) => {
             conn.execute_batch("COMMIT")
                 .context("commit scan-candidate move")?;
+            crate::artists::invalidate_artists_cache();
             Ok(json!({"action": "moved", "item_id": item_id, "reason": reason}))
         }
         Ok(None) => {
@@ -1531,7 +1716,7 @@ fn apply_scan_candidate_move_response_inner(
         }
         Err(error) if error.to_string() == "candidate_stale" => {
             rollback(conn);
-            supersede_candidate(conn, roots, &candidate)?;
+            supersede_candidate(conn, roots, candidate)?;
             Ok(json!({"action": "no_match"}))
         }
         Err(error) => {
@@ -1638,18 +1823,20 @@ fn apply_move_candidate_response_inner_with_roots(
     let Some(move_row) = move_row else {
         return Ok(json!({"action": "no_match"}));
     };
-    let candidate = if let Some(candidate_id) = move_row.scan_candidate_id.filter(|id| *id > 0) {
+    let (candidate, proof) = if let Some(candidate_id) =
+        move_row.scan_candidate_id.filter(|id| *id > 0)
+    {
         let Some(candidate) = move_target_candidate(conn, candidate_id)? else {
             return Ok(json!({"action": "no_match"}));
         };
         if candidate.artist_id != move_row.artist_id || candidate.file_path != move_row.new_path {
             return Ok(json!({"action": "no_match"}));
         }
-        if !candidate_file_is_current(roots, &candidate)? {
+        let Some(proof) = candidate_file_is_current_proof(roots, &candidate, None)? else {
             supersede_candidate(conn, roots, &candidate)?;
             return Ok(json!({"action": "no_match", "reason": "candidate_stale"}));
-        }
-        candidate
+        };
+        (candidate, proof)
     } else {
         return Ok(json!({"action": "no_match"}));
     };
@@ -1659,6 +1846,7 @@ fn apply_move_candidate_response_inner_with_roots(
     let result = (|| -> Result<Option<AppliedMoveOutcome>> {
         if !candidate_row_is_unchanged(conn, &candidate)?
             || !candidate_stat_is_current(roots, &candidate)
+            || !proof.matches_live_stat()
         {
             bail!("candidate_stale");
         }
@@ -1889,16 +2077,13 @@ fn apply_move_candidate_response_inner_with_roots(
                 },
             )
             .context("fetch linked scan candidate")?;
-        // SQLite now prevents candidate-row changes; repeat the filesystem
-        // check immediately before the durable path update.
+        // SQLite now prevents candidate-row changes; repeat the stat + Unix
+        // ctime check against the pre-transaction verified snapshot instead of
+        // re-hashing under the SQLite write lock.
         if !candidate_row_is_unchanged(conn, &candidate)?
             || !candidate_stat_is_current(roots, &candidate)
+            || !proof.matches_live_stat()
         {
-            bail!("candidate_stale");
-        }
-        // The update below persists content_hash with hash_status='done' when
-        // the candidate carries a digest; re-verify the bytes first.
-        if !content_hash.is_empty() && !candidate_content_is_current(roots, &candidate) {
             bail!("candidate_stale");
         }
         let file_name = path_file_name(&move_row.new_path).to_string();
@@ -2006,6 +2191,7 @@ fn apply_move_candidate_response_inner_with_roots(
         Ok(Some((item_id, reason, _old, _new, _artist))) => {
             conn.execute_batch("COMMIT")
                 .context("commit move-candidate apply")?;
+            crate::artists::invalidate_artists_cache();
             Ok(json!({"action": "moved", "item_id": item_id, "reason": reason}))
         }
         Ok(None) => {
@@ -2136,6 +2322,25 @@ pub fn mark_move_candidate_new_response(
     conn: &Connection,
     move_candidate_id: i64,
 ) -> Result<Value> {
+    mark_move_candidate_new_response_inner(conn, None, move_candidate_id)
+}
+
+/// Root-aware variant of [`mark_move_candidate_new_response`] that maps virtual
+/// roots and enforces configured media-root containment before promoting the
+/// linked scan candidate to a new item.
+pub fn mark_move_candidate_new_response_with_roots(
+    conn: &Connection,
+    roots: &MediaRoots,
+    move_candidate_id: i64,
+) -> Result<Value> {
+    mark_move_candidate_new_response_inner(conn, Some(roots), move_candidate_id)
+}
+
+fn mark_move_candidate_new_response_inner(
+    conn: &Connection,
+    roots: Option<&MediaRoots>,
+    move_candidate_id: i64,
+) -> Result<Value> {
     let scan_candidate_id: Option<Option<i64>> = conn
         .query_row(
             "
@@ -2152,7 +2357,10 @@ pub fn mark_move_candidate_new_response(
         return Ok(json!({"action": "missing", "reason": "scan_candidate_missing"}));
     };
 
-    let created = create_new_item_response(conn, scan_candidate_id)?;
+    let created = match roots {
+        Some(r) => create_new_item_response_with_roots(conn, r, scan_candidate_id)?,
+        None => create_new_item_response(conn, scan_candidate_id)?,
+    };
     if created.get("action").and_then(|a| a.as_str()) == Some("new") {
         conn.execute(
             "

@@ -198,6 +198,9 @@ pub fn reconcile_moving_recycle_entries(conn: &Connection) -> (usize, usize, usi
             }
         }
     }
+    if finalized > 0 || missing > 0 {
+        crate::artists::invalidate_artists_cache();
+    }
     (finalized, dropped, missing)
 }
 
@@ -345,21 +348,107 @@ pub fn set_recycle_target_setting(conn: &Connection, target: &str) -> Result<Str
     Ok(val.to_string())
 }
 
+pub(crate) struct RecycleBatchContext {
+    pub(crate) prefer_system: bool,
+    selected_columns: Vec<&'static str>,
+    missing_columns: Vec<&'static str>,
+    select_item_sql: String,
+    has_favorites: bool,
+}
+
+impl RecycleBatchContext {
+    pub(crate) fn prepare(conn: &Connection) -> Result<Self> {
+        ensure_recycle_schema(conn)?;
+        let recycle_target = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'recycle_target'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap_or_else(|_| "system".to_string());
+        let prefer_system = recycle_target != "app";
+        let available = conn
+            .prepare_cached("PRAGMA table_info(items)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+        let selected_columns: Vec<&'static str> = ITEM_COLUMNS
+            .iter()
+            .copied()
+            .filter(|column| available.contains(*column))
+            .collect();
+        let missing_columns: Vec<&'static str> = ITEM_COLUMNS
+            .iter()
+            .copied()
+            .filter(|column| !available.contains(*column))
+            .collect();
+        let select_item_sql = format!(
+            "SELECT {} FROM items WHERE id=?",
+            selected_columns.join(",")
+        );
+        // Pre-favorites schemas have no relationship to capture. Distinguish that
+        // known legacy case from a failed read of an existing favorites table.
+        let has_favorites: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_favorites')",
+                [],
+                |row| row.get(0),
+            )
+            .context("check favorites schema for recycle snapshot")?;
+        Ok(Self {
+            prefer_system,
+            selected_columns,
+            missing_columns,
+            select_item_sql,
+            has_favorites,
+        })
+    }
+}
+
 pub fn capture_item_snapshot(conn: &Connection, item_id: i64) -> Result<(Value, Vec<i64>, bool)> {
     let available = conn
-        .prepare("PRAGMA table_info(items)")?
+        .prepare_cached("PRAGMA table_info(items)")?
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
-    let selected = ITEM_COLUMNS
+    let selected_columns: Vec<&'static str> = ITEM_COLUMNS
         .iter()
         .copied()
         .filter(|column| available.contains(*column))
-        .collect::<Vec<_>>();
-    let sql = format!("SELECT {} FROM items WHERE id=?", selected.join(","));
-    let mut stmt = conn.prepare(&sql)?;
+        .collect();
+    let missing_columns: Vec<&'static str> = ITEM_COLUMNS
+        .iter()
+        .copied()
+        .filter(|column| !available.contains(*column))
+        .collect();
+    let select_item_sql = format!(
+        "SELECT {} FROM items WHERE id=?",
+        selected_columns.join(",")
+    );
+    let has_favorites: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_favorites')",
+            [],
+            |row| row.get(0),
+        )
+        .context("check favorites schema for recycle snapshot")?;
+    let ctx = RecycleBatchContext {
+        prefer_system: true,
+        selected_columns,
+        missing_columns,
+        select_item_sql,
+        has_favorites,
+    };
+    capture_item_snapshot_with_ctx(conn, item_id, &ctx)
+}
+
+pub(crate) fn capture_item_snapshot_with_ctx(
+    conn: &Connection,
+    item_id: i64,
+    ctx: &RecycleBatchContext,
+) -> Result<(Value, Vec<i64>, bool)> {
+    let mut stmt = conn.prepare_cached(&ctx.select_item_sql)?;
     let snapshot = stmt.query_row([item_id], |row| {
         let mut value = serde_json::Map::new();
-        for (index, column) in selected.iter().enumerate() {
+        for (index, column) in ctx.selected_columns.iter().enumerate() {
             let raw: rusqlite::types::Value = row.get(index)?;
             value.insert(
                 (*column).to_string(),
@@ -372,34 +461,19 @@ pub fn capture_item_snapshot(conn: &Connection, item_id: i64) -> Result<(Value, 
                 },
             );
         }
-        for column in ITEM_COLUMNS
-            .iter()
-            .filter(|column| !available.contains(**column))
-        {
+        for column in &ctx.missing_columns {
             value.insert((*column).to_string(), Value::Null);
         }
         Ok(Value::Object(value))
     })?;
     let tags = conn
-        .prepare("SELECT tag_id FROM item_tags WHERE item_id=? ORDER BY tag_id")?
+        .prepare_cached("SELECT tag_id FROM item_tags WHERE item_id=? ORDER BY tag_id")?
         .query_map([item_id], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
-    // Pre-favorites schemas have no relationship to capture. Distinguish that
-    // known legacy case from a failed read of an existing favorites table.
-    let has_favorites: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_favorites')",
-            [],
-            |row| row.get(0),
-        )
-        .context("check favorites schema for recycle snapshot")?;
-    let favorite: bool = if has_favorites {
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM item_favorites WHERE item_id=?)",
-            [item_id],
-            |row| row.get(0),
-        )
-        .context("read favorite for recycle snapshot")?
+    let favorite: bool = if ctx.has_favorites {
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM item_favorites WHERE item_id=?)")?
+            .query_row([item_id], |row| row.get(0))
+            .context("read favorite for recycle snapshot")?
     } else {
         false
     };
@@ -822,9 +896,12 @@ pub fn restore_recycle_entry(
         Ok(())
     })();
     match restored {
-        Ok(()) => Ok(
-            json!({"ok":true,"id":entry_id,"item_id":item_id,"restored_to":target.to_string_lossy()}),
-        ),
+        Ok(()) => {
+            crate::artists::invalidate_artists_cache();
+            Ok(
+                json!({"ok":true,"id":entry_id,"item_id":item_id,"restored_to":target.to_string_lossy()}),
+            )
+        }
         Err(error) => {
             match move_file_from_authorized_path_no_overwrite(&target, &recycled_path, roots) {
                 Ok(()) => {
@@ -980,9 +1057,12 @@ pub fn purge_recycle_entry(
             // The entry's file is already gone (emptied from the desktop trash),
             // so the mirrored directory chain it needed is usually empty now.
             prune_sys_parents = true;
-        } else if recycled_path.is_file()
-            && recycle_source_is_trusted(&recycled_path, Path::new(&original), Some(roots))
-        {
+        } else if std::fs::symlink_metadata(&recycled_path).is_ok() {
+            if !recycled_path.is_file()
+                || !recycle_source_is_trusted(&recycled_path, Path::new(&original), Some(roots))
+            {
+                return Err(conflict("recycled file is missing or untrusted"));
+            }
             match std::fs::remove_file(&recycled_path) {
                 Ok(()) => {
                     file_removed = true;
@@ -1059,6 +1139,53 @@ pub fn clear_recycle_entries(
     let mut system_kept = 0;
     let mut failed = 0;
     let mut failed_paths: Vec<String> = Vec::new();
+    let mut pending_deletes: Vec<(i64, PathBuf, bool)> = Vec::with_capacity(200);
+    let flush_deletes = |conn: &Connection,
+                         batch: &mut Vec<(i64, PathBuf, bool)>,
+                         cleared_count: &mut usize,
+                         failed: &mut usize,
+                         failed_paths: &mut Vec<String>| {
+        if batch.is_empty() {
+            return;
+        }
+        let batch_ok = (|| -> rusqlite::Result<()> {
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut stmt = tx.prepare_cached("DELETE FROM recycle_entries WHERE id=?")?;
+                for (id, _, _) in batch.iter() {
+                    stmt.execute([id])?;
+                }
+            }
+            tx.commit()
+        })();
+        if batch_ok.is_ok() {
+            for (_, recycled_path, prune_sys_parents) in batch.drain(..) {
+                *cleared_count += 1;
+                if prune_sys_parents {
+                    prune_empty_system_trash_parents(&recycled_path);
+                }
+            }
+            return;
+        }
+        // Fallback to per-row deletes if the batch transaction failed so
+        // individual successes and exact failure paths are preserved.
+        for (id, recycled_path, prune_sys_parents) in batch.drain(..) {
+            if conn
+                .execute("DELETE FROM recycle_entries WHERE id=?", [id])
+                .is_ok()
+            {
+                *cleared_count += 1;
+                if prune_sys_parents {
+                    prune_empty_system_trash_parents(&recycled_path);
+                }
+            } else {
+                *failed += 1;
+                if failed_paths.len() < 5 {
+                    failed_paths.push(format!("{}: record delete failed", recycled_path.display()));
+                }
+            }
+        }
+    };
     for (id, original, recycled) in rows {
         let recycled_path = PathBuf::from(&recycled);
         let is_sys_trash = crate::media_serve::is_fnos_system_trash_path(&recycled_path);
@@ -1074,9 +1201,19 @@ pub fn clear_recycle_entries(
             // Its file is already gone, so the mirrored directory chain it
             // needed is usually empty now.
             prune_sys_parents = true;
-        } else if recycled_path.is_file()
-            && recycle_source_is_trusted(&recycled_path, Path::new(&original), Some(roots))
-        {
+        } else if std::fs::symlink_metadata(&recycled_path).is_ok() {
+            if !recycled_path.is_file()
+                || !recycle_source_is_trusted(&recycled_path, Path::new(&original), Some(roots))
+            {
+                failed += 1;
+                if failed_paths.len() < 5 {
+                    failed_paths.push(format!(
+                        "{}: recycled file is missing or untrusted",
+                        recycled_path.display()
+                    ));
+                }
+                continue;
+            }
             match std::fs::remove_file(&recycled_path) {
                 Ok(()) => {
                     files_removed += 1;
@@ -1093,23 +1230,24 @@ pub fn clear_recycle_entries(
                 }
             }
         }
-        if conn
-            .execute("DELETE FROM recycle_entries WHERE id=?", [id])
-            .is_ok()
-        {
-            cleared_count += 1;
-            if prune_sys_parents {
-                prune_empty_system_trash_parents(&recycled_path);
-            }
-        } else {
-            // The file is gone but the row survived; reporting `failed: 0` here
-            // told the UI the bin was emptied while the entry stayed listed.
-            failed += 1;
-            if failed_paths.len() < 5 {
-                failed_paths.push(format!("{}: record delete failed", recycled_path.display()));
-            }
+        pending_deletes.push((id, recycled_path, prune_sys_parents));
+        if pending_deletes.len() >= 200 {
+            flush_deletes(
+                conn,
+                &mut pending_deletes,
+                &mut cleared_count,
+                &mut failed,
+                &mut failed_paths,
+            );
         }
     }
+    flush_deletes(
+        conn,
+        &mut pending_deletes,
+        &mut cleared_count,
+        &mut failed,
+        &mut failed_paths,
+    );
 
     Ok(json!({
         "ok": true,

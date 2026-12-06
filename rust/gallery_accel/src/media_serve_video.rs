@@ -5,8 +5,92 @@
 // re-exports in media_serve.rs, and `use super::*` keeps the parent helpers,
 // constants and imports in scope exactly as before the split.
 use super::*;
+use std::sync::atomic::AtomicBool;
 /// Maximum JPEG payload accepted from a single ffmpeg frame extraction (32 MiB).
 const MAX_VIDEO_FRAME_JPEG_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum seek timestamp accepted by `/api/file/video-frame` (24 hours).
+pub const MAX_VIDEO_FRAME_TIMESTAMP_SECS: f64 = 86_400.0;
+
+/// Validate and normalize a video frame seek timestamp (`t` seconds).
+///
+/// Rejects `NaN`, infinities, negative values, and timestamps beyond 24 hours,
+/// and normalizes `-0.0` to `0.0` so cache keys stay canonical.
+pub fn validate_video_frame_timestamp(t: f64) -> Option<f64> {
+    if !t.is_finite() || !(0.0..=MAX_VIDEO_FRAME_TIMESTAMP_SECS).contains(&t) {
+        return None;
+    }
+    Some(if t == 0.0 { 0.0 } else { t })
+}
+static VIDEO_FRAME_CACHE_CLEANUP_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static TRANSCODE_CACHE_CLEANUP_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct CacheGcFlightGuard(&'static AtomicBool);
+
+impl Drop for CacheGcFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Non-blocking wrapper around `serve_file_response` that offloads synchronous
+/// path canonicalization and allowlist checks off Tokio worker threads.
+pub(crate) async fn serve_file_response_offloaded(
+    path: &str,
+    roots: &MediaRoots,
+    headers: &HeaderMap,
+) -> Result<Response, (StatusCode, Value)> {
+    let path_owned = path.to_string();
+    let roots_owned = roots.clone();
+    let full = tokio::task::spawn_blocking(move || resolve_allowed_path(&path_owned, &roots_owned))
+        .await
+        .map_err(internal)?
+        .map_err(|e| (StatusCode::NOT_FOUND, json!({"error": e.to_string()})))?;
+    let opened = OpenedMedia::open(&full)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, json!({"error": e.to_string()})))?;
+    let (mime, disposition) = inline_media_headers(&full);
+    file_response(opened, &mime, disposition.as_deref(), headers, true).await
+}
+
+/// Non-blocking wrapper around `serve_text` that runs path resolution, stat,
+/// and bounded text reading inside a single `spawn_blocking` task.
+pub(crate) async fn serve_text_offloaded(
+    path: &str,
+    roots: &MediaRoots,
+) -> Result<Value, (StatusCode, Value)> {
+    let path_owned = path.to_string();
+    let roots_owned = roots.clone();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let full = resolve_allowed_path(&path_owned, &roots_owned)
+            .map_err(|e| (StatusCode::NOT_FOUND, json!({"error": e.to_string()})))?;
+        let name = full
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if media_type_for_file(&name) != Some("text") {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({"error": "not a text media file"}),
+            ));
+        }
+        let file = std::fs::File::open(&full).map_err(internal)?;
+        let size = file.metadata().map_err(internal)?.len();
+        let mut body = Vec::with_capacity(size.min(TEXT_PREVIEW_MAX_BYTES + 1) as usize);
+        file.take(TEXT_PREVIEW_MAX_BYTES + 1)
+            .read_to_end(&mut body)
+            .map_err(internal)?;
+        let truncated = body.len() as u64 > TEXT_PREVIEW_MAX_BYTES;
+        body.truncate(TEXT_PREVIEW_MAX_BYTES as usize);
+        Ok(json!({
+            "content": String::from_utf8_lossy(&body),
+            "truncated": truncated,
+            "size": size,
+        }))
+    })
+    .await
+    .map_err(internal)?
+}
 
 #[derive(Debug)]
 pub(crate) enum VideoFrameExtractError {
@@ -135,24 +219,24 @@ pub async fn video_frame_jpeg(
     roots: &MediaRoots,
     t: f64,
 ) -> Result<Vec<u8>, (StatusCode, Value)> {
-    let full = resolve_allowed_path(path, roots)
-        .map_err(|e| (StatusCode::NOT_FOUND, json!({"error": e.to_string()})))?;
-    let (cache_path, cached) = tokio::task::spawn_blocking({
-        let full = full.clone();
-        move || {
-            let cache_path = video_frame_cache_path(&full, t);
-            let cached = cache_path
-                .as_ref()
-                .and_then(|cache| std::fs::read(cache).ok().filter(|bytes| !bytes.is_empty()));
-            (cache_path, cached)
-        }
-    })
-    .await
-    .map_err(|error| internal(error.to_string()))?;
-    if let Some(bytes) = cached {
-        return Ok(bytes);
-    }
+    let Some(t) = validate_video_frame_timestamp(t) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid t parameter; expected finite number in 0..=86400"}),
+        ));
+    };
+    let path_owned = path.to_string();
+    let roots_owned = roots.clone();
     tokio::task::spawn_blocking(move || {
+        let full = resolve_allowed_path(&path_owned, &roots_owned)
+            .map_err(|e| (StatusCode::NOT_FOUND, json!({"error": e.to_string()})))?;
+        let cache_path = video_frame_cache_path_for_canonical(&full, t);
+        if let Some(bytes) = cache_path
+            .as_ref()
+            .and_then(|cache| std::fs::read(cache).ok().filter(|bytes| !bytes.is_empty()))
+        {
+            return Ok(bytes);
+        }
         let buf = extract_video_frame_jpeg_blocking(&full, t).map_err(|err| match err {
             VideoFrameExtractError::SlotBusy(msg) => {
                 (StatusCode::SERVICE_UNAVAILABLE, json!({"error": msg}))
@@ -192,7 +276,7 @@ fn video_frame_cache_max_bytes() -> u64 {
         .unwrap_or(DEFAULT_VIDEO_FRAME_CACHE_MAX_BYTES)
 }
 
-fn video_frame_cache_root() -> Option<PathBuf> {
+fn video_frame_cache_root_path() -> Option<PathBuf> {
     if video_frame_cache_max_bytes() == 0 {
         return None;
     }
@@ -208,14 +292,23 @@ fn video_frame_cache_root() -> Option<PathBuf> {
             PathBuf::from(preview).join("video-frames")
         }
     };
+    Some(root)
+}
+
+fn video_frame_cache_root() -> Option<PathBuf> {
+    let root = video_frame_cache_root_path()?;
     let _ = std::fs::create_dir_all(&root);
     Some(root)
 }
 
 pub(crate) fn video_frame_cache_path(full: &Path, t: f64) -> Option<PathBuf> {
-    let root = video_frame_cache_root()?;
-    let full = safe_canonicalize(full).ok()?;
-    let metadata = std::fs::metadata(&full).ok()?;
+    let canonical = safe_canonicalize(full).ok()?;
+    video_frame_cache_path_for_canonical(&canonical, t)
+}
+
+fn video_frame_cache_path_for_canonical(canonical_full: &Path, t: f64) -> Option<PathBuf> {
+    let root = video_frame_cache_root_path()?;
+    let metadata = std::fs::metadata(canonical_full).ok()?;
     let modified = metadata
         .modified()
         .ok()?
@@ -224,7 +317,7 @@ pub(crate) fn video_frame_cache_path(full: &Path, t: f64) -> Option<PathBuf> {
         .as_nanos();
     let mut hasher = blake3::Hasher::new();
     hasher.update(&VIDEO_FRAME_CACHE_VERSION.to_le_bytes());
-    hasher.update(full.to_string_lossy().as_bytes());
+    hasher.update(canonical_full.to_string_lossy().as_bytes());
     hasher.update(&metadata.len().to_le_bytes());
     hasher.update(&modified.to_le_bytes());
     hasher.update(&t.to_bits().to_le_bytes());
@@ -252,13 +345,33 @@ fn maybe_cleanup_video_frame_cache(root: &Path, reserve_bytes: u64) {
     if last > 0 && now.saturating_sub(last) < VIDEO_FRAME_CACHE_CLEANUP_INTERVAL {
         return;
     }
+    if VIDEO_FRAME_CACHE_CLEANUP_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let guard = CacheGcFlightGuard(&VIDEO_FRAME_CACHE_CLEANUP_IN_FLIGHT);
+    let last = VIDEO_FRAME_CACHE_LAST_CLEANUP.load(Ordering::Relaxed);
+    if last > 0 && now.saturating_sub(last) < VIDEO_FRAME_CACHE_CLEANUP_INTERVAL {
+        return;
+    }
     if VIDEO_FRAME_CACHE_LAST_CLEANUP
         .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
         .is_err()
     {
         return;
     }
-    let _ = cleanup_video_frame_cache(root, video_frame_cache_max_bytes(), reserve_bytes);
+    {
+        let root_buf = root.to_path_buf();
+        let max_bytes = video_frame_cache_max_bytes();
+        let _ = std::thread::Builder::new()
+            .name("video-frame-cache-gc".into())
+            .spawn(move || {
+                let _guard = guard;
+                let _ = cleanup_video_frame_cache(&root_buf, max_bytes, reserve_bytes);
+            });
+    }
 }
 
 pub(crate) fn cleanup_video_frame_cache(
@@ -268,7 +381,9 @@ pub(crate) fn cleanup_video_frame_cache(
 ) -> std::io::Result<usize> {
     let mut total = 0u64;
     let mut entries = Vec::new();
+    let now = SystemTime::now();
     for entry in walkdir::WalkDir::new(root)
+        .max_depth(3)
         .follow_links(false)
         .into_iter()
         .filter_map(Result::ok)
@@ -279,13 +394,13 @@ pub(crate) fn cleanup_video_frame_cache(
         // Crash leftovers are named `<name>.part-<pid>-<seq>`, so
         // `extension()` never yields `part` and the old test was dead: the
         // leftovers were neither reclaimed nor counted against the budget.
-        let part_name = entry.file_name().to_string_lossy().into_owned();
+        let part_name = entry.file_name().to_string_lossy();
         if part_name.ends_with(".part") || part_name.contains(".part-") {
             let stale = entry
                 .metadata()
                 .ok()
                 .and_then(|meta| meta.modified().ok())
-                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                .and_then(|modified| now.duration_since(modified).ok())
                 .map(|age| age >= Duration::from_secs(300))
                 .unwrap_or(false);
             if stale {
@@ -296,7 +411,9 @@ pub(crate) fn cleanup_video_frame_cache(
         if entry.path().extension().and_then(|ext| ext.to_str()) != Some("jpg") {
             continue;
         }
-        let metadata = entry.metadata()?;
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
         let size = metadata.len();
         let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
         total = total.saturating_add(size);
@@ -307,6 +424,9 @@ pub(crate) fn cleanup_video_frame_cache(
         .checked_div(10)
         .unwrap_or(0)
         .saturating_sub(reserve_bytes);
+    if max_bytes == 0 || total <= target {
+        return Ok(0);
+    }
     entries.sort_by_key(|(modified, _, _)| *modified);
     let mut removed = 0usize;
     for (_, size, path) in entries {
@@ -333,16 +453,28 @@ pub fn preview_jpeg_allowed(
     let full = resolve_allowed_path(path, roots)
         .map_err(|e| (StatusCode::NOT_FOUND, json!({"error": e.to_string()})))?;
     let max_edge = clamp_max_edge(max);
-    image_preview_bytes(&full.to_string_lossy(), max_edge)
-        .map_err(|e| (StatusCode::BAD_REQUEST, json!({"error": e.to_string()})))
+    crate::image_preview::image_preview_bytes_from_canonical(&full, max_edge).map_err(|e| {
+        if e.downcast_ref::<crate::image_preview::NoEmbeddedPreviewError>()
+            .is_some()
+        {
+            (StatusCode::NOT_FOUND, json!({"error": e.to_string()}))
+        } else if e.to_string().contains("concurrency slot busy") {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": e.to_string()}),
+            )
+        } else {
+            (StatusCode::BAD_REQUEST, json!({"error": e.to_string()}))
+        }
+    })
 }
 
 /// HTTP choke-point for content-hash of a client-supplied path.
 pub fn content_hash_allowed(path: &str, roots: &MediaRoots) -> Result<Value> {
-    use crate::content_hash::hash_file;
+    use crate::content_hash::{hash_file, DEFAULT_HASH_BUFFER_SIZE};
     let full = resolve_allowed_path(path, roots)?;
     let metadata = std::fs::metadata(&full)?;
-    let content_hash = hash_file(&full, 1024 * 1024)?;
+    let content_hash = hash_file(&full, DEFAULT_HASH_BUFFER_SIZE)?;
     // The resolved absolute path stays server-side only; responses must not
     // leak host paths to the client.
     log_info!("media: content hash resolved {path} -> {}", full.display());
@@ -354,10 +486,19 @@ pub fn content_hash_allowed(path: &str, roots: &MediaRoots) -> Result<Value> {
 }
 
 fn transcode_cache_root() -> PathBuf {
-    std::env::var("VIDEO_TRANSCODE_CACHE_DIR")
-        .or_else(|_| std::env::var("IMAGE_PREVIEW_CACHE_DIR"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("data/transcode-cache"))
+    if let Ok(val) = std::env::var("VIDEO_TRANSCODE_CACHE_DIR") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(val) = std::env::var("IMAGE_PREVIEW_CACHE_DIR") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("transcode-cache");
+        }
+    }
+    PathBuf::from("data/transcode-cache")
 }
 
 fn transcode_cache_max_bytes() -> u64 {
@@ -367,12 +508,23 @@ fn transcode_cache_max_bytes() -> u64 {
         .unwrap_or(DEFAULT_VIDEO_TRANSCODE_CACHE_MAX_BYTES)
 }
 
+fn maybe_cleanup_transcode_cache(root: &Path, max_bytes: u64, reserve_bytes: u64) {
+    if TRANSCODE_CACHE_CLEANUP_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _guard = CacheGcFlightGuard(&TRANSCODE_CACHE_CLEANUP_IN_FLIGHT);
+    let _ = cleanup_transcode_cache(root, max_bytes, reserve_bytes);
+}
+
 pub(crate) fn cleanup_transcode_cache(
     root: &Path,
     max_bytes: u64,
     reserve_bytes: u64,
 ) -> std::io::Result<usize> {
-    if !root.is_dir() {
+    if max_bytes == 0 || !root.is_dir() {
         return Ok(0);
     }
     let mut total = 0u64;
@@ -405,6 +557,9 @@ pub(crate) fn cleanup_transcode_cache(
         .checked_div(10)
         .unwrap_or(0)
         .saturating_sub(reserve_bytes);
+    if total <= target {
+        return Ok(0);
+    }
     entries.sort_by_key(|(modified, _, _)| *modified);
     let mut removed = 0usize;
     for (_, size, path) in entries {
@@ -419,15 +574,16 @@ pub(crate) fn cleanup_transcode_cache(
     Ok(removed)
 }
 
-pub(crate) fn transcode_paths(
+fn transcode_paths_with_source(
     path: &str,
     roots: &MediaRoots,
-) -> Result<(String, PathBuf, PathBuf)> {
-    let full = safe_canonicalize(resolve_allowed_path(path, roots)?)?;
+) -> Result<(PathBuf, String, PathBuf, PathBuf, u64)> {
+    let full = resolve_allowed_path(path, roots)?;
     let metadata = std::fs::metadata(&full)?;
     if !metadata.is_file() {
         anyhow::bail!("video source is not a file");
     }
+    let source_len = metadata.len();
     let modified = metadata
         .modified()?
         .duration_since(UNIX_EPOCH)
@@ -436,11 +592,25 @@ pub(crate) fn transcode_paths(
         .to_le_bytes();
     let mut hasher = blake3::Hasher::new();
     hasher.update(full.to_string_lossy().as_bytes());
-    hasher.update(&metadata.len().to_le_bytes());
+    hasher.update(&source_len.to_le_bytes());
     hasher.update(&modified);
     let key = hasher.finalize().to_hex().to_string();
     let dir = transcode_cache_root().join(&key);
-    Ok((key, dir.join("index.m3u8"), dir.join(".running")))
+    Ok((
+        full,
+        key,
+        dir.join("index.m3u8"),
+        dir.join(".running"),
+        source_len,
+    ))
+}
+
+pub(crate) fn transcode_paths(
+    path: &str,
+    roots: &MediaRoots,
+) -> Result<(String, PathBuf, PathBuf)> {
+    let (_full, key, playlist, marker, _len) = transcode_paths_with_source(path, roots)?;
+    Ok((key, playlist, marker))
 }
 
 fn marker_is_fresh(marker: &Path) -> bool {
@@ -541,19 +711,8 @@ pub fn video_transcode_status(path: &str, roots: &MediaRoots) -> Value {
 }
 
 pub fn start_video_transcode(path: &str, roots: &MediaRoots) -> Result<Value> {
-    let full = resolve_allowed_path(path, roots)?;
-    let (key, playlist, marker) = transcode_paths(path, roots)?;
-    let reserve = std::fs::metadata(&full)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
-    let _ = cleanup_transcode_cache(
-        &transcode_cache_root(),
-        transcode_cache_max_bytes(),
-        reserve,
-    );
-    if let Some(parent) = playlist.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
+    let (full, key, playlist, marker, reserve) = transcode_paths_with_source(path, roots)?;
+    // Return immediately on cache hits before triggering a WalkDir GC sweep.
     if playlist.is_file() {
         return Ok(json!({
             "ok": true,
@@ -561,6 +720,14 @@ pub fn start_video_transcode(path: &str, roots: &MediaRoots) -> Result<Value> {
             "ready": true,
             "key": key
         }));
+    }
+    maybe_cleanup_transcode_cache(
+        &transcode_cache_root(),
+        transcode_cache_max_bytes(),
+        reserve,
+    );
+    if let Some(parent) = playlist.parent() {
+        std::fs::create_dir_all(parent).ok();
     }
     let _ = std::fs::remove_file(transcode_error_marker(&marker));
     if !claim_transcode_marker(&marker)? {
@@ -641,21 +808,12 @@ pub fn start_video_transcode(path: &str, roots: &MediaRoots) -> Result<Value> {
     }))
 }
 
-pub async fn serve_transcoded_hls(
-    path: &str,
-    roots: &MediaRoots,
-    _headers: &HeaderMap,
+async fn serve_transcoded_playlist_file(
+    key: &str,
+    playlist: &Path,
 ) -> Result<Response, (StatusCode, Value)> {
-    let (key, playlist, _) = transcode_paths(path, roots)
-        .map_err(|e| (StatusCode::NOT_FOUND, json!({"error": e.to_string()})))?;
-    if !playlist.is_file() {
-        return Err((
-            StatusCode::NOT_FOUND,
-            json!({"error": "transcoded playlist not ready"}),
-        ));
-    }
-    let raw = tokio::fs::read(&playlist).await.map_err(internal)?;
-    let rewritten = rewrite_transcoded_playlist(&key, &raw).map_err(internal)?;
+    let raw = tokio::fs::read(playlist).await.map_err(internal)?;
+    let rewritten = rewrite_transcoded_playlist(key, &raw).map_err(internal)?;
     let len = rewritten.len();
     Response::builder()
         .status(StatusCode::OK)
@@ -664,6 +822,29 @@ pub async fn serve_transcoded_hls(
         .header(header::CONTENT_LENGTH, len)
         .body(Body::from(rewritten))
         .map_err(internal)
+}
+
+pub async fn serve_transcoded_hls(
+    path: &str,
+    roots: &MediaRoots,
+    _headers: &HeaderMap,
+) -> Result<Response, (StatusCode, Value)> {
+    let path_owned = path.to_string();
+    let roots_owned = roots.clone();
+    let (key, playlist) = tokio::task::spawn_blocking(move || {
+        let (key, playlist, _) = transcode_paths(&path_owned, &roots_owned)
+            .map_err(|e| (StatusCode::NOT_FOUND, json!({"error": e.to_string()})))?;
+        if !playlist.is_file() {
+            return Err((
+                StatusCode::NOT_FOUND,
+                json!({"error": "transcoded playlist not ready"}),
+            ));
+        }
+        Ok::<_, (StatusCode, Value)>((key, playlist))
+    })
+    .await
+    .map_err(internal)??;
+    serve_transcoded_playlist_file(&key, &playlist).await
 }
 
 fn rewrite_transcoded_playlist(key: &str, body: &[u8]) -> Result<Vec<u8>> {
@@ -707,23 +888,40 @@ pub async fn serve_transcoded_hls_segment(
     {
         return Err((StatusCode::NOT_FOUND, json!({"error": "segment not found"})));
     }
-    let root = transcode_cache_root();
-    let key_dir = root.join(key);
-    let full = key_dir.join(segment);
-    let key_dir = safe_canonicalize(&key_dir)
-        .map_err(|_| (StatusCode::NOT_FOUND, json!({"error": "segment not found"})))?;
-    let full = safe_canonicalize(&full)
-        .map_err(|_| (StatusCode::NOT_FOUND, json!({"error": "segment not found"})))?;
-    if !full.starts_with(&key_dir) || !full.is_file() {
-        return Err((StatusCode::NOT_FOUND, json!({"error": "segment not found"})));
-    }
+    let key_owned = key.to_string();
+    let segment_owned = segment.to_string();
+    let full = tokio::task::spawn_blocking(move || {
+        let root = transcode_cache_root();
+        let key_dir = root.join(&key_owned);
+        let full = key_dir.join(&segment_owned);
+        let key_dir = safe_canonicalize(&key_dir)
+            .map_err(|_| (StatusCode::NOT_FOUND, json!({"error": "segment not found"})))?;
+        let full = safe_canonicalize(&full)
+            .map_err(|_| (StatusCode::NOT_FOUND, json!({"error": "segment not found"})))?;
+        if !full.starts_with(&key_dir) || !full.is_file() {
+            return Err((StatusCode::NOT_FOUND, json!({"error": "segment not found"})));
+        }
+        Ok::<_, (StatusCode, Value)>(full)
+    })
+    .await
+    .map_err(internal)??;
     // Same constructor as every other media route: one open, one validator,
     // one place that decides 200 / 206 / 304. This route used to carry its own
     // copy of the range logic, which is how it drifted into answering 416 for a
     // `Range` the media route would have ignored.
     let opened = OpenedMedia::open(&full).await.map_err(internal)?;
     let (mime, disposition) = inline_media_headers(&full);
-    file_response(opened, &mime, disposition.as_deref(), headers, true).await
+    let mut response = file_response(opened, &mime, disposition.as_deref(), headers, true).await?;
+    if matches!(
+        response.status(),
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED
+    ) {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("private, max-age=31536000, immutable"),
+        );
+    }
+    Ok(response)
 }
 
 /// Compatible progressive stream: serve original with Range (ffmpeg filter optional later).
@@ -732,20 +930,28 @@ pub async fn serve_video_compatible(
     roots: &MediaRoots,
     headers: &HeaderMap,
 ) -> Result<Response, (StatusCode, Value)> {
-    serve_file_response(path, roots, headers).await
+    serve_file_response_offloaded(path, roots, headers).await
 }
 
 pub async fn serve_video_hls(
     path: &str,
     roots: &MediaRoots,
-    headers: &HeaderMap,
+    _headers: &HeaderMap,
 ) -> Result<Response, (StatusCode, Value)> {
-    // Prefer transcoded playlist when ready; else 404 so UI falls back.
-    match video_transcode_status(path, roots) {
-        status if status.get("ready") == Some(&json!(true)) => {
-            serve_transcoded_hls(path, roots, headers).await
-        }
-        _ => Err((
+    // Prefer transcoded playlist when ready; compute transcode_paths once on
+    // the blocking pool instead of twice via video_transcode_status + serve_transcoded_hls.
+    let path_owned = path.to_string();
+    let roots_owned = roots.clone();
+    let ready =
+        tokio::task::spawn_blocking(move || match transcode_paths(&path_owned, &roots_owned) {
+            Ok((key, playlist, _)) if playlist.is_file() => Some((key, playlist)),
+            _ => None,
+        })
+        .await
+        .map_err(internal)?;
+    match ready {
+        Some((key, playlist)) => serve_transcoded_playlist_file(&key, &playlist).await,
+        None => Err((
             StatusCode::NOT_FOUND,
             json!({"error": "hls_not_ready", "hint": "POST /api/file/video-transcode first"}),
         )),

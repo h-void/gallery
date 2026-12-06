@@ -121,8 +121,3 @@ fn fallback_canonicalize(path: &Path) -> io::Result<PathBuf> {
     }
     Ok(PathBuf::from(format!(r"\\?\{}", s)))
 }
-
-#[cfg(all(not(windows), test))]
-fn fallback_canonicalize(path: &Path) -> io::Result<PathBuf> {
-    normalize_components(path)
-}

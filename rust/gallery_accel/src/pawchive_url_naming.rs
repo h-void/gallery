@@ -45,6 +45,11 @@ pub fn build_posts_url(service: &str, user_id: &str, offset: u64) -> String {
     format!("{PAWCHIVE_API_BASE}/{service}/user/{user_id}?o={offset}")
 }
 
+/// Build official API creator announcements URL.
+pub fn build_announcements_url(service: &str, user_id: &str) -> String {
+    format!("{PAWCHIVE_API_BASE}/{service}/user/{user_id}/announcements")
+}
+
 /// The remote path as a resource key: without the URL decoration that names the
 /// same bytes.
 ///
@@ -92,23 +97,38 @@ pub fn build_file_url(path: &str, filename: Option<&str>) -> String {
 /// quietly reading another origin.
 const PAWCHIVE_ALLOWED_HOSTS: [&str; 2] = ["pawchive.pw", "file.pawchive.pw"];
 
-/// Whether an IP address is a private, loopback, or link-local restricted target.
+/// Whether an IP address is a private, loopback, link-local, or CGNAT restricted target.
 pub(crate) fn is_ip_private_or_restricted(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(ipv4) => {
+            let octets = ipv4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
             ipv4.is_loopback()
                 || ipv4.is_private()
                 || ipv4.is_link_local()
                 || ipv4.is_broadcast()
                 || ipv4.is_unspecified()
-                || ipv4.octets()[0] == 0
+                || octets[0] == 0
+                || is_cgnat
         }
         std::net::IpAddr::V6(ipv6) => {
-            ipv6.is_loopback()
-                || ipv6.is_unspecified()
-                || (ipv6.segments()[0] & 0xffc0) == 0xfe80
-                || (ipv6.segments()[0] & 0xfe00) == 0xfc00
+            if ipv6.is_loopback() || ipv6.is_unspecified() {
+                return true;
+            }
+            if let Some(v4) = ipv6.to_ipv4_mapped().or_else(|| ipv6.to_ipv4()) {
+                return is_ip_private_or_restricted(std::net::IpAddr::V4(v4));
+            }
+            (ipv6.segments()[0] & 0xffc0) == 0xfe80 || (ipv6.segments()[0] & 0xfe00) == 0xfc00
         }
+    }
+}
+
+/// Resolve a hostname through the system resolver for redirect IP validation.
+fn system_dns_resolver(host: &str) -> Vec<std::net::IpAddr> {
+    use std::net::ToSocketAddrs;
+    match (host, 443).to_socket_addrs() {
+        Ok(addrs) => addrs.map(|addr| addr.ip()).collect(),
+        Err(_) => Vec::new(),
     }
 }
 
@@ -177,7 +197,8 @@ pub fn redirected_host_is_allowed(url: &url::Url) -> bool {
 /// The redirect policy both Pawchive clients use: the same fixed-host rule for
 /// every hop, HTTPS-only, port 443 only, max 5 hops, and no private IP targets.
 pub fn pawchive_redirect_policy() -> reqwest::redirect::Policy {
-    pawchive_redirect_policy_with_resolver(None)
+    let resolver: ArcDnsResolver = std::sync::Arc::new(system_dns_resolver);
+    pawchive_redirect_policy_with_resolver(Some(resolver))
 }
 
 /// Redirect policy allowing an optional custom DNS resolver hook for testing.
@@ -653,18 +674,28 @@ impl<'a> PostNamingContext<'a> {
         )
     }
 
+    fn safe_post_id_for_filename(&self) -> String {
+        let safe = sanitize_path_component(self.post_id);
+        if safe.is_empty() {
+            "unknown".to_string()
+        } else {
+            safe
+        }
+    }
+
     /// 外链的文件名：`links {title} {id}.txt`
     pub fn format_links_filename(&self) -> String {
         let safe_title = sanitize_path_component(self.title);
+        let safe_id = self.safe_post_id_for_filename();
         // The clamp has to see the rendered result: the title is clamped on
         // its own first, and `links ` + 255 bytes + ` {id}.txt` on top of that
         // overshot the filesystem's name limit and failed the whole text
         // publish with ENAMETOOLONG.
         clamp_name_bytes(
             &if safe_title.is_empty() {
-                format!("links {}.txt", self.post_id)
+                format!("links {safe_id}.txt")
             } else {
-                format!("links {} {}.txt", safe_title, self.post_id)
+                format!("links {safe_title} {safe_id}.txt")
             },
             MAX_RENDERED_NAME_BYTES,
         )
@@ -672,7 +703,8 @@ impl<'a> PostNamingContext<'a> {
 
     /// 正文（Content）的文件名：`content {id}.txt`
     pub fn format_content_filename(&self) -> String {
-        format!("content {}.txt", self.post_id)
+        let safe_id = self.safe_post_id_for_filename();
+        clamp_name_bytes(&format!("content {safe_id}.txt"), MAX_RENDERED_NAME_BYTES)
     }
 
     /// Sanitized creator id, falling back to the display name when the caller

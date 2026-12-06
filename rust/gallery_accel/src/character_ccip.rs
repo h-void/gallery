@@ -31,6 +31,7 @@ const EMBEDDING_DIM: usize = 768;
 /// F1-optimal threshold (`diff = 0.21323 → cos = 0.5735`).
 const DEFAULT_THRESHOLD: f32 = 0.7174;
 const DEFAULT_MIN_GAP: f32 = 0.04;
+pub(crate) const CCIP_MEDIUM_THRESHOLD: f32 = 0.5739;
 const DEFAULT_MODEL_IDLE_TIMEOUT_SECONDS: u64 = 600;
 
 /// ONNX Runtime core the process is locked to. A process can only initialize
@@ -567,6 +568,83 @@ fn append_fallback_reason(slot: &mut Option<String>, reason: String) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProviderStep {
+    TryCuda,
+    TryOpenVino,
+    CpuOnly,
+}
+
+/// Decide which execution provider to initialize given the requested mode,
+/// locked ORT core, detected GPUs, and CPU fallback policy.
+///
+/// Enforces `CHARACTER_ALLOW_CPU_FALLBACK=0` when CUDA is explicitly requested
+/// (or preferred in `auto` on an NVIDIA-only host) and the CUDA ORT core is
+/// unavailable, and records `fallback_reason` whenever CPU fallback is allowed.
+fn resolve_provider_plan(
+    provider: &str,
+    core: OrtCoreType,
+    has_nvidia_gpu: bool,
+    has_intel_gpu: bool,
+    allow_cpu_fallback: bool,
+    fallback_reason: &mut Option<String>,
+) -> Result<ProviderStep> {
+    if provider == "cpu" {
+        return Ok(ProviderStep::CpuOnly);
+    }
+    if matches!(provider, "auto" | "cuda") {
+        if core == OrtCoreType::Cuda {
+            return Ok(ProviderStep::TryCuda);
+        }
+        if provider == "cuda" {
+            let reason = format!(
+                "CUDAExecutionProvider unavailable: CUDA ORT runtime is not ready (ort_core={})",
+                core.label()
+            );
+            if !allow_cpu_fallback {
+                return Err(anyhow!("{reason}"));
+            }
+            append_fallback_reason(fallback_reason, reason);
+            return Ok(ProviderStep::CpuOnly);
+        }
+        // provider == "auto" and core != Cuda
+        if has_nvidia_gpu {
+            let reason = format!(
+                "CUDAExecutionProvider unavailable: CUDA ORT runtime is not ready (ort_core={})",
+                core.label()
+            );
+            if has_intel_gpu {
+                append_fallback_reason(fallback_reason, reason);
+                return Ok(ProviderStep::TryOpenVino);
+            }
+            if !allow_cpu_fallback {
+                return Err(anyhow!("{reason}"));
+            }
+            append_fallback_reason(fallback_reason, reason);
+            return Ok(ProviderStep::CpuOnly);
+        }
+        if has_intel_gpu {
+            return Ok(ProviderStep::TryOpenVino);
+        }
+        return Ok(ProviderStep::CpuOnly);
+    }
+    if provider == "openvino" {
+        if core != OrtCoreType::Cuda {
+            return Ok(ProviderStep::TryOpenVino);
+        }
+        let reason = format!(
+            "OpenVINOExecutionProvider unavailable: process is locked to ORT core {}",
+            core.label()
+        );
+        if !allow_cpu_fallback {
+            return Err(anyhow!("{reason}"));
+        }
+        append_fallback_reason(fallback_reason, reason);
+        return Ok(ProviderStep::CpuOnly);
+    }
+    Ok(ProviderStep::CpuOnly)
+}
+
 fn load_session() -> Result<&'static Mutex<CcipSessionSlot>> {
     let slot = session_slot();
     // Fast path: a session (or cached failure) is already recorded.
@@ -617,16 +695,35 @@ fn load_session() -> Result<&'static Mutex<CcipSessionSlot>> {
             if !path.is_file() {
                 return Err(anyhow!("model file missing: {}", path.display()));
             }
-            if force_cpu_only() {
-                return build_cpu_session(&path);
-            }
+            // Always initialize ORT through `ensure_ort_loaded()` (including
+            // explicit `cpu` mode) so `ORT_CORE` is populated and co-located
+            // `libonnxruntime.so*` discovery runs consistently.
             let (core, mut fallback_reason) = ensure_ort_loaded()?;
-            let auto_provider = provider_lower() == "auto";
-            // auto/cuda: CUDA session when the process is locked to the CUDA
-            // core; failures fall back to CPU only (never OpenVINO on a CUDA
-            // core).
-            if want_cuda() && core == OrtCoreType::Cuda {
-                match build_cuda_session(&path) {
+            if force_cpu_only() {
+                let mut session = build_cpu_session(&path)?;
+                session.fallback_reason = fallback_reason;
+                return Ok(session);
+            }
+            let nvidia_gpu = if want_cuda() && core != OrtCoreType::Cuda {
+                crate::runtime_prepare::has_nvidia_gpu()
+            } else {
+                false
+            };
+            let intel_gpu = if want_openvino() && core != OrtCoreType::Cuda {
+                crate::runtime_prepare::has_intel_gpu()
+            } else {
+                false
+            };
+            let plan = resolve_provider_plan(
+                &provider_lower(),
+                core,
+                nvidia_gpu,
+                intel_gpu,
+                allow_cpu_fallback(),
+                &mut fallback_reason,
+            )?;
+            match plan {
+                ProviderStep::TryCuda => match build_cuda_session(&path) {
                     Ok(mut sess) => {
                         sess.fallback_reason = fallback_reason;
                         return Ok(sess);
@@ -639,29 +736,26 @@ fn load_session() -> Result<&'static Mutex<CcipSessionSlot>> {
                         log_error!("gallery-accel: CUDA EP failed ({e}); falling back to CPU EP");
                     }
                     Err(e) => return Err(e),
-                }
-            }
-            // auto/openvino: OpenVINO session on the bundled core. In `auto`
-            // mode this is only attempted when an Intel GPU was detected, so
-            // AMD-only machines never take the OpenVINO path.
-            if want_openvino() && core != OrtCoreType::Cuda {
-                let intel_gpu = crate::runtime_prepare::has_intel_gpu();
-                if !auto_provider || intel_gpu {
-                    match build_openvino_session(&path) {
-                        Ok(mut sess) => {
-                            sess.fallback_reason = fallback_reason;
-                            return Ok(sess);
-                        }
-                        Err(e) if allow_cpu_fallback() => {
-                            append_fallback_reason(
-                                &mut fallback_reason,
-                                format!("OpenVINOExecutionProvider failed: {e}"),
-                            );
-                            log_error!(
-                                "gallery-accel: OpenVINO GPU failed ({e}); falling back to CPU EP"
-                            );
-                        }
-                        Err(e) => return Err(e),
+                },
+                ProviderStep::TryOpenVino => match build_openvino_session(&path) {
+                    Ok(mut sess) => {
+                        sess.fallback_reason = fallback_reason;
+                        return Ok(sess);
+                    }
+                    Err(e) if allow_cpu_fallback() => {
+                        append_fallback_reason(
+                            &mut fallback_reason,
+                            format!("OpenVINOExecutionProvider failed: {e}"),
+                        );
+                        log_error!(
+                            "gallery-accel: OpenVINO GPU failed ({e}); falling back to CPU EP"
+                        );
+                    }
+                    Err(e) => return Err(e),
+                },
+                ProviderStep::CpuOnly => {
+                    if let Some(ref reason) = fallback_reason {
+                        log_error!("gallery-accel: {reason}; falling back to CPU EP");
                     }
                 }
             }
@@ -824,22 +918,53 @@ fn l2_normalize(mut v: Vec<f32>) -> Result<Vec<f32>> {
     Ok(v)
 }
 
+const RECOGNITION_DEFAULT_MAX_SOURCE_PIXELS: u64 = 89_478_485;
+
+fn recognition_max_source_pixels() -> u64 {
+    std::env::var("IMAGE_PREVIEW_MAX_SOURCE_PIXELS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(RECOGNITION_DEFAULT_MAX_SOURCE_PIXELS)
+}
+
+fn decode_rgb_with_limits(path: &Path, max_pixels: u64) -> Result<image::RgbImage> {
+    use image::ImageDecoder;
+    let mut reader = image::ImageReader::open(path)
+        .with_context(|| format!("open image {}", path.display()))?
+        .with_guessed_format()
+        .with_context(|| format!("identify image format {}", path.display()))?;
+    let mut limits = image::Limits::default();
+    if max_pixels > 0 {
+        limits.max_alloc = Some(max_pixels.saturating_mul(4));
+    }
+    reader.limits(limits);
+    let decoder = reader
+        .into_decoder()
+        .with_context(|| format!("read image dimensions {}", path.display()))?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return Err(anyhow!("invalid image dimensions"));
+    }
+    if max_pixels > 0 && (width as u64).saturating_mul(height as u64) > max_pixels {
+        return Err(anyhow!(
+            "image dimensions {width}x{height} exceed recognition pixel limit ({max_pixels})"
+        ));
+    }
+    let img = image::DynamicImage::from_decoder(decoder)
+        .with_context(|| format!("decode image {}", path.display()))?;
+    Ok(img.to_rgb8())
+}
+
 /// Prefer disk preview thumb when present; return (rgb path source label).
 fn open_rgb_for_recognition(path: &Path) -> Result<(image::RgbImage, &'static str)> {
+    let max_pixels = recognition_max_source_pixels();
     if let Some(cache) = crate::image_preview::existing_preview_cache_file(path) {
-        if let Ok(reader) = image::ImageReader::open(&cache).and_then(|r| r.with_guessed_format()) {
-            if let Ok(img) = reader.decode() {
-                return Ok((img.to_rgb8(), "preview_cache"));
-            }
+        if let Ok(rgb) = decode_rgb_with_limits(&cache, max_pixels) {
+            return Ok((rgb, "preview_cache"));
         }
     }
-    let img = image::ImageReader::open(path)
-        .with_context(|| format!("open original image {}", path.display()))?
-        .with_guessed_format()
-        .with_context(|| format!("identify image format {}", path.display()))?
-        .decode()
-        .with_context(|| format!("decode original image {}", path.display()))?
-        .to_rgb8();
+    let img = decode_rgb_with_limits(path, max_pixels)
+        .with_context(|| format!("decode original image {}", path.display()))?;
     Ok((img, "original"))
 }
 
@@ -847,7 +972,13 @@ fn open_rgb_for_recognition(path: &Path) -> Result<(image::RgbImage, &'static st
 // Uses bilinear interpolation (standard for deep learning vision models and 4x
 // faster than CatmullRom cubic) and contiguous plane-slice unpacking for auto-vectorization.
 fn preprocess_rgb(img: &image::RgbImage) -> Vec<f32> {
-    let resized = image::imageops::resize(img, IMAGE_SIZE, IMAGE_SIZE, FilterType::Triangle);
+    let resized_owned;
+    let resized = if img.dimensions() == (IMAGE_SIZE, IMAGE_SIZE) {
+        img
+    } else {
+        resized_owned = image::imageops::resize(img, IMAGE_SIZE, IMAGE_SIZE, FilterType::Triangle);
+        &resized_owned
+    };
     let h = IMAGE_SIZE as usize;
     let w = IMAGE_SIZE as usize;
     let plane = h * w;
@@ -855,7 +986,7 @@ fn preprocess_rgb(img: &image::RgbImage) -> Vec<f32> {
     let (r_plane, rest) = data.split_at_mut(plane);
     let (g_plane, b_plane) = rest.split_at_mut(plane);
     let raw = resized.as_raw();
-    for (i, rgb) in raw.chunks_exact(3).enumerate() {
+    for (i, rgb) in raw.as_chunks::<3>().0.iter().enumerate() {
         r_plane[i] = rgb[0] as f32 / 255.0;
         g_plane[i] = rgb[1] as f32 / 255.0;
         b_plane[i] = rgb[2] as f32 / 255.0;
@@ -874,7 +1005,10 @@ fn run_embedding(data: Vec<f32>) -> Result<Vec<f32>> {
             .session
             .run(inputs![sess.input_name.as_str() => tensor])
             .map_err(|e| anyhow!("ccip session.run: {e}"))?;
-        let extracted = outputs[0]
+        let Some((_, first_output)) = outputs.iter().next() else {
+            return Err(anyhow!("ccip session.run returned no outputs"));
+        };
+        let extracted = first_output
             .try_extract_array::<f32>()
             .map_err(|e| anyhow!("extract embedding: {e}"))?;
         let flat: Vec<f32> = extracted.iter().copied().collect();
@@ -1050,7 +1184,8 @@ fn embed_video_path_with_source(path: &Path, item_id: i64) -> Result<(Vec<f32>, 
     Ok((emb, src))
 }
 
-/// Embed a gallery item (image via preview path, video via ffmpeg frame).
+/// Embed a gallery item (image via preview path, video via ffmpeg frame),
+/// consulting `ccip_item_embeddings` by `(content_hash, model_key)` when hashed.
 pub(crate) fn embed_item_with_roots(
     conn: &Connection,
     roots: &MediaRoots,
@@ -1058,7 +1193,8 @@ pub(crate) fn embed_item_with_roots(
 ) -> Result<(Vec<f32>, String, String, &'static str)> {
     let row = conn
         .query_row(
-            "SELECT file_path, file_name, media_type, COALESCE(is_archive,0)
+            "SELECT file_path, file_name, media_type, COALESCE(is_archive,0),
+                    CASE WHEN hash_status='done' THEN COALESCE(content_hash,'') ELSE '' END
              FROM items WHERE id=?",
             params![item_id],
             |r| {
@@ -1067,12 +1203,13 @@ pub(crate) fn embed_item_with_roots(
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2).unwrap_or_default(),
                     r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4).unwrap_or_default(),
                 ))
             },
         )
         .optional()?
         .ok_or_else(|| anyhow!("item not found"))?;
-    let (file_path, file_name, media_type, is_archive) = row;
+    let (file_path, file_name, media_type, is_archive, content_hash) = row;
     let media = if media_type.is_empty() {
         if is_archive != 0 {
             "archive".into()
@@ -1087,14 +1224,120 @@ pub(crate) fn embed_item_with_roots(
             "Item media type is not supported for character recognition"
         ));
     }
+    if !content_hash.is_empty() {
+        if let Some(cached) = lookup_db_item_embedding(conn, &content_hash) {
+            return Ok((cached, file_path, file_name, "sqlite_cache"));
+        }
+    }
     let path = authorized_media_path(roots, &file_path)
         .map_err(|_| anyhow!("item media path is not allowed"))?;
-    if media == "image" {
-        let (emb, src) = embed_image_path_with_source(&path)?;
-        return Ok((emb, file_path, file_name, src));
+    let (emb, src) = if media == "image" {
+        embed_image_path_with_source(&path)?
+    } else {
+        embed_video_path_with_source(&path, item_id)?
+    };
+    if !content_hash.is_empty() {
+        store_cached_item_embeddings_batch(conn, &[(&content_hash, &emb)]);
     }
-    let (emb, src) = embed_video_path_with_source(&path, item_id)?;
     Ok((emb, file_path, file_name, src))
+}
+
+pub(crate) fn embedding_model_cache_key() -> String {
+    let (repo, variant, file) = embedding_model_meta();
+    format!("{repo}|{variant}|{file}")
+}
+
+pub(crate) fn lookup_db_item_embedding(conn: &Connection, content_hash: &str) -> Option<Vec<f32>> {
+    if content_hash.is_empty() {
+        return None;
+    }
+    let model_key = embedding_model_cache_key();
+    let blob: Vec<u8> = conn
+        .query_row(
+            "SELECT embedding FROM ccip_item_embeddings WHERE content_hash = ?1 AND model_key = ?2",
+            params![content_hash, model_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()??;
+    parse_embedding_blob(&blob, EMBEDDING_DIM as i64)
+}
+
+pub(crate) fn load_cached_item_embeddings_batch(
+    conn: &Connection,
+    hashes: &[&str],
+) -> HashMap<String, Vec<f32>> {
+    let mut out = HashMap::new();
+    let unique: Vec<&str> = {
+        let mut seen = std::collections::HashSet::new();
+        hashes
+            .iter()
+            .copied()
+            .filter(|h| !h.is_empty() && seen.insert(*h))
+            .collect()
+    };
+    if unique.is_empty() {
+        return out;
+    }
+    let model_key = embedding_model_cache_key();
+    for chunk in unique.chunks(200) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT content_hash, embedding FROM ccip_item_embeddings
+             WHERE model_key = ? AND content_hash IN ({placeholders})"
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return out;
+        };
+        let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        bind.push(&model_key);
+        for h in chunk {
+            bind.push(h);
+        }
+        let Ok(rows) = stmt.query_map(bind.as_slice(), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        }) else {
+            return out;
+        };
+        for row in rows.flatten() {
+            if let Some(vec) = parse_embedding_blob(&row.1, EMBEDDING_DIM as i64) {
+                out.insert(row.0, vec);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn store_cached_item_embeddings_batch(conn: &Connection, pairs: &[(&str, &[f32])]) {
+    if pairs.is_empty() || conn.is_readonly(rusqlite::MAIN_DB).unwrap_or(true) {
+        return;
+    }
+    let model_key = embedding_model_cache_key();
+    let Ok(tx) = conn.unchecked_transaction() else {
+        return;
+    };
+    {
+        let Ok(mut stmt) = tx.prepare(
+            "INSERT INTO ccip_item_embeddings (content_hash, model_key, embedding, updated_at)
+             VALUES (?1, ?2, ?3, strftime('%s','now'))
+             ON CONFLICT(content_hash, model_key) DO UPDATE SET
+               embedding = excluded.embedding,
+               updated_at = excluded.updated_at",
+        ) else {
+            return;
+        };
+        for &(hash, vec) in pairs {
+            if hash.is_empty() {
+                continue;
+            }
+            if let Ok(blob) = pack_embedding_blob(vec) {
+                let _ = stmt.execute(params![hash, model_key, blob]);
+            }
+        }
+    }
+    let _ = tx.commit();
 }
 
 /// Embed a candidate item whose path and media_type are already known, avoiding
@@ -1188,19 +1431,20 @@ fn reference_index_cache_slot() -> &'static ReferenceIndexCache {
     REFERENCE_INDEX_CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// Fingerprint covering inserts (MAX(id)), deletes (COUNT), item_id remaps
-/// (item_id aggregates), and `verified` promotion/demotion (verified count and
-/// id sum).
+/// Fingerprint covering reference inserts (`MAX(id)`), deletes (`COUNT`),
+/// `item_id` remaps, `verified` promotion/demotion, character renames
+/// (`characters.name`), and active model selection (`repo|variant|file|legacy`).
 fn reference_table_signature(conn: &Connection) -> Result<String> {
-    conn.query_row(
-        "SELECT COUNT(*), COALESCE(MAX(id), 0),
-                COALESCE(MAX(COALESCE(item_id, 0)), 0),
-                COALESCE(SUM(COALESCE(item_id, 0)), 0),
-                COALESCE(SUM(CASE WHEN COALESCE(verified, 1) = 1 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN COALESCE(verified, 1) = 1 THEN id ELSE 0 END), 0)
-         FROM character_references",
-        [],
-        |row| {
+    let ref_sig = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT COUNT(*), COALESCE(MAX(id), 0),
+                    COALESCE(MAX(COALESCE(item_id, 0)), 0),
+                    COALESCE(SUM(COALESCE(item_id, 0)), 0),
+                    COALESCE(SUM(CASE WHEN COALESCE(verified, 1) = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN COALESCE(verified, 1) = 1 THEN id ELSE 0 END), 0)
+             FROM character_references",
+        )?;
+        stmt.query_row([], |row| {
             Ok(format!(
                 "{}:{}:{}:{}:{}:{}",
                 row.get::<_, i64>(0)?,
@@ -1210,9 +1454,28 @@ fn reference_table_signature(conn: &Connection) -> Result<String> {
                 row.get::<_, i64>(4)?,
                 row.get::<_, i64>(5)?,
             ))
-        },
-    )
-    .map_err(Into::into)
+        })?
+    };
+
+    let mut char_hasher = blake3::Hasher::new();
+    {
+        let mut stmt = conn.prepare_cached("SELECT id, name FROM characters ORDER BY id")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let name: String = row.get(1)?;
+            char_hasher.update(&id.to_le_bytes());
+            char_hasher.update(&(name.len() as u64).to_le_bytes());
+            char_hasher.update(name.as_bytes());
+        }
+    }
+    let chars_digest = char_hasher.finalize().to_hex();
+    let (repo, variant, file) = embedding_model_meta();
+    let legacy = env_bool("CHARACTER_EMBEDDING_LEGACY_FALLBACK", false);
+    Ok(format!(
+        "{ref_sig}|{chars_digest}|{repo}|{variant}|{file}|{}",
+        u8::from(legacy)
+    ))
 }
 
 fn cached_reference_index(conn: &Connection, signature: &str) -> Option<Arc<[RefMeta]>> {
@@ -1332,6 +1595,7 @@ pub(crate) fn load_index_vectors(conn: &Connection) -> Result<Arc<[RefMeta]>> {
             }
         }
     }
+    out.sort_unstable_by_key(|r| (r.character_id, r.reference_id));
     let out: Arc<[RefMeta]> = Arc::from(out);
     store_reference_index(conn, &signature, &out);
     Ok(out)
@@ -1339,42 +1603,75 @@ pub(crate) fn load_index_vectors(conn: &Connection) -> Result<Arc<[RefMeta]>> {
 
 #[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    crate::character_clusters::dot(a, b)
+}
+
+#[inline]
+fn refs_grouped_by_character(refs: &[RefMeta]) -> bool {
+    refs.windows(2)
+        .all(|w| w[0].character_id <= w[1].character_id)
 }
 
 pub(crate) fn rank_characters_top2<'a>(
     query: &[f32],
     refs: &'a [RefMeta],
 ) -> (Option<(f32, &'a str)>, Option<f32>) {
-    let mut best: HashMap<i64, (f32, &'a RefMeta)> = HashMap::with_capacity(refs.len().min(256));
-    for r in refs {
-        let score = dot(query, &r.vector);
-        match best.get_mut(&r.character_id) {
-            Some((prev, prev_ref)) => {
-                if score > *prev {
-                    *prev = score;
-                    *prev_ref = r;
-                }
-            }
-            None => {
-                best.insert(r.character_id, (score, r));
-            }
-        }
+    if refs.is_empty() {
+        return (None, None);
     }
     let mut top1: Option<(f32, &'a RefMeta)> = None;
     let mut top2: Option<f32> = None;
-    for (score, r) in best.into_values() {
-        match top1 {
-            None => top1 = Some((score, r)),
-            Some((best_score, _)) if score > best_score => {
-                top2 = Some(best_score);
-                top1 = Some((score, r));
+    let mut record = |score: f32, r: &'a RefMeta| match top1 {
+        None => top1 = Some((score, r)),
+        Some((best_score, _)) if score > best_score => {
+            top2 = Some(best_score);
+            top1 = Some((score, r));
+        }
+        _ => {
+            if top2.is_none_or(|second| score > second) {
+                top2 = Some(score);
             }
-            _ => {
-                if top2.is_none_or(|second| score > second) {
-                    top2 = Some(score);
+        }
+    };
+
+    if refs_grouped_by_character(refs) {
+        let mut cur_id = refs[0].character_id;
+        let mut cur_best = dot(query, &refs[0].vector);
+        let mut cur_ref = &refs[0];
+        for r in &refs[1..] {
+            let score = dot(query, &r.vector);
+            if r.character_id == cur_id {
+                if score > cur_best {
+                    cur_best = score;
+                    cur_ref = r;
+                }
+            } else {
+                record(cur_best, cur_ref);
+                cur_id = r.character_id;
+                cur_best = score;
+                cur_ref = r;
+            }
+        }
+        record(cur_best, cur_ref);
+    } else {
+        let mut best: HashMap<i64, (f32, &'a RefMeta)> =
+            HashMap::with_capacity(refs.len().min(256));
+        for r in refs {
+            let score = dot(query, &r.vector);
+            match best.get_mut(&r.character_id) {
+                Some((prev, prev_ref)) => {
+                    if score > *prev {
+                        *prev = score;
+                        *prev_ref = r;
+                    }
+                }
+                None => {
+                    best.insert(r.character_id, (score, r));
                 }
             }
+        }
+        for (score, r) in best.into_values() {
+            record(score, r);
         }
     }
     (
@@ -1384,22 +1681,48 @@ pub(crate) fn rank_characters_top2<'a>(
 }
 
 pub(crate) fn rank_characters(query: &[f32], refs: &[RefMeta], top_k: usize) -> Vec<Value> {
-    let mut best: HashMap<i64, (f32, &RefMeta)> = HashMap::with_capacity(refs.len().min(128));
-    for r in refs {
-        let score = dot(query, &r.vector);
-        match best.get_mut(&r.character_id) {
-            Some((prev, prev_ref)) => {
-                if score > *prev {
-                    *prev = score;
-                    *prev_ref = r;
+    if refs.is_empty() || top_k == 0 {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(f32, &RefMeta)> = if refs_grouped_by_character(refs) {
+        let mut out = Vec::with_capacity(refs.len().min(128));
+        let mut cur_id = refs[0].character_id;
+        let mut cur_best = dot(query, &refs[0].vector);
+        let mut cur_ref = &refs[0];
+        for r in &refs[1..] {
+            let score = dot(query, &r.vector);
+            if r.character_id == cur_id {
+                if score > cur_best {
+                    cur_best = score;
+                    cur_ref = r;
                 }
-            }
-            None => {
-                best.insert(r.character_id, (score, r));
+            } else {
+                out.push((cur_best, cur_ref));
+                cur_id = r.character_id;
+                cur_best = score;
+                cur_ref = r;
             }
         }
-    }
-    let mut ranked: Vec<_> = best.into_values().collect();
+        out.push((cur_best, cur_ref));
+        out
+    } else {
+        let mut best: HashMap<i64, (f32, &RefMeta)> = HashMap::with_capacity(refs.len().min(128));
+        for r in refs {
+            let score = dot(query, &r.vector);
+            match best.get_mut(&r.character_id) {
+                Some((prev, prev_ref)) => {
+                    if score > *prev {
+                        *prev = score;
+                        *prev_ref = r;
+                    }
+                }
+                None => {
+                    best.insert(r.character_id, (score, r));
+                }
+            }
+        }
+        best.into_values().collect()
+    };
     ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     ranked.truncate(top_k);
     ranked
@@ -1525,25 +1848,9 @@ pub fn recognize_character_native_with_roots(
         None
     };
 
-    // Best-effort persist result for UI/history.
-    let _ = conn.execute(
-        "CREATE TABLE IF NOT EXISTS character_recognition_results (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            item_id INTEGER NOT NULL UNIQUE,
-            character_id INTEGER,
-            status TEXT NOT NULL,
-            top_score REAL,
-            second_score REAL,
-            gap REAL,
-            threshold REAL,
-            reference_count INTEGER NOT NULL DEFAULT 0,
-            checked_at REAL NOT NULL DEFAULT (strftime('%s','now')),
-            error TEXT NOT NULL DEFAULT ''
-        )",
-        [],
-    );
-    let _ = conn.execute(
-        "INSERT INTO character_recognition_results
+    // Best-effort persist result for UI/history (`ensure_product_schema` owns
+    // the table at startup; keep a lazy fallback only for isolated test DBs).
+    let persist_sql = "INSERT INTO character_recognition_results
          (item_id, character_id, status, top_score, second_score, gap, threshold, reference_count, checked_at, error)
          VALUES (?,?,?,?,?,?,?,?,strftime('%s','now'),?)
          ON CONFLICT(item_id) DO UPDATE SET
@@ -1555,14 +1862,17 @@ pub fn recognize_character_native_with_roots(
            threshold=excluded.threshold,
            reference_count=excluded.reference_count,
            checked_at=excluded.checked_at,
-           error=excluded.error",
+           error=excluded.error";
+    let persisted_char_id = if status == "accepted" {
+        character_id
+    } else {
+        None
+    };
+    if let Err(err) = conn.execute(
+        persist_sql,
         params![
             item_id,
-            if status == "accepted" {
-                character_id
-            } else {
-                None
-            },
+            persisted_char_id,
             status,
             top_score as f64,
             second_score as f64,
@@ -1571,7 +1881,40 @@ pub fn recognize_character_native_with_roots(
             ref_count as i64,
             reason,
         ],
-    );
+    ) {
+        if err.to_string().contains("no such table") {
+            let _ = conn.execute(
+                "CREATE TABLE IF NOT EXISTS character_recognition_results (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    item_id INTEGER NOT NULL UNIQUE,
+                    character_id INTEGER,
+                    status TEXT NOT NULL,
+                    top_score REAL,
+                    second_score REAL,
+                    gap REAL,
+                    threshold REAL,
+                    reference_count INTEGER NOT NULL DEFAULT 0,
+                    checked_at REAL NOT NULL DEFAULT (strftime('%s','now')),
+                    error TEXT NOT NULL DEFAULT ''
+                )",
+                [],
+            );
+            let _ = conn.execute(
+                persist_sql,
+                params![
+                    item_id,
+                    persisted_char_id,
+                    status,
+                    top_score as f64,
+                    second_score as f64,
+                    gap as f64,
+                    thr as f64,
+                    ref_count as i64,
+                    reason,
+                ],
+            );
+        }
+    }
 
     Ok(json!({
         "item_id": item_id,

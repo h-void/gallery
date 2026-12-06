@@ -9,6 +9,7 @@ body{
   font:var(--fs-body)/1.5 "Microsoft YaHei","微软雅黑","PingFang SC","Noto Sans CJK SC","WenQuanYi Micro Hei",system-ui,sans-serif;
   background-color:var(--bg-canvas);
   color:var(--text-1);display:flex;flex-direction:column;letter-spacing:0;
+  accent-color:var(--vermilion);
 }
 /* Brand anchor: the folio's 2px double binding rule across the very top.
    Paper texture itself lives only on the .grid-container background layer. */
@@ -17,11 +18,14 @@ body::after{
   background:var(--paper-binding);
 }
 ::selection{background:var(--accent-selection)}
-::-webkit-scrollbar{width:8px;height:8px}
-::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}
-::-webkit-scrollbar-thumb{background:var(--border-strong);border:2px solid transparent;background-clip:content-box;border-radius:var(--radius-pill)}
-::-webkit-scrollbar-thumb:hover{background-color:var(--vermilion)}
 *{scrollbar-color:var(--border-strong) transparent;scrollbar-width:thin}
+@supports not (scrollbar-color:auto){
+  *{scrollbar-width:auto}
+  ::-webkit-scrollbar{width:8px;height:8px}
+  ::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}
+  ::-webkit-scrollbar-thumb{background:var(--border-strong);border:2px solid transparent;background-clip:content-box;border-radius:var(--radius-pill)}
+  ::-webkit-scrollbar-thumb:hover{background-color:var(--vermilion)}
+}
 
 /* Buttons: primary = vermilion seal fill; default/ghost = paper with a crease
    rule; danger = wine. Hover lifts 1px, starting 80ms after intent so a quick
@@ -103,10 +107,11 @@ header .btn-ghost:hover:not(:disabled):not(.active),
 /* Inputs and selects: borderless paper wells; focus draws the vermilion
    underline instead of ringing the box. */
 input,select,textarea,button{font-family:inherit}
-input[type="text"],input[type="search"],input[type="url"],input[type="month"],input[type="date"],select{
+input[type="text"],input[type="search"],input[type="url"],input[type="password"],input[type="number"],input[type="month"],input[type="date"],select{
   background:var(--bg-overlay);color:var(--text-1);border:1px solid transparent;border-radius:var(--radius);
 }
 input:hover:not(:disabled):not([type="checkbox"]){border-color:var(--border-subtle)}
+input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):user-invalid{border-color:var(--danger)}
 input:focus-visible,select:focus-visible{outline:none;border-color:transparent;box-shadow:var(--focus-ring)}
 input::placeholder{color:var(--text-3)}
 /* Disabled selects read like disabled buttons instead of falling back to the
@@ -130,4 +135,7 @@ select:disabled{opacity:.45;cursor:not-allowed;color:var(--text-2)}
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.01ms !important;animation-iteration-count:1 !important;transition-duration:.01ms !important}
   html{scroll-behavior:auto !important}
+}
+@media (forced-colors:active){
+  :focus-visible{outline:2px solid Highlight !important;outline-offset:2px}
 }

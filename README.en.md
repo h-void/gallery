@@ -26,8 +26,8 @@
 ## Key Features
 
 - **Multi-Format Browsing & Studio Folio Aesthetics**
-  - **Broad media support**: Browse JPG/PNG/WebP/AVIF/BMP images, inline GIF hover previews (with automatic aspect-ratio probing on load for unmeasured GIFs), and streamed MP4/WebM/MOV/MKV videos (`ffmpeg` / HLS), alongside `.txt`/`.md`/`.html` text files and PSD/CLIP/PSB source assets.
-  - **In-archive inspection & smart batch extraction**: Click ZIP/RAR/7Z cards to inspect directory trees, file sizes, and image previews on demand (bounded per-entry memory, with arrow-key navigation and index counters). Extract selected archives or all archives under an artist in one click (skipping passwordless `.7z` cold-storage archives by default while extracting `.zip`, `.rar`, and encrypted `.7z`), with automatic password trial from sibling `.txt` notes, netdisk passcodes, and per-artist password memory, plus automatic source recycling.
+  - **Broad media support**: Browse JPG/PNG/WebP/AVIF/BMP images, inline GIF hover previews (with automatic aspect-ratio probing on load for unmeasured GIFs), and streamed MP4/WebM/MOV/MKV videos (`ffmpeg` / HLS), alongside `.txt`/`.md`/`.html` text files, fast layer-free embedded thumbnail extraction for `.psd`/`.psb`/`.clip` source files, and one-click `.7z` cold-storage compression for selected raw source files.
+  - **In-archive inspection & smart batch extraction**: Click ZIP/RAR/7Z cards to inspect directory trees, file sizes, and image previews on demand (bounded per-entry memory, with arrow-key navigation and index counters). Extract selected archives or all archives under an artist in one click (skipping passwordless `.7z` cold-storage archives by default while extracting `.zip`, `.rar`, and encrypted `.7z`, remembering `current_folder` vs `new_folder` preference, and repairing Shift-JIS/GBK mojibake filenames), with automatic password seeding and trial from sibling `.txt` notes, subscription posts/announcements, netdisk passcodes, and a manageable per-artist password list, plus automatic source recycling.
   - **Fluid views, drag-and-drop & URL state**: Switch between `4:3 Full` and `3:4 Portrait` grids and a high-density single-row list, paired with warm-paper light mode, the ink-charcoal Studio Folio Dark palette, and instant English/Chinese switching. The full-screen lightbox supports smooth pan/zoom, media spec inspection, clickable tag filtering, and one-click folder location; drag cards directly onto sidebar folders to move files or onto character rows to assign tags; use `Shift + Click` for contiguous range selection, with active filters, sorting, and scroll state synced to the URL bar.
 - **Artist Partitioning & Multi-Facet Search**
   - **Per-artist & cross-artist browsing**: First-level subfolders under each media root map to artists, supporting both single-artist views and cross-artist `All Artists` browsing, collapsible folder trees with pinyin filtering, combined character-tag and media-type filtering, date-range and `Undated` filters, and `All / Pending / Archived` organization views.
@@ -35,7 +35,7 @@
   - **Automatic link indexing**: Extracts web URLs, cloud-drive links, and passcodes from artist text files, and manages external creator profiles (Pixiv, Fanbox, Patreon, Twitter/X, Bilibili).
 - **AI Character Recognition (CCIP) & Cluster Discovery**
   - **Automatic hardware acceleration**: Enabled by default for both images and sampled video frames (with automatic fallback past black/white fade-in frames); prepares the CCIP model and CUDA runtime in the background after startup and automatically selects `CUDA → OpenVINO → CPU` (with automatic CPU fallback).
-  - **Reference library, candidate mining & cluster discovery**: Extracts reference embeddings from single-character works (pruning ≥0.95 near-duplicates and outliers), supports background character import, manual reference uploads, and one-click `Discover candidates` with an `Unverified only` review filter for individual or batch approval; groups untagged works into cohesive character clusters via 64-bit perceptual-hash folding and Complete-Linkage feature clustering. All AI suggestions and clusters apply only after confirmation.
+  - **Reference library, candidate mining & cluster discovery**: Bind characters to their source work/IP (`series`) for filtering and search; extract reference embeddings from single-character works (pruning ≥0.95 near-duplicates and outliers), with background character import, manual reference uploads, and one-click `Discover candidates` plus an `Unverified only` review filter for individual or batch approval; includes a built-in Character Cluster Discovery workbench and APIs using ≥0.95 near-duplicate variant folding and Complete-Linkage feature clustering for one-click known-character prefilter tagging and visual cluster review.
 - **Content-Hash Deduplication & Move Tracking**
   - **BLAKE3 deduplication**: Groups duplicate folders and files in the sidebar and silently refreshes views as background hashing completes.
   - **Automatic move reconciliation**: Relinks externally renamed or moved files via BLAKE3 hash and inode; same-artist moves preserve their tags automatically, while cross-artist conflicts route to Maintenance review.
@@ -45,7 +45,7 @@
   - **Dual-mode recycle bin**: Switch between native fnOS system trash and internal app trash from the Maintenance panel (with comparison cards); supports file and folder deletion, image/video/archive cover thumbnail previews, grid/list view toggle, one-click batch restore (including tag and favorite snapshots), and permanent deletion.
 - **Download Subscriptions & Netdisk Dispatch**
   - **Subscription sync & coverage calendar**: Subscribe to creator profiles in automatic or manual mode for round-based discovery, local folder reconciliation, and resumable downloads, with a full-width 53-week coverage calendar on each card showing daily gaps and post details.
-  - **All Works & JDownloader bridge**: Filter across all subscriptions, inspect file delivery states, and import local works; dispatch post cloud links or direct external links to JDownloader via the local Event Scripter bridge with automatic archive import.
+  - **All Works & JDownloader bridge**: Filter across all subscriptions, inspect file delivery states, and import local works; dispatch subscription-post cloud links or artist-bound standalone cloud links to JDownloader via the local Event Scripter bridge with automatic archive import.
 
 > [!WARNING]
 > **Network security**: Gallery listens on port `8899` and ships without built-in user authentication, so it fits a home or trusted LAN. For public access, add authentication through fnOS or an upstream reverse proxy (Nginx / Caddy).
@@ -103,20 +103,20 @@ Requires Docker (with Docker Compose) and Python 3.10+ (standard library only):
    - `docker-compose.yml`: Universal file (CPU active by default, with inline comments for Intel iGPU and NVIDIA)
    - `docker-compose.gpu.yml`: Intel iGPU preset (preconfigured with `/dev/dri` passthrough)
    - `docker-compose.cuda.yml`: NVIDIA GPU preset (preconfigured with GPU reservations and CUDA image)
-2. **Set media path**: Replace `/volume1/photo` under `volumes` with your actual NAS media directory path (customize port `8899` or intervals in `.env` if needed).
+2. **Set media path**: Replace `/volume1/photo` under `volumes` with your actual NAS media directory path (or uncomment `GALLERY_MEDIA_DIR` in `.env`, where port `8899` and schedule intervals can also be customized).
 3. **Deploy**: Start the Compose project in your NAS UI, open `http://<NAS_IP>:8899/`, and click **Scan All**.
 
 | Mode | Hardware & Environment Requirements |
 | :--- | :--- |
 | `cpu` | Default mode; runs on CPU across all `x86_64` hosts. |
-| `gpu` | Intel iGPU on native Linux (`/dev/dri` passthrough; set `GALLERY_RENDER_GID` and `GALLERY_VIDEO_GID` in `.env` if needed on NAS; not supported on Windows Docker Desktop). |
+| `gpu` | Intel iGPU on native Linux (`/dev/dri` passthrough; on permission errors, check host GIDs via `stat -c '%g' /dev/dri/renderD128` or `getent group render video` and set `GALLERY_RENDER_GID` / `GALLERY_VIDEO_GID` in `.env`; not supported on Windows Docker Desktop). |
 | `cuda` | NVIDIA GPU (requires host drivers + NVIDIA Container Toolkit on Linux, or WSL2 backend + compatible drivers on Windows Docker Desktop; image bundles CUDA 12.x / cuDNN 9.x libraries). |
 
 > [!IMPORTANT]
 > **Docker Data Safety & Permissions**
 > - **Keep the data volume**: Database, logs, backups, caches, and AI models live in the `gallery-storage` volume (offline model path: `models/character/ccip-caformer_b36-24/model_feat.onnx`). Do not run `docker compose down -v` when upgrading or switching modes. Script users should also keep `.gallery-launcher` to preserve `/mediaN` directory slot mappings.
 > - **Read-only media default**: Media folders mount read-only (`:ro`) by default. Remove `:ro` in Compose or pass `--writable` to the launcher script to enable recycle-bin and archive operations.
-> - **7-Zip in Docker**: To inspect or extract archives in Docker, ensure `7zz` / `p7zip-full` is available in the container or set `GALLERY_7Z_PATH`.
+> - **7-Zip in Docker**: Official Docker images bundle standalone `7zz` (`/usr/local/bin/7zz`) for archive inspection, extraction, and `.7z` cold-storage archiving; custom builds can also point `GALLERY_7Z_PATH` to an external 7-Zip binary.
 
 ---
 
@@ -152,7 +152,7 @@ Cross-compiling the Linux `x86_64` binary and packaging the fnOS FPK on Windows 
 # Cross-compile the Linux Rust runtime and package the validated FPK
 python tools/build_release.py --fnpack .\output\fnpack\fnpack-1.2.3-windows-amd64.exe
 
-# Compile the Linux Rust binary only (outputs app/bin/gallery-accel)
+# Compile the Linux Rust binary only (outputs output/rust/gallery-accel)
 python tools/build_rust_accel.py
 ```
 
@@ -166,8 +166,8 @@ gallery/
 ├── app/static/           # Responsive web SPA: HTML5 shell, 4-layer CSS design system, and native ES-module scripts
 ├── fnpack/               # fnOS native package manifest (package.json), lifecycle scripts (cmd/main), and permissions
 ├── Dockerfile            # Pure-Rust Docker image build definition (Dockerfile.cuda for CUDA variant)
-├── docker-compose.yml    # Docker Compose configuration (with .gpu.yml, .cuda.yml, and gallery.yml)
-├── docs/API_USAGE.md     # AI-Agent HTTP REST API operational playbook and full route reference
+├── docker-compose.yml    # Docker Compose configuration (with .gpu.yml, .cuda.yml, .env, gallery.yml, start.cmd, and start.sh)
+├── docs/API_USAGE.md     # AI-Agent HTTP REST API operational playbook and core route reference
 └── tools/                # Build pipelines, FPK packager, local launcher, and public-release generator
 ```
 
@@ -177,4 +177,4 @@ gallery/
 
 Licensed under the [GNU General Public License v3.0 only](LICENSE) (`GPL-3.0-only`). Copyright (C) 2026 h-void. Redistributing this project or modified derivatives requires providing corresponding source code under `GPL-3.0-only`.
 
-Third-party license notices for ONNX Runtime, OpenVINO, 7-Zip (`7zz`, © Igor Pavlov, LGPL-2.1+), and Rust crates are located in `fnpack/app/licenses/`.
+Third-party license notices for ONNX Runtime, OpenVINO, 7-Zip (`7zz`, © Igor Pavlov, LGPL-2.1+), and Rust crates distributed with the FPK package or Docker images are located in `fnpack/app/licenses/`.

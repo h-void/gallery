@@ -90,7 +90,8 @@ verify_database_integrity() {
 }
 
 migrate_legacy_data_shares() {
-    data_share_root="${TRIM_DATA_SHARE_PATHS%%:*}"
+    tmp_paths="${TRIM_DATA_SHARE_PATHS:-}"
+    data_share_root="${tmp_paths%%:*}"
     [ -n "$data_share_root" ] || return 0
     migration_marker="$data_share_root/.legacy-share-migration-complete"
     if [ -e "$migration_marker" ]; then

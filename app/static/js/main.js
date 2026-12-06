@@ -32,6 +32,7 @@ export function connectWS() {
   ws.onopen = () => {
     wsRetryDelay = 1000;
   };
+  let lastWsScanning = null;
   ws.onmessage = e => {
     let s = {};
     try {
@@ -43,18 +44,25 @@ export function connectWS() {
     // ingestScanState owns the run-key gate: a terminal snapshot from before
     // page load stays silent, later live runs refresh once per run.
     const gate = ingestScanState(s);
+    const scanningChanged = lastWsScanning !== gate.scanning;
+    lastWsScanning = gate.scanning;
+    const emptyLibraryVisible = !state.currentArtist && state.artists.length === 0;
     if (gate.scanning) {
       showProgress(s);
-      $('#scanBtn').style.display = 'none';
-      updateScanFolderButton();
-      $('#stopScanBtn').style.display = '';
-      renderLibraryEmptyState();
+      if (scanningChanged) {
+        $('#scanBtn').style.display = 'none';
+        updateScanFolderButton();
+        $('#stopScanBtn').style.display = '';
+      }
+      if (scanningChanged || emptyLibraryVisible) renderLibraryEmptyState();
     } else {
       hideProgress();
-      $('#scanBtn').style.display = '';
-      updateScanFolderButton();
-      $('#stopScanBtn').style.display = 'none';
-      renderLibraryEmptyState();
+      if (scanningChanged) {
+        $('#scanBtn').style.display = '';
+        updateScanFolderButton();
+        $('#stopScanBtn').style.display = 'none';
+      }
+      if (scanningChanged || emptyLibraryVisible) renderLibraryEmptyState();
       if (gate.refresh) {
         refreshAfterScan({toast: gate.toast, phase: gate.phase, error: gate.error});
       }
@@ -83,7 +91,6 @@ function showProgress(s) {
   const clampedPct = Math.min(Math.max(pct, 0), 100);
   const fillEl = $('#progressFill');
   if (fillEl) {
-    fillEl.style.width = clampedPct + '%';
     fillEl.style.transform = `scaleX(${(clampedPct / 100).toFixed(4)})`;
   }
   $('#progressCount').textContent = `${s.scanned_count} / ${s.total_estimate}`;

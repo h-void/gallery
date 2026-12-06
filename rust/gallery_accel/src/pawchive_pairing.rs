@@ -257,50 +257,57 @@ pub fn pair_day(
     }
 
     // Level 3/4: an ambiguous title is recorded but never taken.
-    //
-    // The check runs over an owned copy of the support map so the loop can add
-    // the `AmbiguousTitle` marker to entries it is reading. Recording the
-    // ambiguity is the point: a title two works share must not decide either of
-    // them, and the graph has to carry that fact rather than silently dropping
-    // the edge.
-    let support_snapshot: Vec<((i64, String), BTreeSet<MatchBasis>)> = support
+    let works_by_id: std::collections::HashMap<i64, &WorkCandidate> =
+        works.iter().map(|work| (work.post_db_id, work)).collect();
+    let groups_by_root: std::collections::HashMap<&str, &GroupEvidence> = groups
         .iter()
-        .map(|(key, bases)| (key.clone(), bases.clone()))
+        .map(|group| (group.root_relative.as_str(), group))
         .collect();
-    for ((post_db_id, root), bases) in support_snapshot.iter() {
+    let mut work_title_counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(works.len());
+    for work in works {
+        if !work.normalized_title.is_empty() {
+            *work_title_counts
+                .entry(work.normalized_title.as_str())
+                .or_insert(0) += 1;
+        }
+    }
+    let mut group_title_counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(groups.len());
+    for group in groups {
+        let mut seen_in_group: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(group.normalized_titles.len());
+        for title in &group.normalized_titles {
+            if !title.is_empty() && seen_in_group.insert(title.as_str()) {
+                *group_title_counts.entry(title.as_str()).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut ambiguous_keys: Vec<(i64, String)> = Vec::new();
+    for ((post_db_id, root), bases) in &support {
         if !bases.contains(&MatchBasis::UniqueTitle) {
             continue;
         }
-        let work_title = works
-            .iter()
-            .find(|work| work.post_db_id == *post_db_id)
-            .map(|work| work.normalized_title.clone())
-            .unwrap_or_default();
-        let rivals = works
-            .iter()
-            .filter(|work| !work_title.is_empty() && work.normalized_title == work_title)
-            .count();
-        let group_titles: Vec<String> = groups
-            .iter()
-            .filter(|group| group.root_relative == *root)
-            .flat_map(|group| group.normalized_titles.iter().cloned())
-            .collect();
-        let group_rivals = groups
-            .iter()
-            .filter(|group| {
-                !group_titles.is_empty()
-                    && group
-                        .normalized_titles
-                        .iter()
-                        .any(|title| group_titles.contains(title))
+        let work_rivals = works_by_id
+            .get(post_db_id)
+            .filter(|w| !w.normalized_title.is_empty())
+            .and_then(|w| work_title_counts.get(w.normalized_title.as_str()).copied())
+            .unwrap_or(0);
+        let group_ambiguous = groups_by_root.get(root.as_str()).is_some_and(|group| {
+            group.normalized_titles.iter().any(|title| {
+                !title.is_empty()
+                    && group_title_counts.get(title.as_str()).copied().unwrap_or(0) > 1
             })
-            .count();
-        if rivals > 1 || group_rivals > 1 {
-            support
-                .entry((*post_db_id, root.clone()))
-                .or_default()
-                .insert(MatchBasis::AmbiguousTitle);
+        });
+        if work_rivals > 1 || group_ambiguous {
+            ambiguous_keys.push((*post_db_id, root.clone()));
         }
+    }
+    for key in ambiguous_keys {
+        support
+            .entry(key)
+            .or_default()
+            .insert(MatchBasis::AmbiguousTitle);
     }
 
     // Resolve level by level. Within a level an edge is taken only when both
@@ -311,50 +318,39 @@ pub fn pair_day(
         MatchBasis::StructuredIdentity,
         MatchBasis::UniqueTitle,
     ] {
-        let mut work_degree: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-        let mut group_degree: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        let mut work_degree: std::collections::HashMap<i64, usize> =
+            std::collections::HashMap::new();
+        let mut group_degree: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
         for ((post_db_id, root), bases) in &support {
             if bases.contains(&basis) {
-                work_degree
-                    .entry(*post_db_id)
-                    .or_default()
-                    .push(root.clone());
-                group_degree
-                    .entry(root.clone())
-                    .or_default()
-                    .push(*post_db_id);
+                *work_degree.entry(*post_db_id).or_insert(0) += 1;
+                *group_degree.entry(root.as_str()).or_insert(0) += 1;
             }
         }
-        for ((post_db_id, root), bases) in support.clone() {
+        for ((post_db_id, root), bases) in &support {
             if !bases.contains(&basis) {
                 continue;
             }
-            if taken.contains(&(post_db_id, root.clone())) {
+            if taken.contains(&(*post_db_id, root.clone())) {
                 continue;
             }
-            let work_free = works.iter().any(|work| work.post_db_id == post_db_id)
-                && !works
-                    .iter()
-                    .filter(|work| work.post_db_id == post_db_id)
-                    .any(|work| work.has_known_gap && basis == MatchBasis::SameDayDate);
-            if !work_free {
+            let Some(work) = works_by_id.get(post_db_id) else {
+                continue;
+            };
+            if work.has_known_gap && basis == MatchBasis::SameDayDate {
                 continue;
             }
-            let work_unique = work_degree
-                .get(&post_db_id)
-                .map(|roots| roots.len() == 1)
-                .unwrap_or(false);
-            let group_unique = group_degree
-                .get(&root)
-                .map(|works_here| works_here.len() == 1)
-                .unwrap_or(false);
-            let group = groups.iter().find(|group| group.root_relative == root);
-            let clear = group.map(|group| !group.boundary_unclear).unwrap_or(false);
+            let work_unique = work_degree.get(post_db_id).copied().unwrap_or(0) == 1;
+            let group_unique = group_degree.get(root.as_str()).copied().unwrap_or(0) == 1;
+            let clear = groups_by_root
+                .get(root.as_str())
+                .is_some_and(|group| !group.boundary_unclear);
             if work_unique && group_unique && clear {
-                taken.insert((post_db_id, root.clone()));
+                taken.insert((*post_db_id, root.clone()));
                 result.edges.push(CandidateEdge {
-                    post_db_id,
-                    root_relative: root,
+                    post_db_id: *post_db_id,
+                    root_relative: root.clone(),
                     basis,
                     state: if basis.is_automatic() {
                         EdgeState::Linked
@@ -373,8 +369,8 @@ pub fn pair_day(
                 });
             } else {
                 result.edges.push(CandidateEdge {
-                    post_db_id,
-                    root_relative: root,
+                    post_db_id: *post_db_id,
+                    root_relative: root.clone(),
                     basis,
                     state: EdgeState::Conflicted,
                     reason: "同一层有多条候选，不做剩余项或数量硬配".to_string(),
@@ -387,56 +383,48 @@ pub fn pair_day(
     // sides are free, both are unique at this level, the group boundary is
     // clear, the work has no known gap, and nothing at a stronger level
     // involves either side. It never becomes an acquisition fact.
-    let mut date_work_degree: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-    let mut date_group_degree: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    let mut date_work_degree: std::collections::HashMap<i64, usize> =
+        std::collections::HashMap::new();
+    let mut date_group_degree: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    let mut stronger_works: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut stronger_groups: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for ((post_db_id, root), bases) in &support {
         if bases.contains(&MatchBasis::SameDayDate) {
-            date_work_degree
-                .entry(*post_db_id)
-                .or_default()
-                .push(root.clone());
-            date_group_degree
-                .entry(root.clone())
-                .or_default()
-                .push(*post_db_id);
+            *date_work_degree.entry(*post_db_id).or_insert(0) += 1;
+            *date_group_degree.entry(root.as_str()).or_insert(0) += 1;
+        }
+        if bases.iter().any(|basis| *basis < MatchBasis::SameDayDate) {
+            stronger_works.insert(*post_db_id);
+            stronger_groups.insert(root.as_str());
         }
     }
-    for ((post_db_id, root), bases) in support_snapshot.clone() {
+    for ((post_db_id, root), bases) in &support {
         if !bases.contains(&MatchBasis::SameDayDate) {
             continue;
         }
-        let already = taken.contains(&(post_db_id, root.clone()));
-        let work = works.iter().find(|work| work.post_db_id == post_db_id);
-        let group = groups.iter().find(|group| group.root_relative == root);
-        let (Some(work), Some(group)) = (work, group) else {
+        let already = taken.contains(&(*post_db_id, root.clone()));
+        let (Some(work), Some(group)) = (
+            works_by_id.get(post_db_id),
+            groups_by_root.get(root.as_str()),
+        ) else {
             continue;
         };
-        // A known gap is never upgraded by a date: the plan is explicit that a
-        // failed, partial, in-flight or damaged work stays a gap even when the
-        // folder's date matches perfectly.
-        let stronger = support.iter().any(|((other_post, other_root), bases)| {
-            (*other_post == post_db_id || *other_root == root)
-                && bases.iter().any(|basis| *basis < MatchBasis::SameDayDate)
-        });
+        let stronger =
+            stronger_works.contains(post_db_id) || stronger_groups.contains(root.as_str());
         if already || work.has_known_gap || stronger || group.boundary_unclear {
-            result.frozen_works.push(post_db_id);
+            result.frozen_works.push(*post_db_id);
             result.questions.push(format!(
                 "{}：同日有本地内容但缺少身份依据，需用户确认",
                 group.root_relative
             ));
             continue;
         }
-        let unique = date_work_degree
-            .get(&post_db_id)
-            .map(|roots| roots.len() == 1)
-            .unwrap_or(false)
-            && date_group_degree
-                .get(&root)
-                .map(|works_here| works_here.len() == 1)
-                .unwrap_or(false);
+        let unique = date_work_degree.get(post_db_id).copied().unwrap_or(0) == 1
+            && date_group_degree.get(root.as_str()).copied().unwrap_or(0) == 1;
         if !unique {
             result.edges.push(CandidateEdge {
-                post_db_id,
+                post_db_id: *post_db_id,
                 root_relative: root.clone(),
                 basis: MatchBasis::SameDayDate,
                 state: EdgeState::Conflicted,
@@ -449,7 +437,7 @@ pub fn pair_day(
             continue;
         }
         result.edges.push(CandidateEdge {
-            post_db_id,
+            post_db_id: *post_db_id,
             root_relative: root.clone(),
             basis: MatchBasis::SameDayDate,
             state: EdgeState::Suggested,
@@ -509,25 +497,27 @@ fn same_day(work: &WorkCandidate, group: &GroupEvidence) -> bool {
 }
 
 fn structured_identity_reason(work: &WorkCandidate, group: &GroupEvidence) -> Option<String> {
-    if work.post_id.is_empty() {
+    if work.post_id.is_empty() || work.service.is_empty() {
         return None;
     }
+    let post_id = work.post_id.to_ascii_lowercase();
+    let service = work.service.to_ascii_lowercase();
+    let creator_id = work.creator_id.to_ascii_lowercase();
     for hint in &group.identity_hints {
         let normalized = hint.to_ascii_lowercase();
         // The work's own post id inside a source URL, with the service and
         // creator named as well: the plan requires the full quadruple, so a
         // bare number that happens to appear in a file name proves nothing.
-        if normalized.contains(&work.post_id.to_ascii_lowercase())
-            && normalized.contains(&work.service.to_ascii_lowercase())
-            && (normalized.contains(&work.creator_id.to_ascii_lowercase())
-                || !work.creator_id.is_empty())
+        if normalized.contains(&post_id)
+            && normalized.contains(&service)
+            && (creator_id.is_empty() || normalized.contains(&creator_id))
         {
             return Some(format!("{} 里出现来源身份 {}", group.root_relative, hint));
         }
     }
     for hint in &work.identity_hints {
         let normalized = hint.to_ascii_lowercase();
-        if !normalized.is_empty() && normalized.contains(&work.post_id.to_ascii_lowercase()) {
+        if !normalized.is_empty() && normalized.contains(&post_id) {
             return None;
         }
     }
@@ -546,6 +536,18 @@ fn title_reason(work: &WorkCandidate, group: &GroupEvidence) -> Option<String> {
         return Some(format!("标题与 {} 吻合", group.root_relative));
     }
     None
+}
+
+fn pairing_table_has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return false;
+    };
+    let found = rows.flatten().any(|name| name.eq_ignore_ascii_case(column));
+    drop(stmt);
+    found
 }
 
 /// Build the graph for one artist scope and day from the ledgers.
@@ -570,10 +572,40 @@ pub fn preview_day_pairing(
         anyhow::bail!("a pairing preview needs a day");
     }
 
+    let has_local_date = pairing_table_has_column(conn, "kemono_posts", "published_local_date");
+    let has_published_at = pairing_table_has_column(conn, "kemono_posts", "published_at");
+    let raw_stamp_sql = if has_published_at {
+        "COALESCE(NULLIF(p.published_at, ''), p.created_at, '')"
+    } else {
+        "COALESCE(p.created_at, '')"
+    };
+    let local_date_select = if has_local_date {
+        "COALESCE(p.published_local_date, '')"
+    } else {
+        "''"
+    };
+    let post_day_expr = if has_local_date {
+        format!(
+            "COALESCE(NULLIF(substr(p.published_local_date, 1, 10), ''), \
+                      NULLIF(substr({raw_stamp_sql}, 1, 10), ''), '')"
+        )
+    } else {
+        format!("COALESCE(NULLIF(substr({raw_stamp_sql}, 1, 10), ''), '')")
+    };
+    let unbackfilled_day_clause = if has_local_date {
+        format!(
+            "(COALESCE(p.published_local_date, '') = '' \
+              AND abs(julianday(substr({raw_stamp_sql}, 1, 10)) - julianday(?1)) <= 1)"
+        )
+    } else {
+        format!("abs(julianday(substr({raw_stamp_sql}, 1, 10)) - julianday(?1)) <= 1")
+    };
+
     let works: Vec<WorkCandidate> = {
-        let mut stmt = conn.prepare(
+        let sql = format!(
             "SELECT p.id, p.post_id, s.service, s.user_id,
-                    COALESCE(NULLIF(p.published_at, ''), p.created_at, ''),
+                    {raw_stamp_sql},
+                    {local_date_select},
                     p.title, p.assessment_state,
                     (SELECT d.action FROM pawchive_remote_works w
                       JOIN pawchive_user_decisions d
@@ -583,10 +615,13 @@ pub fn preview_day_pairing(
                      ORDER BY d.created_at DESC, d.decision_id DESC LIMIT 1)
              FROM kemono_posts p
              JOIN kemono_subscriptions s ON s.id = p.subscription_id
-             WHERE substr(COALESCE(NULLIF(p.published_at, ''), p.created_at, ''), 1, 10) = ?1
-               AND (?2 IS NULL OR s.target_dir = ?2 OR s.artist_id IS NOT NULL)
-             ORDER BY p.id ASC",
-        )?;
+             WHERE ({post_day_expr} = ?1 OR {unbackfilled_day_clause})
+               AND (?2 IS NULL
+                    OR s.target_dir = ?2
+                    OR (s.artist_id IS NOT NULL AND printf('artist:%d', s.artist_id) = ?2))
+             ORDER BY p.id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params![day, artist_scope_id], |row| {
                 Ok((
@@ -595,47 +630,75 @@ pub fn preview_day_pairing(
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
-            .map(
+            .filter_map(
                 |(
                     post_db_id,
                     post_id,
                     service,
                     creator_id,
                     published,
+                    published_local_date,
                     title,
                     state,
                     decision_action,
-                )| WorkCandidate {
-                    post_db_id,
-                    post_id,
-                    service,
-                    creator_id,
-                    day: published.get(..10).unwrap_or_default().to_string(),
-                    normalized_title: title
-                        .as_deref()
-                        .map(normalize_title_for_pairing)
-                        .unwrap_or_default(),
-                    title,
-                    identity_hints: Vec::new(),
-                    // A work the evaluator still considers open, or whose
-                    // integrity came back inconsistent, is a known gap. A date
-                    // suggestion must never upgrade it.
-                    has_known_gap: matches!(
-                        state.as_str(),
-                        "pending" | "partial" | "unverified" | "external"
-                    ),
-                    legacy_scope_accepted: matches!(
-                        decision_action.as_deref(),
-                        Some("confirm") | Some("ignore")
-                    ),
-                    fully_acquired: matches!(state.as_str(), "verified" | "not_required"),
+                )| {
+                    let effective_day = if !published_local_date.trim().is_empty() {
+                        published_local_date
+                            .trim()
+                            .get(..10)
+                            .unwrap_or_default()
+                            .to_string()
+                    } else {
+                        let shifted = crate::pawchive::normalize_post_date(
+                            if published.trim().is_empty() {
+                                None
+                            } else {
+                                Some(published.as_str())
+                            },
+                            Some(service.as_str()),
+                        );
+                        if !shifted.is_empty() {
+                            shifted
+                        } else {
+                            published.get(..10).unwrap_or_default().to_string()
+                        }
+                    };
+                    if effective_day != day {
+                        return None;
+                    }
+                    Some(WorkCandidate {
+                        post_db_id,
+                        post_id,
+                        service,
+                        creator_id,
+                        day: effective_day,
+                        normalized_title: title
+                            .as_deref()
+                            .map(normalize_title_for_pairing)
+                            .unwrap_or_default(),
+                        title,
+                        identity_hints: Vec::new(),
+                        // A work the evaluator still considers open, or whose
+                        // integrity came back inconsistent, is a known gap. A date
+                        // suggestion must never upgrade it.
+                        has_known_gap: matches!(
+                            state.as_str(),
+                            "pending" | "partial" | "unverified" | "external"
+                        ),
+                        legacy_scope_accepted: matches!(
+                            decision_action.as_deref(),
+                            Some("confirm") | Some("ignore")
+                        ),
+                        fully_acquired: matches!(state.as_str(), "verified" | "not_required"),
+                    })
                 },
             )
             .collect()

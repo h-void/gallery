@@ -127,24 +127,22 @@ fn is_default_model_config() -> bool {
 
 /// Base directory for downloaded ORT / CUDA runtime packages.
 pub fn ort_dir() -> PathBuf {
-    std::env::var("ONNXRUNTIME_AUTO_DOWNLOAD_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
+    crate::model_config::non_empty_env("ONNXRUNTIME_AUTO_DOWNLOAD_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            let root = std::env::var("MODEL_CACHE_ROOT").unwrap_or_else(|_| "data/models".into());
+            let root = crate::model_config::non_empty_env("MODEL_CACHE_ROOT")
+                .unwrap_or_else(|| "data/models".into());
             PathBuf::from(format!("{root}/ort"))
         })
 }
 
 /// Directory where the CUDA ORT runtime package is expected / published.
 pub fn cuda_runtime_dir() -> PathBuf {
-    std::env::var("CHARACTER_CUDA_RUNTIME_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
+    crate::model_config::non_empty_env("CHARACTER_CUDA_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            let root = std::env::var("MODEL_CACHE_ROOT").unwrap_or_else(|_| "data/models".into());
+            let root = crate::model_config::non_empty_env("MODEL_CACHE_ROOT")
+                .unwrap_or_else(|| "data/models".into());
             PathBuf::from(format!("{root}/ort/cuda-{ONNX_VERSION}"))
         })
 }
@@ -271,7 +269,7 @@ fn nvidia_gpu_state_at(dev_dir: &Path) -> (bool, bool) {
     nvidia_gpu_state_with(dev_dir, injected_libcuda_present())
 }
 
-fn has_nvidia_gpu() -> bool {
+pub fn has_nvidia_gpu() -> bool {
     nvidia_gpu_state_at(Path::new("/dev")).0
 }
 
@@ -532,9 +530,19 @@ async fn download_verified(
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("read download stream")?;
+        let next_total = total.saturating_add(chunk.len() as u64);
+        if next_total > expected_size {
+            drop(file);
+            let _ = std::fs::remove_file(staging);
+            bail!(
+                "downloaded stream exceeded pinned size {} (received at least {} bytes)",
+                expected_size,
+                next_total
+            );
+        }
         file.write_all(&chunk).context("write staging")?;
         hasher.update(&chunk);
-        total += chunk.len() as u64;
+        total = next_total;
         progress.set_downloaded(total);
     }
     file.sync_all().context("sync staging")?;

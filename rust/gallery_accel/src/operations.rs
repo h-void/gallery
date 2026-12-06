@@ -47,7 +47,8 @@ pub fn operation_history_response(
                              ELSE '[]' END
                     )))
                     FROM folder_rename_plans
-                    WHERE executed_at IS NOT NULL OR COALESCE(execution_log, '') != '[]'
+                    WHERE (executed_at IS NOT NULL OR execution_log != '[]')
+                      AND (executed_at IS NOT NULL OR COALESCE(execution_log, '') != '[]')
                 ),
                 0
             )
@@ -71,7 +72,7 @@ fn normalize_operation_log_limit(limit: Option<i64>) -> i64 {
 }
 
 fn operation_artist_names(conn: &Connection) -> Result<HashMap<i64, String>> {
-    let mut stmt = conn.prepare("SELECT id, name FROM artists")?;
+    let mut stmt = conn.prepare_cached("SELECT id, name FROM artists")?;
     let rows = stmt.query_map([], |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
     })?;
@@ -89,7 +90,7 @@ fn operation_move_history(
     limit: i64,
     artist_names: &HashMap<i64, String>,
 ) -> Result<Vec<Value>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "
         SELECT id, item_id, artist_id, old_path, new_path, reason, status,
                details, created_at, applied_at, reverted_at
@@ -100,17 +101,17 @@ fn operation_move_history(
     )?;
     let rows = stmt.query_map([limit], |row| {
         Ok((
-            row.get::<_, i64>("id")?,
-            row.get::<_, i64>("item_id")?,
-            row.get::<_, i64>("artist_id")?,
-            row.get::<_, String>("old_path")?,
-            row.get::<_, String>("new_path")?,
-            row.get::<_, String>("reason")?,
-            row.get::<_, String>("status")?,
-            row.get::<_, Option<String>>("details")?.unwrap_or_default(),
-            row.get::<_, f64>("created_at")?,
-            row.get::<_, Option<f64>>("applied_at")?,
-            row.get::<_, Option<f64>>("reverted_at")?,
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+            row.get::<_, f64>(8)?,
+            row.get::<_, Option<f64>>(9)?,
+            row.get::<_, Option<f64>>(10)?,
         ))
     })?;
     let mut history = Vec::new();

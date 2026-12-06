@@ -3,10 +3,10 @@
 // infinite scroll, and the empty-state renderer.
 
 import { API, scheduleFolderRenamesRefresh } from '../api.js';
-import { state, nextRequestSeq, isCurrentRequestSeq } from '../store.js';
+import { state, nextRequestSeq, isCurrentRequestSeq, isActionBusy, setActionBusy } from '../store.js';
 import {
   $, $$, escHtml, mergeTagsByNameCollator, buttonIcon, searchableTextMatches,
-  isAbortError,
+  prepareSearchQuery, preparedSearchMatches, setHtmlIfChanged, isAbortError,
 } from '../utils.js';
 import { toast, logUiAction, collectUiLogContext } from '../logging.js';
 import { t } from '../i18n.js';
@@ -91,10 +91,11 @@ export function renderLibraryEmptyState() {
     const recent = recentArtistList();
     const choices = recent.length ? recent : naturalArtistList().slice(0, 6);
     artistChoices.hidden = choices.length === 0;
-    artistChoices.innerHTML = choices.length
+    const html = choices.length
       ? `<div class="library-empty-artists-title">${recent.length ? '最近访问' : '可选画师'}</div>
          <div class="library-empty-artists-list">${choices.map(artist => artistOptionButtonHtml(artist, 'btn btn-ghost btn-sm artist-quick-option')).join('')}</div>`
       : '';
+    setHtmlIfChanged(artistChoices, html);
     bindArtistChoiceContainer(artistChoices);
   }
 
@@ -202,6 +203,11 @@ export function openFilterDrawer() {
 }
 
 export function closeFilterDrawer() {
+  if (!state.filterDrawerOpen) {
+    state._filterFocusReturn = null;
+    syncFilterDrawer();
+    return;
+  }
   state.filterDrawerOpen = false;
   syncFilterDrawer();
   const returnEl = state._filterFocusReturn;
@@ -228,6 +234,7 @@ export function onViewportLayoutChange() {
   // Leaving mobile must clear inert left by a closed drawer.
   if (!mobile && state.filterDrawerOpen) {
     state.filterDrawerOpen = false;
+    state._filterFocusReturn = null;
   }
   syncFilterDrawer();
   syncSidebarCollapse();
@@ -522,7 +529,13 @@ export function bindSidebarTagResize() {
   const handle = $('#sidebarTagDivider');
   if (!handle) return;
 
+  let ratioRaf = 0;
+  let pendingClientY = 0;
   const stopResize = e => {
+    if (ratioRaf) {
+      cancelAnimationFrame(ratioRaf);
+      ratioRaf = 0;
+    }
     document.body.classList.remove('sidebar-tag-resizing');
     window.removeEventListener('pointermove', resizeSidebarTagRatio);
     window.removeEventListener('pointerup', stopResize);
@@ -533,7 +546,8 @@ export function bindSidebarTagResize() {
     setSidebarTagRatio(state.sidebarTagRatio, true);
   };
 
-  const resizeSidebarTagRatio = e => {
+  const applyPendingTagRatio = () => {
+    ratioRaf = 0;
     const tag = $('#tagSection');
     const folder = $('#folderSection');
     if (!tag || !folder) return;
@@ -541,8 +555,15 @@ export function bindSidebarTagResize() {
     const folderRect = folder.getBoundingClientRect();
     const dividerHeight = handle.getBoundingClientRect().height;
     const usableHeight = Math.max(1, folderRect.bottom - tagRect.top - dividerHeight);
-    const ratio = (e.clientY - tagRect.top - dividerHeight / 2) / usableHeight * 100;
+    const ratio = (pendingClientY - tagRect.top - dividerHeight / 2) / usableHeight * 100;
     setSidebarTagRatio(ratio, false);
+  };
+
+  const resizeSidebarTagRatio = e => {
+    pendingClientY = e.clientY;
+    if (!ratioRaf) {
+      ratioRaf = requestAnimationFrame(applyPendingTagRatio);
+    }
   };
 
   handle.addEventListener('pointerdown', e => {
@@ -573,8 +594,14 @@ export function bindSidebarResize() {
   if (!handle) return;
   let startX = 0;
   let startWidth = SIDEBAR_WIDTH_DEFAULT;
+  let widthRaf = 0;
+  let pendingWidth = SIDEBAR_WIDTH_DEFAULT;
 
   const stopResize = e => {
+    if (widthRaf) {
+      cancelAnimationFrame(widthRaf);
+      widthRaf = 0;
+    }
     document.body.classList.remove('sidebar-resizing');
     window.removeEventListener('pointermove', resizeSidebar);
     window.removeEventListener('pointerup', stopResize);
@@ -585,8 +612,16 @@ export function bindSidebarResize() {
     setSidebarWidth(state.sidebarWidth, true);
   };
 
+  const applyPendingSidebarWidth = () => {
+    widthRaf = 0;
+    setSidebarWidth(pendingWidth, false);
+  };
+
   const resizeSidebar = e => {
-    setSidebarWidth(startWidth + e.clientX - startX, false);
+    pendingWidth = startWidth + e.clientX - startX;
+    if (!widthRaf) {
+      widthRaf = requestAnimationFrame(applyPendingSidebarWidth);
+    }
   };
 
   handle.addEventListener('pointerdown', e => {
@@ -710,7 +745,7 @@ export function renderDuplicateFolders() {
   const groups = state.duplicateFolders;
   if (!groups.length) {
     section.style.display = 'none';
-    $('#duplicateList').innerHTML = '';
+    $('#duplicateList').replaceChildren();
     $('#duplicateCount').textContent = '0';
     duplicateSectionLifecycle = 'empty';
     return;
@@ -778,33 +813,68 @@ function bindDuplicateListActions(container) {
 
 let tagFilterQuery = '';
 
+function bindTagSearchInput() {
+  const tagSearchInput = $('#tagSearchInput');
+  if (!tagSearchInput || tagSearchInput.dataset.bound) return;
+  tagSearchInput.dataset.bound = '1';
+  tagFilterQuery = (tagSearchInput.value || '').trim();
+  let composing = false;
+  const syncTagFilter = () => {
+    const next = (tagSearchInput.value || '').trim();
+    if (next === tagFilterQuery) return;
+    tagFilterQuery = next;
+    renderSidebar();
+    const listEl = $('#sidebarList');
+    if (listEl) listEl.scrollTop = 0;
+  };
+  tagSearchInput.addEventListener('compositionstart', () => {
+    composing = true;
+  });
+  tagSearchInput.addEventListener('compositionend', () => {
+    composing = false;
+    syncTagFilter();
+  });
+  tagSearchInput.addEventListener('input', syncTagFilter);
+  tagSearchInput.addEventListener('search', syncTagFilter);
+  tagSearchInput.addEventListener('change', syncTagFilter);
+  tagSearchInput.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && (tagSearchInput.value || tagFilterQuery)) {
+      e.preventDefault();
+      e.stopPropagation();
+      tagSearchInput.value = '';
+      tagFilterQuery = '';
+      renderSidebar();
+      const listEl = $('#sidebarList');
+      if (listEl) listEl.scrollTop = 0;
+      return;
+    }
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && !composing) {
+      syncTagFilter();
+      if (!tagFilterQuery) return;
+      const listEl = $('#sidebarList');
+      const firstMatch = listEl && typeof listEl.querySelector === 'function'
+        ? listEl.querySelector('.sidebar-item:not(.sidebar-item-untagged)')
+        : null;
+      if (firstMatch && firstMatch.dataset?.role) {
+        e.preventDefault();
+        selectBrowseRole(firstMatch.dataset.role);
+      }
+    }
+  });
+}
+
+function syncTagFilterResetControl() {
+  if (!$('#tagFilterReset')) return;
+  $('#tagFilterReset').disabled = !state.globalTagName && (!state.activeRole || (String(state.activeRole).startsWith('__') && state.activeRole !== BROWSE_KINDS.untagged));
+}
+
 export function renderSidebar() {
   syncActiveDuplicatePath();
   syncUndatedFilterControl();
-  $('#tagFilterReset').disabled = !state.globalTagName && (!state.activeRole || (String(state.activeRole).startsWith('__') && state.activeRole !== BROWSE_KINDS.untagged));
+  syncTagFilterResetControl();
   const tagCrossArtistBtn = $('#tagCrossArtistBtn');
   const tagSearchBar = $('#tagSearchBar');
-  const tagSearchInput = $('#tagSearchInput');
-  if (tagSearchInput && !tagSearchInput.dataset.bound) {
-    tagSearchInput.dataset.bound = '1';
-    const syncTagFilter = e => {
-      const next = (e.target.value || '').trim();
-      if (next === tagFilterQuery) return;
-      tagFilterQuery = next;
-      renderSidebar();
-    };
-    tagSearchInput.addEventListener('input', syncTagFilter);
-    tagSearchInput.addEventListener('search', syncTagFilter);
-    tagSearchInput.addEventListener('keydown', e => {
-      if (e.key === 'Escape' && tagSearchInput.value) {
-        e.preventDefault();
-        e.stopPropagation();
-        tagSearchInput.value = '';
-        tagFilterQuery = '';
-        renderSidebar();
-      }
-    });
-  }
+  bindTagSearchInput();
   const s = state.stats;
   if (!s) {
     if (tagCrossArtistBtn) {
@@ -815,7 +885,7 @@ export function renderSidebar() {
       $('#sidebarList').innerHTML = `<div class="sidebar-item active" data-role="" role="button" tabindex="0"><span data-i18n-skip>${escHtml(state.globalTagName)}</span><span class="count">${escHtml(t('跨画师'))}</span></div>`;
       bindSidebarEvents();
     } else {
-      $('#sidebarList').innerHTML = '';
+      $('#sidebarList').replaceChildren();
     }
     if (tagSearchBar) tagSearchBar.hidden = true;
     return;
@@ -836,42 +906,53 @@ export function renderSidebar() {
   if (tagSearchBar) {
     tagSearchBar.hidden = tags.length <= 6 && !tagFilterQuery;
   }
-  let html = '';
+  const parts = [];
   const untaggedCount = Number(s.untagged || 0);
   const isUntaggedActive = state.activeRole === BROWSE_KINDS.untagged;
   const untaggedClass = isUntaggedActive ? ' active' : '';
   const untaggedEmptyClass = untaggedCount === 0 ? ' sidebar-item-empty' : '';
-  html += `<div class="sidebar-item sidebar-item-untagged${untaggedClass}${untaggedEmptyClass}" data-role="${BROWSE_KINDS.untagged}" role="button" tabindex="0">
-    <span>未加角色</span><span class="count">${untaggedCount}</span></div>`;
+  parts.push(`<div class="sidebar-item sidebar-item-untagged${untaggedClass}${untaggedEmptyClass}" data-role="${BROWSE_KINDS.untagged}" role="button" tabindex="0">
+    <span>未加角色</span><span class="count">${untaggedCount}</span></div>`);
 
+  const preparedTagQuery = tagFilterQuery ? prepareSearchQuery(tagFilterQuery) : null;
   let matchedTags = 0;
-  sortSidebarTags(tags).forEach(r => {
-    if (tagFilterQuery && !searchableTextMatches(tagFilterQuery, r.name)) return;
+  const sortedTags = sortSidebarTags(tags);
+  for (let i = 0; i < sortedTags.length; i += 1) {
+    const r = sortedTags[i];
+    if (preparedTagQuery && !preparedSearchMatches(preparedTagQuery, r.name, r.search_text)) continue;
     matchedTags += 1;
     const active = state.activeRole === String(r.id) ? ' active' : '';
-    // `data-i18n-skip`: a character name is user data, so the i18n auto pass
-    // must not rewrite it (a character named 全部 would otherwise show as "All",
-    // exactly like the tag chips on cards).
-    html += `<div class="sidebar-item${active}" data-role="${r.id}" role="button" tabindex="0">
-      <span data-i18n-skip>${escHtml(r.name)}</span><span class="count">${r.count}</span></div>`;
-  });
-  if (tagFilterQuery && matchedTags === 0) {
-    html += '<div class="sidebar-list-empty sidebar-empty-state">没有角色</div>';
+    parts.push(`<div class="sidebar-item${active}" data-role="${r.id}" data-i18n-skip-subtree role="button" tabindex="0">
+      <span data-i18n-skip>${escHtml(r.name)}</span><span class="count">${r.count}</span></div>`);
   }
-  $('#sidebarList').innerHTML = html || '<div class="sidebar-list-empty sidebar-empty-state">没有角色</div>';
+  if (tagFilterQuery && matchedTags === 0) {
+    parts.push('<div class="sidebar-list-empty sidebar-empty-state">没有角色</div>');
+  }
+  $('#sidebarList').innerHTML = parts.length ? parts.join('') : '<div class="sidebar-list-empty sidebar-empty-state">没有角色</div>';
 
   bindSidebarEvents();
 }
 
+let sortedTagsMemo = {source: null, mode: '', len: -1, result: null};
+
 export function sortSidebarTags(tags) {
-  const sorted = [...tags];
   const tagSortEl = $('#tagSort');
   const mode = tagSortEl ? tagSortEl.value : getSavedTagSort();
+  if (
+    sortedTagsMemo.source === tags
+    && sortedTagsMemo.mode === mode
+    && sortedTagsMemo.len === tags.length
+    && sortedTagsMemo.result
+  ) {
+    return sortedTagsMemo.result;
+  }
+  const sorted = [...tags];
   if (mode === 'name') {
     sorted.sort((a, b) => mergeTagsByNameCollator.compare(a.name || '', b.name || ''));
   } else if (mode === 'count') {
     sorted.sort((a, b) => (b.count || 0) - (a.count || 0) || mergeTagsByNameCollator.compare(a.name || '', b.name || ''));
   }
+  sortedTagsMemo = {source: tags, mode, len: tags.length, result: sorted};
   return sorted;
 }
 
@@ -915,34 +996,127 @@ export function renderMediaFilter() {
 const collapsedFolderPaths = new Set();
 let folderFilterQuery = '';
 
+const folderTreeCountCache = new WeakMap();
+
 function countFolderNodes(node) {
   if (!node || typeof node !== 'object' || Array.isArray(node)) return 0;
+  if (folderTreeCountCache.has(node)) return folderTreeCountCache.get(node);
   const children = Array.isArray(node.children) ? node.children : [];
   let total = node.path ? 1 : 0;
-  for (const child of children) {
-    total += countFolderNodes(child);
+  for (let i = 0; i < children.length; i += 1) {
+    total += countFolderNodes(children[i]);
   }
+  folderTreeCountCache.set(node, total);
   return total;
 }
 
 let folderFilterMatchCacheQuery = '';
+let folderFilterMatchCachePrepared = null;
 let folderFilterMatchCache = new WeakMap();
+
+function folderNodeMatchInfo(node, query) {
+  if (!query) return {selfMatched: false, matched: true};
+  if (!node || typeof node !== 'object' || Array.isArray(node)) {
+    return {selfMatched: false, matched: false};
+  }
+  if (query !== folderFilterMatchCacheQuery) {
+    folderFilterMatchCacheQuery = query;
+    folderFilterMatchCachePrepared = prepareSearchQuery(query);
+    folderFilterMatchCache = new WeakMap();
+  }
+  const cached = folderFilterMatchCache.get(node);
+  if (cached) return cached;
+  const prepared = folderFilterMatchCachePrepared;
+  const selfMatched = node.search_text
+    ? preparedSearchMatches(prepared, node.name, node.path, node.search_text)
+    : preparedSearchMatches(prepared, node.name, node.path);
+  let matched = selfMatched;
+  if (!matched && Array.isArray(node.children)) {
+    for (let i = 0; i < node.children.length; i += 1) {
+      if (folderNodeMatchInfo(node.children[i], query).matched) {
+        matched = true;
+        break;
+      }
+    }
+  }
+  const info = {selfMatched, matched};
+  folderFilterMatchCache.set(node, info);
+  return info;
+}
 
 function folderNodeMatchesFilter(node, query) {
   if (!query) return true;
-  if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
-  if (query !== folderFilterMatchCacheQuery) {
-    folderFilterMatchCacheQuery = query;
-    folderFilterMatchCache = new WeakMap();
-  }
-  if (folderFilterMatchCache.has(node)) {
-    return folderFilterMatchCache.get(node);
-  }
-  const children = Array.isArray(node.children) ? node.children : [];
-  const matched = searchableTextMatches(query, node.name, node.path)
-    || children.some(child => folderNodeMatchesFilter(child, query));
-  folderFilterMatchCache.set(node, matched);
-  return matched;
+  const selfMatched = node.search_text
+    ? searchableTextMatches(query, node.name, node.path, node.search_text)
+    : searchableTextMatches(query, node.name, node.path);
+  if (selfMatched) return true;
+  return (node.children || []).some(child => folderNodeMatchesFilter(child, query));
+}
+
+function bindFolderSearchInput() {
+  const searchInput = $('#folderSearchInput');
+  if (!searchInput || searchInput.dataset.bound) return;
+  searchInput.dataset.bound = '1';
+  folderFilterQuery = (searchInput.value || '').trim();
+  let composing = false;
+  const syncFolderFilter = e => {
+    if (composing || e?.isComposing) return;
+    const next = (searchInput.value || '').trim();
+    if (next === folderFilterQuery) return;
+    folderFilterQuery = next;
+    renderFolderTree();
+    const treeEl = $('#folderTree');
+    if (treeEl) treeEl.scrollTop = 0;
+  };
+  searchInput.addEventListener('compositionstart', () => {
+    composing = true;
+  });
+  searchInput.addEventListener('compositionend', () => {
+    composing = false;
+    syncFolderFilter();
+  });
+  searchInput.addEventListener('input', syncFolderFilter);
+  searchInput.addEventListener('search', syncFolderFilter);
+  searchInput.addEventListener('change', syncFolderFilter);
+  searchInput.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && (searchInput.value || folderFilterQuery)) {
+      e.preventDefault();
+      e.stopPropagation();
+      searchInput.value = '';
+      folderFilterQuery = '';
+      renderFolderTree();
+      const treeEl = $('#folderTree');
+      if (treeEl) treeEl.scrollTop = 0;
+      return;
+    }
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && !composing) {
+      syncFolderFilter();
+      if (!folderFilterQuery) return;
+      const treeEl = $('#folderTree');
+      const firstMatch = treeEl && typeof treeEl.querySelector === 'function'
+        ? treeEl.querySelector('.folder-item:not(.folder-all)')
+        : null;
+      if (firstMatch && firstMatch.dataset?.folder) {
+        e.preventDefault();
+        selectFolder(firstMatch.dataset.folder);
+      }
+    }
+  });
+}
+
+export function bindSidebarSearchInputs() {
+  bindTagSearchInput();
+  bindFolderSearchInput();
+}
+
+export function resetSidebarFilters() {
+  tagFilterQuery = '';
+  const tagSearchInput = $('#tagSearchInput');
+  if (tagSearchInput) tagSearchInput.value = '';
+  folderFilterQuery = '';
+  const folderSearchInput = $('#folderSearchInput');
+  if (folderSearchInput) folderSearchInput.value = '';
+  collapsedFolderPaths.clear();
 }
 
 export function toggleFolderCollapse(path) {
@@ -958,29 +1132,9 @@ export function toggleFolderCollapse(path) {
 export function renderFolderTree() {
   const tree = state.folders;
   const searchBar = $('#folderSearchBar');
-  const searchInput = $('#folderSearchInput');
-  if (searchInput && !searchInput.dataset.bound) {
-    searchInput.dataset.bound = '1';
-    const syncFolderFilter = e => {
-      const next = (e.target.value || '').trim();
-      if (next === folderFilterQuery) return;
-      folderFilterQuery = next;
-      renderFolderTree();
-    };
-    searchInput.addEventListener('input', syncFolderFilter);
-    searchInput.addEventListener('search', syncFolderFilter);
-    searchInput.addEventListener('keydown', e => {
-      if (e.key === 'Escape' && searchInput.value) {
-        e.preventDefault();
-        e.stopPropagation();
-        searchInput.value = '';
-        folderFilterQuery = '';
-        renderFolderTree();
-      }
-    });
-  }
+  bindFolderSearchInput();
   if (!tree || typeof tree !== 'object' || Array.isArray(tree)) {
-    $('#folderTree').innerHTML = '';
+    $('#folderTree').replaceChildren();
     if (searchBar) searchBar.hidden = true;
     return;
   }
@@ -990,59 +1144,72 @@ export function renderFolderTree() {
     searchBar.hidden = totalFolders <= 5 && !folderFilterQuery;
   }
 
-  let folderTreeHtml = renderFolderNode(tree, 0);
+  const ctx = {
+    toggleLabel: t('折叠或展开子目录'),
+    annotateTitle: t('设置角色'),
+    deleteTitle: t('移入回收站'),
+    fileIcon: buttonIcon('file'),
+    trashIcon: buttonIcon('trash'),
+    activeFolder: state.activeFolder || '',
+    query: folderFilterQuery,
+  };
+  const out = [];
+  renderFolderNode(tree, 0, false, ctx, out);
   const rootChildren = Array.isArray(tree.children) ? tree.children : [];
-  if (folderFilterQuery && rootChildren.length > 0 && !rootChildren.some(child => folderNodeMatchesFilter(child, folderFilterQuery))) {
-    folderTreeHtml += `<div class="sidebar-list-empty sidebar-empty-state">${t('未找到匹配的文件夹')}</div>`;
+  if (folderFilterQuery && rootChildren.length > 0 && !rootChildren.some(child => folderNodeMatchInfo(child, folderFilterQuery).matched)) {
+    out.push(`<div class="sidebar-list-empty sidebar-empty-state">${t('未找到匹配的文件夹')}</div>`);
   }
-  $('#folderTree').innerHTML = folderTreeHtml;
+  $('#folderTree').innerHTML = out.join('');
   bindFolderEvents();
 }
 
-function renderFolderNode(node, level) {
-  if (!node || typeof node !== 'object') return '';
-  if (Array.isArray(node)) return '';
+function renderFolderNode(node, level, ancestorMatched, ctx, out) {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return;
   const path = node.path || '';
   const name = path ? node.name : '全部';
   const children = Array.isArray(node.children) ? node.children : [];
-  if (path && folderFilterQuery && !folderNodeMatchesFilter(node, folderFilterQuery)) {
-    return '';
+  let selfMatched = false;
+  if (path && ctx.query) {
+    if (ancestorMatched) {
+      selfMatched = true;
+    } else {
+      const info = folderNodeMatchInfo(node, ctx.query);
+      if (!info.matched) return;
+      selfMatched = info.selfMatched;
+    }
   }
-  const active = state.activeFolder === path || (!state.activeFolder && !path);
+  const active = ctx.activeFolder === path;
   const hasChildren = Boolean(path && children.length > 0);
-  const isCollapsed = hasChildren && collapsedFolderPaths.has(path) && !folderFilterQuery;
+  const isCollapsed = hasChildren && collapsedFolderPaths.has(path) && !ctx.query;
+  const escapedPath = escHtml(path);
+  const escapedName = escHtml(name);
   const collapseToggle = hasChildren
-    ? `<button class="folder-collapse-toggle${isCollapsed ? ' is-collapsed' : ''}" type="button" data-folder-toggle="${escHtml(path)}" aria-expanded="${!isCollapsed}" title="${t('折叠或展开子目录')}" aria-label="${t('折叠或展开子目录')}">\u25be</button>`
+    ? `<button class="folder-collapse-toggle${isCollapsed ? ' is-collapsed' : ''}" type="button" data-folder-toggle="${escapedPath}" aria-expanded="${!isCollapsed}" title="${ctx.toggleLabel}" aria-label="${ctx.toggleLabel}">\u25be</button>`
     : '';
-  // The tree root ("全部") is a scope, not a directory: only real folders
-  // carry actions.
   const folderActions = path
-    ? `<button class="btn btn-ghost btn-icon folder-annotate" type="button" data-folder-annotate="${escHtml(path)}" title="${t('设置角色')}" aria-label="${t('为文件夹「{name}」设置角色', {name: escHtml(name)})}">${buttonIcon('file')}</button>`
-      + `<button class="btn btn-ghost btn-icon folder-delete" type="button" data-folder-delete="${escHtml(path)}" title="${t('移入回收站')}" aria-label="${t('将文件夹「{name}」移入回收站', {name: escHtml(name)})}">${buttonIcon('trash')}</button>`
+    ? `<button class="btn btn-ghost btn-icon folder-annotate" type="button" data-folder-annotate="${escapedPath}" title="${ctx.annotateTitle}" aria-label="${t('为文件夹「{name}」设置角色', {name: escapedName})}">${ctx.fileIcon}</button>`
+      + `<button class="btn btn-ghost btn-icon folder-delete" type="button" data-folder-delete="${escapedPath}" title="${ctx.deleteTitle}" aria-label="${t('将文件夹「{name}」移入回收站', {name: escapedName})}">${ctx.trashIcon}</button>`
     : '';
-  // A real folder's name and title are user data ("数据" on disk), while the
-  // tree root is the "全部" scope label the UI owns, so only real folders opt
-  // out of the i18n auto pass.
-  const userDataAttr = path ? ' data-i18n-skip' : '';
-  let html = `<div class="folder-item${path ? '' : ' folder-all'}${active ? ' active' : ''}"${userDataAttr} data-folder="${escHtml(path)}" role="button" tabindex="0" title="${escHtml(path || name)}" style="--level:${level}">
-    ${collapseToggle}<span class="folder-name"${userDataAttr}>${escHtml(name)}</span><span class="count">${node.item_count || 0}</span>${folderActions}
-  </div>`;
+  const userDataAttr = path ? ' data-i18n-skip data-i18n-skip-subtree' : '';
+  out.push(`<div class="folder-item${path ? '' : ' folder-all'}${active ? ' active' : ''}"${userDataAttr} data-folder="${escapedPath}" role="button" tabindex="0" title="${escHtml(path || name)}" style="--level:${level}">
+    ${collapseToggle}<span class="folder-name"${path ? ' data-i18n-skip' : ''}>${escapedName}</span><span class="count">${node.item_count || 0}</span>${folderActions}
+  </div>`);
   if (!isCollapsed) {
-    children.forEach(child => {
-      html += renderFolderNode(child, level + 1);
-    });
+    for (let i = 0; i < children.length; i += 1) {
+      renderFolderNode(children[i], level + 1, selfMatched, ctx, out);
+    }
   }
-  return html;
 }
 
 export function selectFolder(folder) {
   state.activeFolder = folder || null;
+  let expandedAncestor = false;
   if (folder) {
     const parts = String(folder).split('/').filter(Boolean);
     let prefix = '';
     for (let i = 0; i < parts.length - 1; i++) {
       prefix = prefix ? `${prefix}/${parts[i]}` : parts[i];
-      collapsedFolderPaths.delete(prefix);
+      if (collapsedFolderPaths.delete(prefix)) expandedAncestor = true;
     }
   }
   state.search = '';
@@ -1050,8 +1217,37 @@ export function selectFolder(folder) {
   state.tagSearchResults = [];
   applySelectionChange([], {reason: 'select_folder', schedule: false});
   syncSearchOptionsControl();
-  renderFolderTree();
-  const activeEl = $('#folderTree .folder-item.active');
+  const folderTreeEl = $('#folderTree');
+  let activeEl = null;
+  if (!expandedAncestor && folderTreeEl) {
+    const wanted = folder || '';
+    let patched = false;
+    if (typeof folderTreeEl.querySelector === 'function' && typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+      const target = folderTreeEl.querySelector(`.folder-item[data-folder="${CSS.escape(wanted)}"]`);
+      if (target) {
+        const prev = folderTreeEl.querySelector('.folder-item.active');
+        if (prev && prev !== target) prev.classList.remove('active');
+        target.classList.add('active');
+        activeEl = target;
+        patched = true;
+      }
+    }
+    if (!patched && typeof folderTreeEl.querySelectorAll === 'function') {
+      const renderedItems = folderTreeEl.querySelectorAll('.folder-item');
+      if (renderedItems && renderedItems.length > 0) {
+        renderedItems.forEach(item => {
+          const isMatch = (item.dataset?.folder || '') === wanted;
+          item.classList.toggle('active', isMatch);
+          if (isMatch) activeEl = item;
+        });
+        patched = true;
+      }
+    }
+    if (!patched) renderFolderTree();
+  } else {
+    renderFolderTree();
+  }
+  if (!activeEl) activeEl = $('#folderTree .folder-item.active');
   if (activeEl && typeof activeEl.scrollIntoView === 'function') {
     activeEl.scrollIntoView({block: 'nearest'});
   }
@@ -1079,16 +1275,21 @@ export async function deleteArtistFolder(folder) {
   const artist = state.currentArtist;
   if (!artist || !folder) return;
   const artistId = artist.id;
+  const busyKey = `${artistId}:${folder}`;
+  if (isActionBusy('folder-delete', busyKey)) return;
   // 删除可以跑几分钟（请求超时上限 300s）。响应落地前用户可能已切到别的
   // 画师，与 classifyFolder / archiveCurrentFolder 一样，await 之后的每个
   // 状态写入都要确认仍在同一画师上下文，否则旧画师的 stats/folders 会盖掉
   // 新画师的侧栏与文件夹树。
-  const sameArtist = () => state.currentArtist && Number(state.currentArtist.id) === Number(artistId);
+  const artistLoadSeqAtStart = Number(state.artistLoadSeq || 0);
+  const sameArtist = () => isCurrentRequestSeq('artistLoadSeq', artistLoadSeqAtStart)
+    && state.currentArtist && Number(state.currentArtist.id) === Number(artistId);
   const node = findFolderNode(state.folders, folder);
   const name = node && node.name ? node.name : folder;
   if (!confirm(t('确定将文件夹「{name}」移入回收站吗？文件夹内全部文件会一并移入回收站，可在回收站恢复。', {name}))) return;
+  setActionBusy('folder-delete', busyKey, true);
   try {
-    const result = await API.postJson('/api/folders/delete', {artist_id: artist.id, folder}, {timeoutMs: 300000});
+    const result = await API.postJson('/api/folders/delete', {artist_id: artistId, folder}, {timeoutMs: 300000});
     const recycled = Number(result.recycled_items || 0) + Number(result.recycled_loose_files || 0);
     const failed = Number(result.failed || 0);
     if (failed > 0) {
@@ -1118,10 +1319,14 @@ export async function deleteArtistFolder(folder) {
     renderSidebar();
     renderToolbar();
     renderFolderTree();
-    syncBrowseUrl('replace');
-    loadItems();
+    if (state.mode !== 'moves') {
+      syncBrowseUrl('replace');
+      loadItems();
+    }
   } catch (e) {
     toast(t('删除文件夹失败：{detail}', {detail: e.message || e}), 'error');
+  } finally {
+    setActionBusy('folder-delete', busyKey, false);
   }
 }
 
@@ -1238,12 +1443,56 @@ function bindSidebarEvents() {
 
 export function selectBrowseRole(role) {
   state.activeRole = role || null;
+  let clearedGlobalTag = false;
   if (!role && state.globalTagName) {
     state.globalTagName = '';
     setArtistSearchLabel();
+    clearedGlobalTag = true;
   }
   applySelectionChange([], {reason: 'select_browse_role', schedule: false});
-  renderSidebar();
+  const listEl = $('#sidebarList');
+  let patchedSidebar = false;
+  if (!clearedGlobalTag && state.stats && listEl) {
+    const wanted = state.activeRole ? String(state.activeRole) : '';
+    if (typeof listEl.querySelector === 'function' && typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+      const target = wanted ? listEl.querySelector(`.sidebar-item[data-role="${CSS.escape(wanted)}"]`) : null;
+      if (!wanted || target) {
+        const prev = listEl.querySelector('.sidebar-item.active');
+        if (prev && prev !== target) prev.classList.remove('active');
+        if (target) target.classList.add('active');
+        patchedSidebar = Boolean(prev || target || listEl.childElementCount > 0);
+      }
+    }
+    if (!patchedSidebar && typeof listEl.querySelectorAll === 'function') {
+      const renderedItems = listEl.querySelectorAll('.sidebar-item');
+      if (renderedItems && renderedItems.length > 0) {
+        renderedItems.forEach(item => {
+          item.classList.toggle('active', Boolean(wanted) && String(item.dataset?.role || '') === wanted);
+        });
+        patchedSidebar = true;
+      }
+    }
+    if (patchedSidebar) {
+      syncTagFilterResetControl();
+      const tagCrossArtistBtn = $('#tagCrossArtistBtn');
+      if (tagCrossArtistBtn) {
+        const tags = Array.isArray(state.stats?.tags) ? state.stats.tags : [];
+        const activeTag = wanted && !wanted.startsWith('__')
+          ? tags.find(row => String(row.id) === wanted)
+          : null;
+        if (activeTag && activeTag.name) {
+          tagCrossArtistBtn.hidden = false;
+          tagCrossArtistBtn.dataset.tagName = activeTag.name;
+        } else {
+          tagCrossArtistBtn.hidden = true;
+          tagCrossArtistBtn.dataset.tagName = '';
+        }
+      }
+    }
+  }
+  if (!patchedSidebar) {
+    renderSidebar();
+  }
   renderToolbar();
   scrollToItemsTop();
   syncBrowseUrl('push');
@@ -1252,12 +1501,15 @@ export function selectBrowseRole(role) {
 }
 
 export function selectMediaFilter(kind) {
+  const prevRole = state.activeRole;
   state.activeMedia = Object.values(MEDIA_BROWSE_KINDS).includes(kind) ? kind : null;
   if (Object.values(MEDIA_BROWSE_KINDS).includes(state.activeRole)) {
     state.activeRole = null;
   }
   applySelectionChange([], {reason: 'select_media_filter', schedule: false});
-  renderSidebar();
+  if (state.activeRole !== prevRole) {
+    renderSidebar();
+  }
   renderToolbar();
   scrollToItemsTop();
   syncBrowseUrl('push');
@@ -1291,6 +1543,15 @@ export function renderToolbar() {
 
 let itemsAbortController = null;
 
+export function abortItemsLoad() {
+  if (itemsAbortController) {
+    itemsAbortController.abort();
+    itemsAbortController = null;
+  }
+  state.loadingItems = false;
+  state.loadingMoreItems = false;
+}
+
 export async function loadItems(options = {}) {
   const append = Boolean(options.append);
   if (append && !state.hasMoreItems) return;
@@ -1323,7 +1584,7 @@ export async function loadItems(options = {}) {
       releaseAllImageLoads();
       releaseAllVideoPreviewLoads();
       const grid = $('#grid');
-      if (grid) grid.innerHTML = '';
+      if (grid) grid.replaceChildren();
       renderLibraryEmptyState();
     }
     return;
@@ -1620,6 +1881,7 @@ export function renderTagSearchResults() {
 }
 
 export function clearUI() {
+  abortItemsLoad();
   state.allItems = [];
   state.itemsTotal = 0;
   state.itemsOffset = 0;
@@ -1641,13 +1903,13 @@ export function clearUI() {
   resetCharacterTagSuggestions();
   releaseAllImageLoads();
   releaseAllVideoPreviews();
-  $('#sidebarList').innerHTML = '';
+  $('#sidebarList').replaceChildren();
   const grid = $('#grid');
-  if (grid) grid.innerHTML = '';
-  $('#folderTree').innerHTML = '';
+  if (grid) grid.replaceChildren();
+  $('#folderTree').replaceChildren();
   const tagResults = $('#tagResults');
   if (tagResults) {
-    tagResults.innerHTML = '';
+    tagResults.replaceChildren();
     tagResults.hidden = true;
   }
   tagResultsSignature = null;

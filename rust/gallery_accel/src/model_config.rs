@@ -100,11 +100,21 @@ pub fn is_default_model_config() -> bool {
         && character_model_file() == CCIP_FILE
 }
 
+pub(crate) fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 pub fn character_model_dir() -> PathBuf {
-    std::env::var("CHARACTER_MODEL_DIR")
-        .or_else(|_| std::env::var("MODEL_CACHE_ROOT").map(|r| format!("{r}/character")))
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("data/models/character"))
+    if let Some(dir) = non_empty_env("CHARACTER_MODEL_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Some(root) = non_empty_env("MODEL_CACHE_ROOT") {
+        return PathBuf::from(format!("{root}/character"));
+    }
+    PathBuf::from("data/models/character")
 }
 
 pub fn character_model_path() -> PathBuf {

@@ -9,7 +9,8 @@ export const THEME_STORAGE_KEY = 'gallery.theme';
 export const THEME_LIGHT_CANVAS = '#F4ECDD';
 export const THEME_DARK_CANVAS = '#151413';
 
-let mediaQueryList = null;
+const storageBoundWindows = new WeakSet();
+const mediaBoundWindows = new WeakSet();
 
 export function normalizeThemeMode(value) {
   if (value === 'dark' || value === 'auto') return value;
@@ -45,6 +46,12 @@ export function applyTheme(resolvedTheme) {
     const themeColorMeta = document.querySelector('meta[name="theme-color"]');
     if (themeColorMeta) {
       themeColorMeta.setAttribute('content', isDark ? THEME_DARK_CANVAS : THEME_LIGHT_CANVAS);
+    }
+
+    const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
+    if (colorSchemeMeta) {
+      const mode = normalizeThemeMode(state.themeMode);
+      colorSchemeMeta.setAttribute('content', mode === 'auto' ? 'light dark' : (isDark ? 'dark' : 'light'));
     }
 
     const toggleBtn = $('#themeToggleBtn');
@@ -96,19 +103,27 @@ export function initTheme() {
   const mode = normalizeThemeMode(saved);
   setThemeMode(mode, false);
 
-  if (typeof window !== 'undefined' && window.matchMedia) {
-    if (!mediaQueryList) {
-      mediaQueryList = window.matchMedia('(prefers-color-scheme: dark)');
-      const listener = () => {
-        if (state.themeMode === 'auto') {
-          applyTheme(getResolvedTheme('auto'));
-        }
-      };
-      if (mediaQueryList.addEventListener) {
-        mediaQueryList.addEventListener('change', listener);
-      } else if (mediaQueryList.addListener) {
-        mediaQueryList.addListener(listener);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !storageBoundWindows.has(window)) {
+    storageBoundWindows.add(window);
+    window.addEventListener('storage', e => {
+      if (!e || e.key === null || e.key === THEME_STORAGE_KEY) {
+        setThemeMode(normalizeThemeMode(e?.newValue), false);
       }
+    });
+  }
+
+  if (typeof window !== 'undefined' && window.matchMedia && !mediaBoundWindows.has(window)) {
+    mediaBoundWindows.add(window);
+    const mediaQueryList = window.matchMedia('(prefers-color-scheme: dark)');
+    const listener = () => {
+      if (state.themeMode === 'auto') {
+        applyTheme(getResolvedTheme('auto'));
+      }
+    };
+    if (mediaQueryList.addEventListener) {
+      mediaQueryList.addEventListener('change', listener);
+    } else if (mediaQueryList.addListener) {
+      mediaQueryList.addListener(listener);
     }
   }
 }

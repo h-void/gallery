@@ -3,10 +3,11 @@
 
 import { API } from '../../api.js';
 import { state, isActionBusy, setActionBusy, isCurrentRequestSeq, nextRequestSeq } from '../../store.js';
-import { $, escHtml, joinUiMeta, formatHealthTime, formatBytes, buttonIcon, isAbortError } from '../../utils.js';
+import { $, escHtml, joinUiMeta, formatHealthTime, formatBytes, buttonIcon, isAbortError, searchableTextMatches } from '../../utils.js';
 import { toast } from '../../logging.js';
 import { t } from '../../i18n.js';
 import { refreshCurrentView } from '../../events.js';
+import { setHtmlIfChanged, invalidateRenderedHtml } from './index.js';
 
 export async function loadOperationLog(options = {}) {
   const render = options.render !== false;
@@ -57,25 +58,34 @@ function recycleStatusClass(status) {
   return ['recycled', 'restored', 'missing', 'error'].includes(status) ? status : 'unknown';
 }
 
-export async function loadRecycleSettings() {
+export async function loadRecycleSettings(options = {}) {
+  const fetchOptions = options.signal ? {signal: options.signal} : {};
+  const render = options.render !== false;
   try {
-    const res = await API.get('/api/recycle/settings');
+    const res = await API.get('/api/recycle/settings', fetchOptions);
     if (res && res.ok) {
       state.recycleStrategy = res.target || 'system';
       state.recycleSystemSupported = Boolean(res.system_supported);
     }
-  } catch (_) {}
-  renderRecycleStrategy();
+  } catch (e) {
+    if (isAbortError(e)) throw e;
+  }
+  if (render) renderRecycleStrategy();
 }
 
 export async function setRecycleStrategy(strategy) {
   if (strategy !== 'system' && strategy !== 'app') return;
+  const previousStrategy = state.recycleStrategy;
   state.recycleStrategy = strategy;
   renderRecycleStrategy();
   try {
     await API.putJson('/api/recycle/settings', { target: strategy });
     toast(strategy === 'system' ? '已切换为飞牛系统回收站' : '已切换为画廊应用回收站', 'success');
   } catch (err) {
+    if (state.recycleStrategy === strategy) {
+      state.recycleStrategy = previousStrategy;
+      renderRecycleStrategy();
+    }
     toast(t('设置保存失败：{error}', {error: err.message || err}), 'error');
   }
 }
@@ -125,21 +135,21 @@ export function renderRecycleStrategy() {
       : t('当前策略：画廊应用回收站（移入应用私有目录，支持缩略图与就地还原）');
   }
   if (cardTitle) {
-    cardTitle.innerHTML = strategy === 'system'
+    setHtmlIfChanged(cardTitle, strategy === 'system'
       ? `<span>${t('当前回收策略：')}</span><strong>${t('飞牛系统回收站')}</strong>`
-      : `<span>${t('当前回收策略：')}</span><strong>${t('画廊应用回收站')}</strong>`;
+      : `<span>${t('当前回收策略：')}</span><strong>${t('画廊应用回收站')}</strong>`);
   }
   if (cardBody) {
     if (strategy === 'system') {
-      cardBody.innerHTML = `
+      setHtmlIfChanged(cardBody, `
         <div><span class="recycle-strategy-tag-pro">${t('优点：')}</span><span>${t('与飞牛桌面及手机 App 的系统「回收站」完全打通，支持系统自动清理；受 root 隔离保护，防止外部误改。')}</span></div>
         <div><span class="recycle-strategy-tag-con">${t('缺点：')}</span><span>${t('受权限保护画廊内无法直接预览缩略图；如需恢复文件，请在飞牛系统桌面回收站中操作还原。')}</span></div>
-      `;
+      `);
     } else {
-      cardBody.innerHTML = `
+      setHtmlIfChanged(cardBody, `
         <div><span class="recycle-strategy-tag-pro">${t('优点：')}</span><span>${t('画廊维护页内完整支持缩略图网格预览；支持在画廊内一键还原并保留画师与标签元数据；支持批量还原。')}</span></div>
         <div><span class="recycle-strategy-tag-con">${t('缺点：')}</span><span>${t('飞牛系统桌面的回收站中不可见；需在画廊维护页面内手动管理清空；占用画廊应用数据空间。')}</span></div>
-      `;
+      `);
     }
   }
 }
@@ -149,8 +159,11 @@ export async function loadRecycleBin(options = {}) {
   const updateState = options.updateState !== false;
   const fetchOptions = options.signal ? {signal: options.signal} : {};
   const append = Boolean(options.append);
+  let settingsPromise = null;
   if (!append) {
-    loadRecycleSettings().catch(() => {});
+    settingsPromise = loadRecycleSettings({signal: fetchOptions.signal, render}).catch(e => {
+      if (isAbortError(e)) throw e;
+    });
     if (!state.recycleViewMode) {
       state.recycleViewMode = getSavedRecycleViewMode();
     }
@@ -160,10 +173,13 @@ export async function loadRecycleBin(options = {}) {
   if (append && (!Number.isFinite(offset) || offset < 0)) return previous;
   const seq = nextRequestSeq('recycleLoadSeq');
   try {
-    const recycleBin = await API.get(
-      `/api/recycle?status=recycled&limit=80&offset=${encodeURIComponent(offset)}`,
-      fetchOptions
-    );
+    const [recycleBin] = await Promise.all([
+      API.get(
+        `/api/recycle?status=recycled&limit=80&offset=${encodeURIComponent(offset)}`,
+        fetchOptions
+      ),
+      settingsPromise || Promise.resolve(),
+    ]);
     if (!isCurrentRequestSeq('recycleLoadSeq', seq)) return state.recycleBin;
     if (updateState) {
       const entries = append ? [...recycleEntries(previous), ...recycleEntries(recycleBin)] : recycleEntries(recycleBin);
@@ -203,8 +219,27 @@ function recycleBatchBusy() {
 // Selection is view state only: update checkboxes and selected classes in place
 // instead of re-rendering the list. Re-rendering an 80-thumbnail grid on every
 // click rebuilds the DOM, re-decodes images, and jumps the scroll position.
+function recycleSearchText() {
+  const input = $('#recycleSearchInput');
+  return String(input?.value ?? state.recycleSearchQuery ?? '').trim();
+}
+
+function filteredRecycleEntries(payload = state.recycleBin) {
+  const entries = recycleEntries(payload);
+  const query = recycleSearchText();
+  if (!query) return entries;
+  return entries.filter(entry => searchableTextMatches(
+    query,
+    entry?.file_name,
+    entry?.original_path,
+    entry?.restore_path,
+    entry?.recycled_path,
+  ));
+}
+
 function syncRecycleSelectionUi() {
-  const entries = recycleEntries();
+  const entries = filteredRecycleEntries();
+  const visibleSelectedCount = entries.filter(e => state.recycleSelectedIds.has(Number(e.id))).length;
   const selectedCount = state.recycleSelectedIds.size;
   const batchBar = $('#recycleBatchBar');
   const selectAllCheckbox = $('#recycleSelectAll');
@@ -213,8 +248,8 @@ function syncRecycleSelectionUi() {
     batchBar.hidden = selectedCount === 0;
     if (selectedCountEl) selectedCountEl.textContent = t('已选 {count} 项', {count: selectedCount});
     if (selectAllCheckbox) {
-      selectAllCheckbox.checked = entries.length > 0 && selectedCount >= entries.length;
-      selectAllCheckbox.indeterminate = selectedCount > 0 && selectedCount < entries.length;
+      selectAllCheckbox.checked = entries.length > 0 && visibleSelectedCount >= entries.length;
+      selectAllCheckbox.indeterminate = visibleSelectedCount > 0 && visibleSelectedCount < entries.length;
     }
   }
   const list = $('#recycleBinList');
@@ -227,20 +262,20 @@ function syncRecycleSelectionUi() {
   });
   const tableSelectAll = list.querySelector('[data-recycle-table-select-all]');
   if (tableSelectAll) {
-    tableSelectAll.checked = entries.length > 0 && selectedCount >= entries.length;
+    tableSelectAll.checked = entries.length > 0 && visibleSelectedCount >= entries.length;
   }
 }
 
 export function toggleRecycleSelection(id, options = {}) {
   const numId = Number(id);
   if (!Number.isFinite(numId)) return;
-  const entries = recycleEntries();
+  const entries = filteredRecycleEntries();
   if (options.shift && state.lastRecycleSelectedId != null) {
     const prevIndex = entries.findIndex(e => Number(e.id) === state.lastRecycleSelectedId);
     const currIndex = entries.findIndex(e => Number(e.id) === numId);
     if (prevIndex !== -1 && currIndex !== -1) {
-      const start = Math.min(prevIndex, currIndex);
-      const end = Math.max(prevIndex, currIndex);
+      const start = Math.min(prevIdxSafe(prevIndex), currIndex);
+      const end = Math.max(prevIdxSafe(prevIndex), currIndex);
       for (let i = start; i <= end; i++) {
         state.recycleSelectedIds.add(Number(entries[i].id));
       }
@@ -258,10 +293,14 @@ export function toggleRecycleSelection(id, options = {}) {
   syncRecycleSelectionUi();
 }
 
+function prevIdxSafe(v) { return v; }
+
 export function selectAllRecycleEntries(checked) {
-  const entries = recycleEntries();
+  const entries = filteredRecycleEntries();
   if (checked) {
     entries.forEach(e => state.recycleSelectedIds.add(Number(e.id)));
+  } else if (recycleSearchText()) {
+    entries.forEach(e => state.recycleSelectedIds.delete(Number(e.id)));
   } else {
     state.recycleSelectedIds.clear();
   }
@@ -309,33 +348,55 @@ export async function batchRestoreRecycleEntries() {
   if (recycleBatchBusy()) return;
   const selected = [...state.recycleSelectedIds];
   if (!selected.length) return;
-  let resolved;
-  try {
-    resolved = await resolveRecycleTargets(selected);
-  } catch (e) {
-    toast(t('回收站读取失败：{error}', {error: e.message || String(e)}), 'error');
-    return;
-  }
-  const missing = selected.length - resolved.length;
-  const targets = resolved.filter(e => recycleFileExists(e) && !recycleOriginalExists(e) && !recycleSystemTrash(e) && e.status === 'recycled');
-  if (!targets.length) {
-    toast(t('选中的项目中没有可恢复的文件（可能文件缺失或原路径被占用）'), 'warn');
-    return;
-  }
-  if (!window.confirm(t('确定要将选中的 {count} 项作品恢复至原始路径吗？', {count: targets.length}))) return;
   setActionBusy('recycle-batch-restore', '', true);
-  renderRecycleBin();
+  let resolved;
+  let targets;
+  let missing = 0;
   const restoredIds = [];
   let failed = 0;
-  for (const item of targets) {
+  let ran = false;
+  try {
     try {
-      await API.post(`/api/recycle/${item.id}/restore`);
-      restoredIds.push(Number(item.id));
-    } catch (_) {
-      failed++;
+      resolved = await resolveRecycleTargets(selected);
+    } catch (e) {
+      toast(t('回收站读取失败：{error}', {error: e.message || String(e)}), 'error');
+      return;
     }
+    missing = selected.length - resolved.length;
+    targets = resolved.filter(e => recycleFileExists(e) && !recycleOriginalExists(e) && !recycleSystemTrash(e) && e.status === 'recycled');
+    if (!targets.length) {
+      toast(t('选中的项目中没有可恢复的文件（可能文件缺失或原路径被占用）'), 'warn');
+      return;
+    }
+    if (!window.confirm(t('确定要将选中的 {count} 项作品恢复至原始路径吗？', {count: targets.length}))) return;
+    ran = true;
+    renderRecycleBin();
+    const RECYCLE_BATCH_LIMIT = 500;
+    const targetIds = targets.map(item => Number(item.id)).filter(Number.isFinite);
+    for (let offset = 0; offset < targetIds.length; offset += RECYCLE_BATCH_LIMIT) {
+      const chunkIds = targetIds.slice(offset, offset + RECYCLE_BATCH_LIMIT);
+      try {
+        const res = await API.postJson('/api/recycle/restore-batch', {entry_ids: chunkIds}, {timeoutMs: 120000});
+        const failedSet = new Set(
+          Array.isArray(res?.failed)
+            ? res.failed.map(entry => Number(entry?.id)).filter(Number.isFinite)
+            : []
+        );
+        const batchRestored = Array.isArray(res?.restored_ids)
+          ? res.restored_ids.map(Number).filter(Number.isFinite)
+          : chunkIds.filter(id => !failedSet.has(id));
+        batchRestored.forEach(id => restoredIds.push(id));
+        failed += Number.isFinite(Number(res?.failed_count))
+          ? Number(res.failed_count)
+          : (chunkIds.length - batchRestored.length);
+      } catch (_) {
+        failed += chunkIds.length;
+      }
+    }
+  } finally {
+    setActionBusy('recycle-batch-restore', '', false);
   }
-  setActionBusy('recycle-batch-restore', '', false);
+  if (!ran) return;
   // Keep the rows that did not make it selected, so a refused entry is not
   // silently dropped from the batch the user is still looking at.
   for (const id of restoredIds) state.recycleSelectedIds.delete(id);
@@ -367,36 +428,70 @@ export async function batchPurgeRecycleEntries() {
   const selected = [...state.recycleSelectedIds];
   if (!selected.length) return;
   if (!window.confirm(t('确定要处理选中的 {count} 项记录吗？普通回收站文件将被彻底删除且无法恢复；飞牛系统回收站中的文件将仅从画廊列表移除。', {count: selected.length}))) return;
-  let resolved;
-  try {
-    resolved = await resolveRecycleTargets(selected);
-  } catch (e) {
-    toast(t('回收站读取失败：{error}', {error: e.message || String(e)}), 'error');
-    return;
-  }
   setActionBusy('recycle-batch-purge', '', true);
-  renderRecycleBin();
-  const byId = new Map(resolved.map(entry => [Number(entry.id), entry]));
   let purged = 0;
   let dropped = 0;
   let failed = 0;
-  for (const id of selected) {
-    // A file still in the fnOS system trash is managed by the OS daemon and
-    // cannot be removed here; drop its record instead so the batch is not
-    // entirely failures. An entry the server no longer returns is a plain
-    // record removal, which is what the delete already refuses to do for one
-    // that still owns bytes.
-    const recordOnly = recycleSystemTrash(byId.get(Number(id)));
+  const succeededIds = [];
+  let ran = false;
+  try {
+    let resolved;
     try {
-      await API.del(`/api/recycle/${id}${recordOnly ? '?record_only=1' : ''}`);
-      if (recordOnly) dropped++;
-      else purged++;
-    } catch (_) {
-      failed++;
+      resolved = await resolveRecycleTargets(selected);
+    } catch (e) {
+      toast(t('回收站读取失败：{error}', {error: e.message || String(e)}), 'error');
+      return;
     }
+    ran = true;
+    renderRecycleBin();
+    const byId = new Map(resolved.map(entry => [Number(entry.id), entry]));
+    const RECYCLE_BATCH_LIMIT = 500;
+    for (let offset = 0; offset < selected.length; offset += RECYCLE_BATCH_LIMIT) {
+      const chunk = selected.slice(offset, offset + RECYCLE_BATCH_LIMIT);
+      const entryIds = [];
+      const recordOnlyIds = [];
+      for (const rawId of chunk) {
+        const id = Number(rawId);
+        if (!Number.isFinite(id)) continue;
+        // A file still in the fnOS system trash is managed by the OS daemon and
+        // cannot be removed here; drop its record instead so the batch is not
+        // entirely failures.
+        if (recycleSystemTrash(byId.get(id))) recordOnlyIds.push(id);
+        else entryIds.push(id);
+      }
+      if (!entryIds.length && !recordOnlyIds.length) continue;
+      try {
+        const res = await API.postJson('/api/recycle/purge-batch', {
+          entry_ids: entryIds,
+          record_only_ids: recordOnlyIds,
+        }, {timeoutMs: 120000});
+        const failedSet = new Set(
+          Array.isArray(res?.failed)
+            ? res.failed.map(entry => Number(entry?.id)).filter(Number.isFinite)
+            : []
+        );
+        const chunkFailed = Number.isFinite(Number(res?.failed_count)) ? Number(res.failed_count) : failedSet.size;
+        const batchPurgedIds = Array.isArray(res?.purged_ids)
+          ? res.purged_ids.map(Number).filter(Number.isFinite)
+          : ((chunkFailed === 0 || failedSet.size > 0) ? entryIds.filter(id => !failedSet.has(id)) : []);
+        const batchDroppedIds = Array.isArray(res?.dropped_ids)
+          ? res.dropped_ids.map(Number).filter(Number.isFinite)
+          : ((chunkFailed === 0 || failedSet.size > 0) ? recordOnlyIds.filter(id => !failedSet.has(id)) : []);
+        batchPurgedIds.forEach(id => succeededIds.push(id));
+        batchDroppedIds.forEach(id => succeededIds.push(id));
+        purged += Number.isFinite(Number(res?.purged_count)) ? Number(res.purged_count) : batchPurgedIds.length;
+        dropped += Number.isFinite(Number(res?.dropped_count)) ? Number(res.dropped_count) : batchDroppedIds.length;
+        failed += chunkFailed;
+      } catch (_) {
+        failed += entryIds.length + recordOnlyIds.length;
+      }
+    }
+  } finally {
+    setActionBusy('recycle-batch-purge', '', false);
   }
-  setActionBusy('recycle-batch-purge', '', false);
-  state.recycleSelectedIds.clear();
+  if (!ran) return;
+  for (const id of succeededIds) state.recycleSelectedIds.delete(id);
+  syncRecycleSelectionUi();
   const parts = [];
   if (purged) parts.push(t('彻底删除 {count} 项', {count: purged}));
   if (dropped) parts.push(t('移除记录 {count} 项', {count: dropped}));
@@ -451,48 +546,62 @@ export function renderRecycleBin() {
   const recycleBin = state.recycleBin;
   if (!recycleBin) {
     summary.textContent = t('回收站读取中');
-    list.innerHTML = `<div class="move-empty small">${t('回收站读取中')}</div>`;
-    more.innerHTML = '';
+    setHtmlIfChanged(list, `<div class="move-empty small">${t('回收站读取中')}</div>`);
+    more.replaceChildren();
+    invalidateRenderedHtml(more);
     if (batchBar) batchBar.hidden = true;
     return;
   }
   if (recycleBin.error) {
     summary.textContent = t('回收站读取失败');
-    list.innerHTML = `<div class="operation-error">${escHtml(recycleBin.error)}</div>`;
-    more.innerHTML = '';
+    setHtmlIfChanged(list, `<div class="operation-error">${escHtml(recycleBin.error)}</div>`);
+    more.replaceChildren();
+    invalidateRenderedHtml(more);
     if (batchBar) batchBar.hidden = true;
     return;
   }
 
   const entries = recycleEntries(recycleBin);
+  const query = recycleSearchText();
+  const visibleEntries = filteredRecycleEntries(recycleBin);
+  const searchWrap = $('#recycleSearchWrap');
+  if (searchWrap) {
+    searchWrap.hidden = entries.length === 0 && !query;
+  }
   const batchBusy = recycleBatchBusy();
   const total = Number(recycleBin.total ?? entries.length);
   const unavailable = entries.filter(entry => !recycleFileExists(entry)).length;
   const occupied = entries.filter(recycleOriginalExists).length;
   summary.textContent = joinUiMeta([
-    `${t('已显示 {entries}/{total} 项', {entries: entries.length, total: total})}`,
+    query
+      ? `${t('筛选到 {visible} / 已显示 {entries}（共 {total} 项）', {visible: visibleEntries.length, entries: entries.length, total: total})}`
+      : `${t('已显示 {entries}/{total} 项', {entries: entries.length, total: total})}`,
     unavailable ? `${t('{unavailable} 个文件已缺失', {unavailable: unavailable})}` : '',
     occupied ? `${t('{occupied} 个原路径已占用', {occupied: occupied})}` : '',
   ]);
 
   const selectedCount = state.recycleSelectedIds.size;
+  const visibleSelectedCount = visibleEntries.filter(e => state.recycleSelectedIds.has(Number(e.id))).length;
   if (batchBar) {
     batchBar.hidden = selectedCount === 0;
     if (selectedCountEl) selectedCountEl.textContent = t('已选 {count} 项', {count: selectedCount});
     if (selectAllCheckbox) {
-      selectAllCheckbox.checked = entries.length > 0 && selectedCount >= entries.length;
-      selectAllCheckbox.indeterminate = selectedCount > 0 && selectedCount < entries.length;
+      selectAllCheckbox.checked = visibleEntries.length > 0 && visibleSelectedCount >= visibleEntries.length;
+      selectAllCheckbox.indeterminate = visibleSelectedCount > 0 && visibleSelectedCount < visibleEntries.length;
     }
   }
 
   if (!entries.length) {
-    list.innerHTML = `<div class="move-empty small empty-state">${t('回收站中暂无可恢复的文件')}</div>`;
+    setHtmlIfChanged(list, `<div class="move-empty small empty-state">${t('回收站中暂无可恢复的文件')}</div>`);
+    list.classList.remove('recycle-mode-grid', 'recycle-mode-table');
+  } else if (!visibleEntries.length) {
+    setHtmlIfChanged(list, `<div class="move-empty small empty-state">${t('未找到匹配的已删除文件')}</div>`);
     list.classList.remove('recycle-mode-grid', 'recycle-mode-table');
   } else if (mode === 'table') {
     list.classList.remove('recycle-mode-grid');
     list.classList.add('recycle-mode-table');
-    const allChecked = entries.length > 0 && selectedCount >= entries.length;
-    list.innerHTML = `
+    const allChecked = visibleEntries.length > 0 && visibleSelectedCount >= visibleEntries.length;
+    setHtmlIfChanged(list, `
       <div class="recycle-table-wrap">
         <table class="recycle-table">
           <thead>
@@ -507,7 +616,7 @@ export function renderRecycleBin() {
             </tr>
           </thead>
           <tbody>
-            ${entries.map(entry => {
+            ${visibleEntries.map(entry => {
               const id = Number(entry.id);
               const originalPath = String(entry.original_path || entry.restore_path || '');
               const fileExists = recycleFileExists(entry);
@@ -566,13 +675,13 @@ export function renderRecycleBin() {
             }).join('')}
           </tbody>
         </table>
-      </div>`;
+      </div>`);
   } else {
     list.classList.remove('recycle-mode-table');
     list.classList.add('recycle-mode-grid');
-    list.innerHTML = `
+    setHtmlIfChanged(list, `
       <div class="recycle-grid">
-        ${entries.map(entry => {
+        ${visibleEntries.map(entry => {
           const id = Number(entry.id);
           const originalPath = String(entry.original_path || entry.restore_path || '');
           const recycledPath = String(entry.recycled_path || '');
@@ -634,17 +743,18 @@ export function renderRecycleBin() {
               </div>
             </div>`;
         }).join('')}
-      </div>`;
+      </div>`);
   }
 
   const clearBtn = $('#recycleClearBtn');
   if (clearBtn) {
-    clearBtn.disabled = entries.length === 0;
+    const clearTotal = Math.max(entries.length, total || 0);
+    clearBtn.disabled = isActionBusy('recycle-clear') || clearTotal === 0;
   }
   const hasNextPage = entries.length > 0 && typeof recycleBin.next_offset === 'number';
-  more.innerHTML = hasNextPage
+  setHtmlIfChanged(more, hasNextPage
     ? `<button class="btn btn-ghost" type="button" data-recycle-load-more>${t('加载更多')}</button>`
-    : '';
+    : '');
 }
 
 export async function restoreRecycleEntry(entryId) {
@@ -710,17 +820,25 @@ export async function purgeRecycleEntry(entryId, options = {}) {
 }
 
 export async function clearRecycleBin() {
+  if (isActionBusy('recycle-clear')) return;
   const recycleBin = state.recycleBin;
   const entries = recycleEntries(recycleBin);
-  if (!entries.length) {
+  const total = Math.max(entries.length, Number(recycleBin?.total ?? entries.length) || 0);
+  if (!total) {
     toast(t('回收站为空'), 'info');
     return;
   }
   const systemCount = entries.filter(recycleSystemTrash).length;
-  const confirmText = systemCount
-    ? t('确定要清空回收站吗？ 共 {entries} 项记录：普通文件将被彻底删除且无法恢复；{system} 项在飞牛系统回收站中，需在系统桌面回收站中清空。', {entries: entries.length, system: systemCount})
-    : t('确定要清空回收站吗？ 共 {entries} 项记录，所有文件将被彻底删除且无法恢复。', {entries: entries.length});
+  const hasUnloaded = total > entries.length;
+  const confirmText = hasUnloaded
+    ? (systemCount
+      ? t('确定要清空回收站吗？ 共 {total} 项记录（当前已加载 {loaded} 项，其中至少 {system} 项在飞牛系统回收站中）：普通文件将被彻底删除且无法恢复；飞牛系统回收站中的文件需在系统桌面回收站中清空。', {total, loaded: entries.length, system: systemCount})
+      : t('确定要清空回收站吗？ 共 {total} 项记录（当前已加载 {loaded} 项）：未加载页的普通文件也会被一并彻底删除且无法恢复；飞牛系统回收站中的文件需在系统桌面回收站中清空。', {total, loaded: entries.length}))
+    : (systemCount
+      ? t('确定要清空回收站吗？ 共 {entries} 项记录：普通文件将被彻底删除且无法恢复；{system} 项在飞牛系统回收站中，需在系统桌面回收站中清空。', {entries: total, system: systemCount})
+      : t('确定要清空回收站吗？ 共 {entries} 项记录，所有文件将被彻底删除且无法恢复。', {entries: total}));
   if (!window.confirm(confirmText)) return;
+  setActionBusy('recycle-clear', '', true);
   const clearBtn = $('#recycleClearBtn');
   if (clearBtn) clearBtn.disabled = true;
   try {
@@ -739,7 +857,12 @@ export async function clearRecycleBin() {
   } catch (e) {
     toast(t('清空失败：{error}', {error: localizeRecycleError(e)}), 'error');
   } finally {
-    if (clearBtn) clearBtn.disabled = false;
+    setActionBusy('recycle-clear', '', false);
+    if (clearBtn) {
+      const remainingEntries = recycleEntries(state.recycleBin);
+      const remainingTotal = Math.max(remainingEntries.length, Number(state.recycleBin?.total ?? remainingEntries.length) || 0);
+      clearBtn.disabled = remainingTotal === 0;
+    }
   }
 }
 
@@ -869,28 +992,37 @@ export function toggleOperationHistoryFold() {
   renderOperationLog();
 }
 
+export function toggleOperationErrorsFold() {
+  state.operationErrorsExpanded = !state.operationErrorsExpanded;
+  renderOperationLog();
+}
+
 export function renderOperationLog() {
   const summary = $('#operationLogSummary');
   const runtimeSummary = $('#operationRuntimeLogSummary');
   const successList = $('#operationSuccessList');
   const failureList = $('#operationFailureList');
   const errorList = $('#operationErrorList');
+  const errorsFoldWrap = $('#operationErrorsFoldWrap');
+  const errorsFoldBtn = $('#operationErrorsFoldBtn');
   if (!summary || !runtimeSummary || !successList || !failureList || !errorList) return;
   const log = state.operationLog;
   if (!log) {
     summary.textContent = t('历史读取中');
     runtimeSummary.textContent = t('日志读取中');
-    successList.innerHTML = `<div class="move-empty small">${t('成功记录读取中')}</div>`;
-    failureList.innerHTML = `<div class="move-empty small">${t('失败记录读取中')}</div>`;
-    errorList.innerHTML = `<div class="move-empty small">${t('运行日志读取中')}</div>`;
+    setHtmlIfChanged(successList, `<div class="move-empty small">${t('成功记录读取中')}</div>`);
+    setHtmlIfChanged(failureList, `<div class="move-empty small">${t('失败记录读取中')}</div>`);
+    setHtmlIfChanged(errorList, `<div class="move-empty small">${t('运行日志读取中')}</div>`);
+    if (errorsFoldWrap) errorsFoldWrap.hidden = true;
     return;
   }
   if (log.error) {
     summary.textContent = t('读取历史失败');
     runtimeSummary.textContent = t('读取日志失败');
-    successList.innerHTML = `<div class="operation-error">${escHtml(log.error)}</div>`;
-    failureList.innerHTML = `<div class="move-empty small">${t('暂无失败记录')}</div>`;
-    errorList.innerHTML = `<div class="move-empty small">${t('暂无运行错误')}</div>`;
+    setHtmlIfChanged(successList, `<div class="operation-error">${escHtml(log.error)}</div>`);
+    setHtmlIfChanged(failureList, `<div class="move-empty small">${t('暂无失败记录')}</div>`);
+    setHtmlIfChanged(errorList, `<div class="move-empty small">${t('暂无运行错误')}</div>`);
+    if (errorsFoldWrap) errorsFoldWrap.hidden = true;
     return;
   }
   const history = log.history || [];
@@ -911,19 +1043,36 @@ export function renderOperationLog() {
     if (shouldFold) {
       foldWrap.hidden = false;
       const hiddenCount = successfulHistory.length - OPERATION_HISTORY_FOLD_THRESHOLD;
+      foldBtn.setAttribute?.('aria-expanded', isExpanded ? 'true' : 'false');
       foldBtn.textContent = isExpanded ? t('收起') : `${t('展开剩余 {hiddenCount} 条记录', {hiddenCount: hiddenCount})}`;
     } else {
       foldWrap.hidden = true;
     }
   }
 
-  successList.innerHTML = renderOperationEntries(successfulHistoryVisible, t('暂无成功记录'));
-  failureList.innerHTML = renderOperationEntries(failedHistory, t('暂无失败记录'));
-  errorList.innerHTML = errors.length ? errors.map(row => `
+  const shouldFoldErrors = errors.length > OPERATION_HISTORY_FOLD_THRESHOLD;
+  const isErrorsExpanded = Boolean(state.operationErrorsExpanded);
+  const visibleErrors = (shouldFoldErrors && !isErrorsExpanded)
+    ? errors.slice(0, OPERATION_HISTORY_FOLD_THRESHOLD)
+    : errors;
+  if (errorsFoldWrap && errorsFoldBtn) {
+    if (shouldFoldErrors) {
+      errorsFoldWrap.hidden = false;
+      const hiddenErrorCount = errors.length - OPERATION_HISTORY_FOLD_THRESHOLD;
+      errorsFoldBtn.setAttribute?.('aria-expanded', isErrorsExpanded ? 'true' : 'false');
+      errorsFoldBtn.textContent = isErrorsExpanded ? t('收起') : `${t('展开剩余 {hiddenCount} 条错误', {hiddenCount: hiddenErrorCount})}`;
+    } else {
+      errorsFoldWrap.hidden = true;
+    }
+  }
+
+  setHtmlIfChanged(successList, renderOperationEntries(successfulHistoryVisible, t('暂无成功记录')));
+  setHtmlIfChanged(failureList, renderOperationEntries(failedHistory, t('暂无失败记录')));
+  setHtmlIfChanged(errorList, visibleErrors.length ? visibleErrors.map(row => `
     <div class="operation-error">
       <b>${escHtml(row.source || 'log')}</b>
       <code>${escHtml(row.line || '')}</code>
     </div>
-  `).join('') : `<div class="move-empty small">${t('最近没有运行错误')}</div>`;
+  `).join('') : `<div class="move-empty small">${t('最近没有运行错误')}</div>`);
   syncOperationFilterCounts(history.length, failedHistory.length, successfulHistory.length);
 }

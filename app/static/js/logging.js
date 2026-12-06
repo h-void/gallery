@@ -5,11 +5,48 @@
 import { $, $$ } from './utils.js';
 import { state } from './store.js';
 import { t } from './i18n.js';
+import { installPageUnloadTracking } from './api.js';
 
 const FRONTEND_ERROR_LOG_LIMIT = 20;
 const FRONTEND_ERROR_DEDUPE_MS = 30000;
+const MAX_LOGGED_SELECTED_IDS = 50;
 let frontendErrorLogCount = 0;
 const frontendErrorLastSeen = new Map();
+
+function findFirstVisibleCardBinary(cards, containerRect) {
+  if (!containerRect || !cards || !cards.length) return null;
+  let lo = 0;
+  let hi = cards.length - 1;
+  let firstCandidate = cards.length;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const rect = cards[mid].getBoundingClientRect();
+    if (rect.bottom > containerRect.top) {
+      firstCandidate = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  if (firstCandidate >= cards.length) return null;
+  const candidateRect = cards[firstCandidate].getBoundingClientRect();
+  let start = firstCandidate;
+  let steps = 0;
+  while (start > 0 && steps < 16) {
+    const prevRect = cards[start - 1].getBoundingClientRect();
+    if (prevRect.bottom <= containerRect.top && prevRect.top < candidateRect.top - 4) break;
+    start -= 1;
+    steps += 1;
+  }
+  for (let i = start; i < cards.length; i += 1) {
+    const rect = cards[i].getBoundingClientRect();
+    if (rect.bottom > containerRect.top && rect.top < containerRect.bottom) {
+      return cards[i];
+    }
+    if (rect.top >= containerRect.bottom) break;
+  }
+  return null;
+}
 
 export function logUiAction(event, data = {}) {
   const payload = JSON.stringify({event, data});
@@ -24,6 +61,7 @@ export function logUiAction(event, data = {}) {
     headers:{'Content-Type':'application/json'},
     body: payload,
     keepalive:true,
+    priority: 'low',
   }).catch(() => {});
 }
 
@@ -38,7 +76,7 @@ export function collectUiLogContext(extra = {}) {
     search_scope: state.searchScope,
     search_target: state.searchTarget,
     loaded_count: state.allItems.length,
-    card_count: grid ? grid.querySelectorAll('.card').length : 0,
+    card_count: grid ? (typeof grid.childElementCount === 'number' ? grid.childElementCount : grid.querySelectorAll('.card').length) : 0,
     has_more: state.hasMoreItems,
     mobile_columns: state.mobileColumns,
     viewport: `${window.innerWidth}x${window.innerHeight}`,
@@ -50,19 +88,42 @@ export function collectUiLogContext(extra = {}) {
 export function collectSelectionLayoutLogContext(extra = {}) {
   const editBar = $('#editBar');
   const container = $('#gridContainer');
-  const containerRect = container ? container.getBoundingClientRect() : null;
-  const cards = [...$$('#grid .card[data-id]')];
-  const firstVisible = containerRect ? cards.find(card => {
-    const rect = card.getBoundingClientRect();
-    return rect.bottom > containerRect.top && rect.top < containerRect.bottom;
-  }) : null;
+  let firstVisibleId = extra && extra.first_visible_id !== undefined ? extra.first_visible_id : undefined;
+  if (firstVisibleId === undefined) {
+    const containerRect = container ? container.getBoundingClientRect() : null;
+    const cards = containerRect ? [...$$('#grid .card[data-id]')] : [];
+    const firstVisible = containerRect ? findFirstVisibleCardBinary(cards, containerRect) : null;
+    firstVisibleId = firstVisible ? Number(firstVisible.dataset.id) : null;
+  }
+  const editBarHeight = extra && extra.edit_bar_height !== undefined
+    ? extra.edit_bar_height
+    : (editBar ? Math.round(editBar.getBoundingClientRect().height) : 0);
+  const selectedCount = state.selectedIds.size;
+  let selectedItemIds;
+  if (selectedCount <= MAX_LOGGED_SELECTED_IDS) {
+    selectedItemIds = [...state.selectedIds];
+  } else {
+    selectedItemIds = [];
+    for (const id of state.selectedIds) {
+      selectedItemIds.push(id);
+      if (selectedItemIds.length >= MAX_LOGGED_SELECTED_IDS) break;
+    }
+  }
+  const sanitizedExtra = extra ? {...extra} : {};
+  if (Array.isArray(sanitizedExtra.selected_item_ids) && sanitizedExtra.selected_item_ids.length > MAX_LOGGED_SELECTED_IDS) {
+    sanitizedExtra.selected_item_ids = sanitizedExtra.selected_item_ids.slice(0, MAX_LOGGED_SELECTED_IDS);
+  }
+  if (Array.isArray(sanitizedExtra.boxed_item_ids) && sanitizedExtra.boxed_item_ids.length > MAX_LOGGED_SELECTED_IDS) {
+    sanitizedExtra.boxed_item_ids = sanitizedExtra.boxed_item_ids.slice(0, MAX_LOGGED_SELECTED_IDS);
+  }
   return collectUiLogContext(Object.assign({
-    edit_bar_height: editBar ? Math.round(editBar.getBoundingClientRect().height) : 0,
+    edit_bar_height: editBarHeight,
     grid_scroll_top: container ? Math.round(container.scrollTop) : Math.round(window.scrollY || 0),
     grid_client_height: container ? Math.round(container.clientHeight) : Math.round(window.innerHeight || 0),
-    first_visible_id: firstVisible ? Number(firstVisible.dataset.id) : null,
-    selected_item_ids: [...state.selectedIds],
-  }, extra));
+    first_visible_id: firstVisibleId,
+    selected_count: selectedCount,
+    selected_item_ids: selectedItemIds,
+  }, sanitizedExtra));
 }
 
 export function frontendErrorText(value) {
@@ -92,6 +153,7 @@ export function logFrontendError(event, data) {
 }
 
 export function installFrontendErrorLogging() {
+  installPageUnloadTracking();
   window.addEventListener('error', event => {
     logFrontendError('frontend_error', {
       message: frontendErrorText(event.error) || String(event.message || ''),

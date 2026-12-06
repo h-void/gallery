@@ -92,37 +92,49 @@ pub fn update_item_dates_response(
         return Err(anyhow!("artist_id must be positive"));
     }
 
-    let placeholders = std::iter::repeat_n("?", requested.len())
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut lookup_params: Vec<rusqlite::types::Value> = requested
-        .iter()
-        .map(|id| rusqlite::types::Value::Integer(*id))
-        .collect();
-    lookup_params.push(rusqlite::types::Value::Integer(artist_id));
-    let artist_path: String = conn
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .context("begin item date update")?;
+    let artist_path: String = tx
         .query_row(
             "SELECT path FROM artists WHERE id=?",
             params![artist_id],
             |row| row.get(0),
         )
         .context("look up artist root")?;
-    let rows = conn
-        .prepare(&format!(
-            "SELECT id, detected_date, date, file_path, folder_name, COALESCE(manual_date, '') FROM items WHERE id IN ({placeholders}) AND artist_id=?"
-        ))?
-        .query_map(rusqlite::params_from_iter(lookup_params.iter()), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .context("look up target items")?;
+
+    // Chunk `IN (...)` lookups well below SQLite's variable limit and perform
+    // validation inside the `BEGIN IMMEDIATE` transaction to prevent TOCTOU.
+    const LOOKUP_CHUNK_SIZE: usize = 500;
+    let mut rows: Vec<(i64, String, String, String, String, String)> =
+        Vec::with_capacity(requested.len());
+    for chunk in requested.chunks(LOOKUP_CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut lookup_params: Vec<rusqlite::types::Value> = chunk
+            .iter()
+            .map(|id| rusqlite::types::Value::Integer(*id))
+            .collect();
+        lookup_params.push(rusqlite::types::Value::Integer(artist_id));
+        let mut stmt = tx.prepare(&format!(
+            "SELECT id, detected_date, date, file_path, folder_name, COALESCE(manual_date, '') \
+             FROM items WHERE id IN ({placeholders}) AND artist_id=? ORDER BY id ASC"
+        ))?;
+        let chunk_rows = stmt
+            .query_map(rusqlite::params_from_iter(lookup_params.iter()), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("look up target items")?;
+        rows.extend(chunk_rows);
+    }
     if rows.len() != requested.len() {
         return Err(anyhow!(
             "{} item(s) do not exist or belong to this artist",
@@ -130,8 +142,6 @@ pub fn update_item_dates_response(
         ));
     }
 
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
-        .context("begin item date update")?;
     let mut updated: Vec<Value> = Vec::with_capacity(rows.len());
     let mut changed_folders: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (item_id, detected_date, legacy_date, file_path, folder_name, previous_manual) in rows {
@@ -141,13 +151,12 @@ pub fn update_item_dates_response(
                 (Some(raw.clone()), canonical)
             }
             None => {
+                // Clearing `manual_date` restores only `detected_date`; an
+                // undated item (`detected_date == ""`) must clear `items.date`
+                // back to `""` rather than retaining the stale override in
+                // `legacy_date`.
                 let canonical = canonical_of_raw(&detected_date);
-                let effective = if canonical.is_empty() {
-                    legacy_date.clone()
-                } else {
-                    canonical
-                };
-                (None, effective)
+                (None, canonical)
             }
         };
         // Precision matters, not just the canonical value: a rewrite that keeps
@@ -174,8 +183,8 @@ pub fn update_item_dates_response(
         }
         let affected = tx
             .execute(
-                "UPDATE items SET manual_date=?, date=? WHERE id=?",
-                params![new_manual, new_date, item_id],
+                "UPDATE items SET manual_date=?, date=? WHERE id=? AND artist_id=?",
+                params![new_manual, new_date, item_id, artist_id],
             )
             .context("update item date")?;
         if affected != 1 {
@@ -189,7 +198,7 @@ pub fn update_item_dates_response(
             "display_date": effective_display_date(
                 &detected_date,
                 new_manual.as_deref(),
-                &legacy_date,
+                &new_date,
             ),
         }));
     }

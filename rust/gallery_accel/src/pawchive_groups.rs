@@ -716,6 +716,8 @@ pub fn group_index(entries: &[IndexEntry]) -> GroupingResult {
         result.groups.push(group);
     }
 
+    let mut empty_root_set: std::collections::HashSet<String> =
+        result.empty_roots.iter().cloned().collect();
     // Directories the index listed that ended up in no non-empty group.
     let mut listed: Vec<String> = directories
         .keys()
@@ -724,7 +726,7 @@ pub fn group_index(entries: &[IndexEntry]) -> GroupingResult {
         .collect();
     listed.sort();
     for path in listed {
-        if !result.empty_roots.contains(&path) {
+        if empty_root_set.insert(path.clone()) {
             result.empty_roots.push(path);
         }
     }
@@ -1110,8 +1112,10 @@ fn observation_fingerprint(
     boundary_conflict: Option<&str>,
     members: &[MemberObservation],
 ) -> String {
-    let mut payload = String::new();
-    payload.push_str("content-group-observation/v1\n");
+    use std::fmt::Write;
+    let mut hasher = blake3::Hasher::new();
+    let mut num_buf = String::with_capacity(24);
+    hasher.update(b"content-group-observation/v1\n");
     for field in [
         date.unwrap_or(""),
         precision,
@@ -1122,28 +1126,28 @@ fn observation_fingerprint(
         parser_version,
         boundary_conflict.unwrap_or(""),
     ] {
-        payload.push_str(field);
-        payload.push('\u{1f}');
+        hasher.update(field.as_bytes());
+        hasher.update(b"\x1f");
     }
-    payload.push_str(
-        &date_component_index
-            .map(|value| value.to_string())
-            .unwrap_or_default(),
-    );
-    payload.push('\n');
+    if let Some(value) = date_component_index {
+        let _ = write!(&mut num_buf, "{value}");
+        hasher.update(num_buf.as_bytes());
+    }
+    hasher.update(b"\n");
     for (relative_path, file_name, file_size, media_type, derived) in members {
-        payload.push_str(relative_path);
-        payload.push('\u{1f}');
-        payload.push_str(file_name);
-        payload.push('\u{1f}');
-        payload.push_str(&file_size.to_string());
-        payload.push('\u{1f}');
-        payload.push_str(media_type);
-        payload.push('\u{1f}');
-        payload.push_str(if *derived { "1" } else { "0" });
-        payload.push('\n');
+        hasher.update(relative_path.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(file_name.as_bytes());
+        hasher.update(b"\x1f");
+        num_buf.clear();
+        let _ = write!(&mut num_buf, "{file_size}");
+        hasher.update(num_buf.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(media_type.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(if *derived { b"1\n" } else { b"0\n" });
     }
-    blake3::hash(payload.as_bytes()).to_hex().to_string()
+    hasher.finalize().to_hex().to_string()
 }
 
 /// One member as stored, used to decide whether a write is needed.
@@ -1239,31 +1243,57 @@ fn load_stored_groups(
     Ok(groups)
 }
 
-fn load_stored_members(
+fn load_stored_members_for_root(
     conn: &Connection,
-    group_id: &str,
-) -> Result<Vec<(String, StoredMemberRow)>> {
-    let mut statement = conn.prepare(
-        "SELECT relative_path, file_name, file_size, media_type, derived, state
-           FROM content_group_members WHERE group_id = ?1 ORDER BY relative_path",
+    artist_root: &str,
+) -> Result<std::collections::HashMap<String, Vec<(String, StoredMemberRow)>>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT m.group_id, m.relative_path, m.file_name, m.file_size, m.media_type, m.derived, m.state
+           FROM content_group_members m
+           JOIN content_groups g ON g.group_id = m.group_id
+          WHERE g.artist_root = ?1
+          ORDER BY m.group_id, m.relative_path",
     )?;
-    let rows = statement.query_map(params![group_id], |row| {
+    let rows = statement.query_map(params![artist_root], |row| {
         Ok((
             row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
             StoredMemberRow {
-                file_name: row.get(1)?,
-                file_size: row.get(2)?,
-                media_type: row.get(3)?,
-                derived: row.get::<_, i64>(4)? != 0,
-                state: row.get(5)?,
+                file_name: row.get(2)?,
+                file_size: row.get(3)?,
+                media_type: row.get(4)?,
+                derived: row.get::<_, i64>(5)? != 0,
+                state: row.get(6)?,
             },
         ))
     })?;
-    let mut members = Vec::new();
+    let mut by_group: std::collections::HashMap<String, Vec<(String, StoredMemberRow)>> =
+        std::collections::HashMap::new();
     for row in rows {
-        members.push(row?);
+        let (group_id, rel, member) = row?;
+        by_group.entry(group_id).or_default().push((rel, member));
     }
-    Ok(members)
+    Ok(by_group)
+}
+
+fn load_existing_locations_for_root(
+    conn: &Connection,
+    artist_root: &str,
+) -> Result<std::collections::HashSet<(String, String)>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT l.group_id, l.relative_path
+           FROM content_group_locations l
+           JOIN content_groups g ON g.group_id = l.group_id
+          WHERE g.artist_root = ?1",
+    )?;
+    let rows = statement.query_map(params![artist_root], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut set = std::collections::HashSet::new();
+    for row in rows {
+        set.insert(row?);
+    }
+    Ok(set)
 }
 
 /// Persist one artist root's grouping.
@@ -1288,20 +1318,15 @@ pub fn apply_grouping(
         unreadable: result.unreadable.len(),
         ..Default::default()
     };
-    let tx = conn
-        .unchecked_transaction()
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .context("begin content group apply")?;
     let existing = load_stored_groups(&tx, artist_root)?;
-    // `group_id` is the hash of `(artist_root, root_relative)`, but
-    // `relocate_groups_in_tx` moves `root_relative` without rekeying it, so the
-    // stored id no longer hashes to the pair. Adopt the id already recorded for
-    // a root instead of deriving a fresh one: a derived id misses `existing`,
-    // takes the INSERT branch, and collides with UNIQUE(artist_root,
-    // root_relative) — which rolls back the whole apply and makes grouping fail
-    // on every later run for that artist.
+    let mut stored_members_by_group = load_stored_members_for_root(&tx, artist_root)?;
+    let existing_locations = load_existing_locations_for_root(&tx, artist_root)?;
     let stored_ids_by_root: BTreeMap<String, String> = {
-        let mut stmt = tx
-            .prepare("SELECT root_relative, group_id FROM content_groups WHERE artist_root = ?1")?;
+        let mut stmt = tx.prepare_cached(
+            "SELECT root_relative, group_id FROM content_groups WHERE artist_root = ?1",
+        )?;
         let rows = stmt.query_map(params![artist_root], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -1403,7 +1428,9 @@ pub fn apply_grouping(
                 1
             }
             Some(current) => {
-                let stored_members = load_stored_members(&tx, &group_id)?;
+                let stored_members = stored_members_by_group
+                    .remove(&group_id)
+                    .unwrap_or_default();
                 let observation_moved = current.fingerprint(&stored_members) != incoming;
                 // A root that comes back is a new observation even when its
                 // members look the same: the group left and returned.
@@ -1415,7 +1442,7 @@ pub fn apply_grouping(
                     current.generation
                 };
                 if observation_moved || resurrected || scope_moved {
-                    tx.execute(
+                    tx.prepare_cached(
                         "UPDATE content_groups SET
                              artist_scope_id = ?2, date = ?3, precision = ?4, date_basis = ?5,
                              date_component_index = ?6, date_component = ?7, context_json = ?8,
@@ -1423,28 +1450,33 @@ pub fn apply_grouping(
                              boundary_conflict = ?11, generation = ?12, state = 'active',
                              tombstoned_at = NULL, updated_at = ?13
                          WHERE group_id = ?1",
-                        params![
-                            group_id,
-                            artist_scope_id,
-                            date,
-                            group.precision.as_str(),
-                            date_basis,
-                            date_component_index,
-                            date_component,
-                            context,
-                            layers,
-                            group.parser_version,
-                            conflict,
-                            generation,
-                            now,
-                        ],
-                    )?;
+                    )?
+                    .execute(params![
+                        group_id,
+                        artist_scope_id,
+                        date,
+                        group.precision.as_str(),
+                        date_basis,
+                        date_component_index,
+                        date_component,
+                        context,
+                        layers,
+                        group.parser_version,
+                        conflict,
+                        generation,
+                        now,
+                    ])?;
                     report.updated += 1;
+                    apply_members(&tx, &group_id, &members, &stored_members, &now)?;
+                    register_location(&tx, &group_id, &group.root_relative, generation, &now)?;
                 } else {
                     report.unchanged += 1;
+                    if !existing_locations
+                        .contains(&(group_id.clone(), group.root_relative.clone()))
+                    {
+                        register_location(&tx, &group_id, &group.root_relative, generation, &now)?;
+                    }
                 }
-                apply_members(&tx, &group_id, &members, &stored_members, &now)?;
-                register_location(&tx, &group_id, &group.root_relative, generation, &now)?;
                 continue;
             }
         };
@@ -1466,31 +1498,34 @@ pub fn apply_grouping(
         .map(|group| group.group_id.clone())
         .collect();
     for group_id in disappeared {
-        let stored_members = load_stored_members(&tx, &group_id)?;
+        let stored_members = stored_members_by_group
+            .remove(&group_id)
+            .unwrap_or_default();
         let active_members: Vec<&String> = stored_members
             .iter()
             .filter(|(_, member)| member.state == GROUP_STATE_ACTIVE)
             .map(|(relative_path, _)| relative_path)
             .collect();
-        for relative_path in active_members {
-            tx.execute(
+        if !active_members.is_empty() {
+            let mut stmt = tx.prepare_cached(
                 "UPDATE content_group_members SET state = 'gone', tombstoned_at = ?3
                    WHERE group_id = ?1 AND relative_path = ?2",
-                params![group_id, relative_path, now],
             )?;
+            for relative_path in active_members {
+                stmt.execute(params![group_id, relative_path, now])?;
+            }
         }
-        let generation: i64 = tx.query_row(
-            "SELECT generation FROM content_groups WHERE group_id = ?1",
-            params![group_id],
-            |row| row.get(0),
-        )?;
+        let generation: i64 = existing
+            .get(&group_id)
+            .map(|row| row.generation)
+            .unwrap_or(1);
         // The member set really changed, so the generation moves with it.
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE content_groups SET state = 'gone', tombstoned_at = ?2, generation = ?3,
                     updated_at = ?2
                WHERE group_id = ?1",
-            params![group_id, now, generation + 1],
-        )?;
+        )?
+        .execute(params![group_id, now, generation + 1])?;
         report.gone += 1;
     }
 
@@ -1509,11 +1544,26 @@ fn apply_members(
     stored: &[(String, StoredMemberRow)],
     now: &str,
 ) -> Result<()> {
-    let stored_by_path: BTreeMap<&str, &StoredMemberRow> = stored
+    let stored_by_path: std::collections::HashMap<&str, &StoredMemberRow> = stored
         .iter()
         .map(|(path, member)| (path.as_str(), member))
         .collect();
+    let mut update_stmt = conn.prepare_cached(
+        "UPDATE content_group_members SET
+             file_name = ?3, file_size = ?4, media_type = ?5, derived = ?6,
+             state = 'active', tombstoned_at = NULL
+         WHERE group_id = ?1 AND relative_path = ?2",
+    )?;
+    let mut insert_stmt = conn.prepare_cached(
+        "INSERT INTO content_group_members (
+             group_id, relative_path, file_name, file_size, media_type, derived,
+             content_hash, state, tombstoned_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 'active', NULL)",
+    )?;
+    let mut incoming_paths: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(members.len());
     for (relative_path, file_name, file_size, media_type, derived) in members {
+        incoming_paths.insert(relative_path.as_str());
         match stored_by_path.get(relative_path.as_str()) {
             Some(member)
                 if member.state == GROUP_STATE_ACTIVE
@@ -1522,51 +1572,37 @@ fn apply_members(
                     && member.media_type == *media_type
                     && member.derived == *derived => {}
             Some(_) => {
-                conn.execute(
-                    "UPDATE content_group_members SET
-                         file_name = ?3, file_size = ?4, media_type = ?5, derived = ?6,
-                         state = 'active', tombstoned_at = NULL
-                     WHERE group_id = ?1 AND relative_path = ?2",
-                    params![
-                        group_id,
-                        relative_path,
-                        file_name,
-                        file_size,
-                        media_type,
-                        if *derived { 1i64 } else { 0i64 },
-                    ],
-                )?;
+                update_stmt.execute(params![
+                    group_id,
+                    relative_path,
+                    file_name,
+                    file_size,
+                    media_type,
+                    if *derived { 1i64 } else { 0i64 },
+                ])?;
             }
             None => {
                 // `content_hash` stays empty: the grouping result does not carry
                 // the index's hash yet, and an invented value would be worse
                 // than a missing one.
-                conn.execute(
-                    "INSERT INTO content_group_members (
-                         group_id, relative_path, file_name, file_size, media_type, derived,
-                         content_hash, state, tombstoned_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 'active', NULL)",
-                    params![
-                        group_id,
-                        relative_path,
-                        file_name,
-                        file_size,
-                        media_type,
-                        if *derived { 1i64 } else { 0i64 },
-                    ],
-                )?;
+                insert_stmt.execute(params![
+                    group_id,
+                    relative_path,
+                    file_name,
+                    file_size,
+                    media_type,
+                    if *derived { 1i64 } else { 0i64 },
+                ])?;
             }
         }
     }
+    let mut gone_stmt = conn.prepare_cached(
+        "UPDATE content_group_members SET state = 'gone', tombstoned_at = ?3
+           WHERE group_id = ?1 AND relative_path = ?2",
+    )?;
     for (relative_path, member) in stored {
-        if member.state == GROUP_STATE_ACTIVE
-            && !members.iter().any(|(path, ..)| path == relative_path)
-        {
-            conn.execute(
-                "UPDATE content_group_members SET state = 'gone', tombstoned_at = ?3
-                   WHERE group_id = ?1 AND relative_path = ?2",
-                params![group_id, relative_path, now],
-            )?;
+        if member.state == GROUP_STATE_ACTIVE && !incoming_paths.contains(relative_path.as_str()) {
+            gone_stmt.execute(params![group_id, relative_path, now])?;
         }
     }
     Ok(())
@@ -2543,6 +2579,20 @@ pub fn relocate_groups_in_tx(
     let now = Utc::now().to_rfc3339();
     let mut touched: Vec<(String, String)> = Vec::new();
 
+    let table_has_column = |table: &str, col: &str| -> bool {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)
+             AND EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            params![table, col],
+            |row| row.get(0),
+        )
+        .unwrap_or(false)
+    };
+    let has_kemono_files_target = table_has_column("kemono_files", "target_path");
+    let has_publish_jobs_target = table_has_column("download_publish_jobs", "target_path");
+    let has_publish_jobs_temp =
+        has_publish_jobs_target && table_has_column("download_publish_jobs", "private_temp_path");
+
     // Members and the group's own root are rewritten together: a group whose
     // directory was renamed has to stay findable under the new name, and its
     // members have to follow it or the member set stops describing reality.
@@ -2553,113 +2603,211 @@ pub fn relocate_groups_in_tx(
         ) else {
             continue;
         };
-        if old.trim().is_empty() || new.trim().is_empty() || old == new {
+        let old = old.trim_matches('/').to_string();
+        let new = new.trim_matches('/').to_string();
+        if old.is_empty() || new.is_empty() || old == new {
             continue;
         }
-        let old_prefix = format!("{}/", old.trim_end_matches('/'));
+        let old_prefix = format!("{old}/");
+        // ASCII '/' (0x2F) + 1 = '0' (0x30): sargable prefix range `[prefix, upper)`.
+        let old_prefix_upper = format!("{old}0");
         // A directory rewrite keeps every file name; only an exact match means
         // the file itself moved, and only then can its name have changed.
         let new_file_name = new.rsplit('/').next().unwrap_or("").to_string();
-        // Members are scoped to this artist root's groups before anything is
-        // rewritten. The member table carries no root of its own, and relative
-        // paths are only unique *within* a root: two creators with the same
-        // folder name used to have each other's members rewritten by this
-        // UPDATE, leaving the other artist's ledger describing paths that never
-        // existed on disk.
-        tx.execute(
-            "UPDATE content_group_members
-                SET relative_path = CASE
-                      WHEN relative_path = ?1 THEN ?2
-                      ELSE ?2 || substr(relative_path, length(?1) + 1)
-                    END,
-                    file_name = CASE WHEN relative_path = ?1 THEN ?4 ELSE file_name END
-              WHERE (relative_path = ?1 OR instr(relative_path, ?3) = 1)
-                AND group_id IN (SELECT group_id FROM content_groups
-                                  WHERE replace(artist_root, char(92), '/') = ?5)",
-            params![old, new, old_prefix, new_file_name, root_key],
-        )?;
-
-        let mut stmt = tx.prepare(
-            "SELECT group_id, root_relative FROM content_groups
-              WHERE (root_relative = ?1 OR instr(root_relative, ?2) = 1)
-                AND replace(artist_root, char(92), '/') = ?3",
-        )?;
-        let groups = stmt
-            .query_map(params![old, old_prefix, root_key], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
+        let members: Vec<(i64, String, String, String)> = tx
+            .prepare_cached(
+                "SELECT id, group_id, relative_path, state
+                   FROM content_group_members
+                  WHERE (relative_path = ?1 OR (relative_path >= ?2 AND relative_path < ?3))
+                    AND group_id IN (SELECT group_id FROM content_groups
+                                      WHERE replace(artist_root, char(92), '/') = ?4)
+                  ORDER BY CASE WHEN state = 'active' THEN 0 ELSE 1 END, id ASC",
+            )?
+            .query_map(
+                params![old, old_prefix, old_prefix_upper, root_key],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (group_id, root_relative) in groups {
-            let next = if root_relative == *old {
-                new.clone()
-            } else if let Some(suffix) = root_relative.strip_prefix(old.as_str()) {
-                format!("{}{suffix}", new.trim_end_matches('/'))
+        for (member_id, group_id, rel_path, member_state) in members {
+            let (next_rel, is_exact) = if rel_path == old {
+                (new.clone(), true)
+            } else if let Some(suffix) = rel_path.strip_prefix(&old_prefix) {
+                (format!("{new}/{suffix}"), false)
             } else {
-                root_relative.clone()
+                continue;
             };
-            tx.execute(
+            let colliding: Option<(i64, String)> = tx
+                .prepare_cached(
+                    "SELECT id, state FROM content_group_members
+                      WHERE group_id = ?1 AND relative_path = ?2 AND id != ?3",
+                )?
+                .query_row(params![group_id, next_rel, member_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?;
+            if let Some((colliding_id, colliding_state)) = colliding {
+                if colliding_state == GROUP_STATE_GONE {
+                    tx.prepare_cached("DELETE FROM content_group_members WHERE id = ?1")?
+                        .execute(params![colliding_id])?;
+                } else if member_state == GROUP_STATE_GONE {
+                    tx.prepare_cached("DELETE FROM content_group_members WHERE id = ?1")?
+                        .execute(params![member_id])?;
+                    continue;
+                } else {
+                    tx.prepare_cached("DELETE FROM content_group_members WHERE id = ?1")?
+                        .execute(params![colliding_id])?;
+                }
+            }
+            if is_exact {
+                tx.prepare_cached(
+                    "UPDATE content_group_members
+                        SET relative_path = ?2, file_name = ?3
+                      WHERE id = ?1",
+                )?
+                .execute(params![member_id, next_rel, new_file_name])?;
+            } else {
+                tx.prepare_cached(
+                    "UPDATE content_group_members
+                        SET relative_path = ?2
+                      WHERE id = ?1",
+                )?
+                .execute(params![member_id, next_rel])?;
+            }
+        }
+
+        let groups: Vec<(String, String, String, String)> = tx
+            .prepare_cached(
+                "SELECT group_id, artist_root, root_relative, state FROM content_groups
+                  WHERE (root_relative = ?1 OR (root_relative >= ?2 AND root_relative < ?3))
+                    AND replace(artist_root, char(92), '/') = ?4
+                  ORDER BY CASE WHEN state = 'active' THEN 0 ELSE 1 END, id ASC",
+            )?
+            .query_map(
+                params![old, old_prefix, old_prefix_upper, root_key],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (group_id, group_artist_root, root_relative, group_state) in groups {
+            let next = if root_relative == old {
+                new.clone()
+            } else if let Some(suffix) = root_relative.strip_prefix(&old_prefix) {
+                format!("{new}/{suffix}")
+            } else {
+                continue;
+            };
+            // Reconcile collisions with tombstoned `state = 'gone'` rows at
+            // `(artist_root, next)` before rewriting `root_relative`, avoiding
+            // a UNIQUE(artist_root, root_relative) abort when renaming onto a
+            // previously tombstoned path.
+            let colliding: Option<(String, String)> = tx
+                .prepare_cached(
+                    "SELECT group_id, state FROM content_groups
+                      WHERE artist_root = ?1 AND root_relative = ?2 AND group_id != ?3",
+                )?
+                .query_row(params![group_artist_root, next, group_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?;
+            if let Some((colliding_id, colliding_state)) = colliding {
+                if colliding_state == GROUP_STATE_GONE {
+                    tx.prepare_cached("DELETE FROM content_group_members WHERE group_id = ?1")?
+                        .execute(params![colliding_id])?;
+                    tx.prepare_cached("DELETE FROM content_group_locations WHERE group_id = ?1")?
+                        .execute(params![colliding_id])?;
+                    tx.prepare_cached("DELETE FROM content_groups WHERE group_id = ?1")?
+                        .execute(params![colliding_id])?;
+                } else if group_state == GROUP_STATE_GONE {
+                    tx.prepare_cached("DELETE FROM content_group_members WHERE group_id = ?1")?
+                        .execute(params![group_id])?;
+                    tx.prepare_cached("DELETE FROM content_group_locations WHERE group_id = ?1")?
+                        .execute(params![group_id])?;
+                    tx.prepare_cached("DELETE FROM content_groups WHERE group_id = ?1")?
+                        .execute(params![group_id])?;
+                    continue;
+                }
+            }
+            tx.prepare_cached(
                 "UPDATE content_groups SET root_relative = ?2, updated_at = ?3
                   WHERE group_id = ?1",
-                params![group_id, next, now],
-            )?;
+            )?
+            .execute(params![group_id, next, now])?;
             touched.push((group_id, next));
         }
 
-        // The delivery ledger points resources at absolute paths, so a group
-        // rename has to reach it too or the group mapping above is only half
-        // the fix: a retry with the stale reserved target rebuilds the
-        // pre-rename directory (a second tree for the same work), and
-        // reconcile looks for an already-published job at a path that no
-        // longer exists and re-downloads forever. The artist-folder move has
-        // remapped these two columns all along; group-level moves did not.
-        let old_abs = old_raw.replace('\\', "/");
-        let new_abs = new_raw.replace('\\', "/");
-        let old_abs_prefix = format!("{}/", old_abs.trim_end_matches('/'));
-        let remap_sql = |table: &str, column: &str| {
-            format!(
-                "UPDATE {table}
-                 SET {column} = CASE
-                       WHEN {column} = ?1 THEN ?2
-                       ELSE ?2 || substr({column}, length(?1) + 1)
-                     END
-                 WHERE {column} = ?1
-                    OR substr({column}, 1, length(?3)) = ?3"
-            )
-        };
-        let remap_params = params![old_abs, new_abs, old_abs_prefix];
-        // Both tables are guarded: a database that runs the tidy flows
-        // without the pawchive ledger (minimal installs, most test schemas)
-        // must not have its move fail here.
-        for table in ["kemono_files", "download_publish_jobs"] {
-            // A stub of the publish-jobs table (its pairing creates one with
-            // only `id`) is not a delivery ledger; the column check keeps the
-            // move from failing on a schema that never recorded targets.
-            let has_target_column: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)
-                     AND EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'target_path')",
-                    params![table],
-                    |row| row.get(0),
-                )
-                .unwrap_or(false);
-            if has_target_column {
-                tx.execute(&remap_sql(table, "target_path"), remap_params)?;
+        let old_abs_trimmed = old_raw.replace('\\', "/").trim_end_matches('/').to_string();
+        let new_abs_trimmed = new_raw.replace('\\', "/").trim_end_matches('/').to_string();
+        if !old_abs_trimmed.is_empty() && !new_abs_trimmed.is_empty() {
+            let old_abs_prefix = format!("{old_abs_trimmed}/");
+            let old_abs_upper = format!("{old_abs_trimmed}0");
+            let new_abs_backslash = new_abs_trimmed.replace('/', "\\");
+            let remap_params = params![
+                old_abs_trimmed,
+                new_abs_trimmed,
+                old_abs_prefix,
+                old_abs_upper,
+                new_abs_backslash
+            ];
+            if has_kemono_files_target {
+                tx.prepare_cached(
+                    "UPDATE kemono_files
+                     SET target_path = CASE
+                           WHEN replace(target_path, char(92), '/') = ?1 THEN
+                             CASE WHEN instr(target_path, char(92)) > 0 THEN ?5 ELSE ?2 END
+                           ELSE
+                             (CASE WHEN instr(target_path, char(92)) > 0 THEN ?5 ELSE ?2 END)
+                             || substr(target_path, length(?1) + 1)
+                         END
+                     WHERE replace(target_path, char(92), '/') = ?1
+                        OR (replace(target_path, char(92), '/') >= ?3
+                            AND replace(target_path, char(92), '/') < ?4)",
+                )?
+                .execute(remap_params)?;
             }
-            // The staged `.part` of a mid-publish job sits beside its target
-            // and moves with the directory; leaving its recorded path behind
-            // made the retry's cleanup a silent no-op and the file an
-            // unreferenced orphan in the new location.
-            if table == "download_publish_jobs" {
-                let has_temp_column: bool = tx
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'private_temp_path')",
-                        params![table],
-                        |row| row.get(0),
-                    )
-                    .unwrap_or(false);
-                if has_temp_column {
-                    tx.execute(&remap_sql(table, "private_temp_path"), remap_params)?;
-                }
+            if has_publish_jobs_target {
+                tx.prepare_cached(
+                    "UPDATE download_publish_jobs
+                     SET target_path = CASE
+                           WHEN replace(target_path, char(92), '/') = ?1 THEN
+                             CASE WHEN instr(target_path, char(92)) > 0 THEN ?5 ELSE ?2 END
+                           ELSE
+                             (CASE WHEN instr(target_path, char(92)) > 0 THEN ?5 ELSE ?2 END)
+                             || substr(target_path, length(?1) + 1)
+                         END
+                     WHERE replace(target_path, char(92), '/') = ?1
+                        OR (replace(target_path, char(92), '/') >= ?3
+                            AND replace(target_path, char(92), '/') < ?4)",
+                )?
+                .execute(remap_params)?;
+            }
+            if has_publish_jobs_temp {
+                tx.prepare_cached(
+                    "UPDATE download_publish_jobs
+                     SET private_temp_path = CASE
+                           WHEN replace(private_temp_path, char(92), '/') = ?1 THEN
+                             CASE WHEN instr(private_temp_path, char(92)) > 0 THEN ?5 ELSE ?2 END
+                           ELSE
+                             (CASE WHEN instr(private_temp_path, char(92)) > 0 THEN ?5 ELSE ?2 END)
+                             || substr(private_temp_path, length(?1) + 1)
+                         END
+                     WHERE replace(private_temp_path, char(92), '/') = ?1
+                        OR (replace(private_temp_path, char(92), '/') >= ?3
+                            AND replace(private_temp_path, char(92), '/') < ?4)",
+                )?
+                .execute(remap_params)?;
             }
         }
     }
@@ -2766,8 +2914,7 @@ pub fn mark_group_location_manual(
     ensure_content_group_schema(conn)?;
     let now = Utc::now().to_rfc3339();
     let flag = if manual { 1i64 } else { 0i64 };
-    let tx = conn
-        .unchecked_transaction()
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .context("begin group location override")?;
     let existing: Option<(i64, String)> = tx
         .query_row(

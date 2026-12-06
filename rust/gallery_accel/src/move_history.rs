@@ -93,7 +93,7 @@ fn list_move_history(
     offset: i64,
 ) -> Result<Vec<HistoryRow>> {
     let mut rows = if let Some(status) = status {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT * FROM move_history WHERE status=? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
         )?;
         let rows = stmt
@@ -101,7 +101,7 @@ fn list_move_history(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     } else {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT * FROM move_history ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
         )?;
         let rows = stmt

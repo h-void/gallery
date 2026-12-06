@@ -68,7 +68,6 @@ fn missing_sweep_due() -> bool {
     }
 }
 
-
 fn run_housekeeping_batch_inner(
     conn: &Connection,
     missing_item_cutoff: f64,
@@ -109,10 +108,11 @@ fn run_housekeeping_batch_inner(
         );
     }
     let tx = conn.unchecked_transaction()?;
-    // The delete is gated on the same flag as the backup: deleting expired rows
-    // without the safety snapshot this function promises would be worse than
-    // waiting for the next throttled sweep.
-    let missing_items_deleted = if missing_sweep {
+    // The delete is gated on `anything_expired` (the exact same flag as the
+    // backup): a row that becomes eligible between the probe and `DELETE` is
+    // never deleted without the safety housekeeping snapshot this function
+    // promises.
+    let missing_items_deleted = if anything_expired {
         tx.execute(
             "DELETE FROM items
              WHERE id IN (

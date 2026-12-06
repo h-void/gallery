@@ -26,8 +26,8 @@
 ## 核心特性
 
 - **多格式浏览与 Studio Folio 视觉体验**
-  - **全格式支持**：原生支持 JPG/PNG/WebP/AVIF/BMP 图片、GIF 悬停动图预览（未记录尺寸的动图加载时自动探测宽高比）、MP4/WebM/MOV/MKV 视频流播（`ffmpeg` 转码 / HLS），同时索引 `.txt`/`.md`/`.html` 文本及 PSD/CLIP/PSB 等创作源文件。
-  - **压缩包免解压快览与智能解压**：点击 ZIP/RAR/7Z 卡片即可浏览包内目录树、文件大小并预览图片（单条目内存受控，支持方向键翻页与序号指示）。支持多选或按画师一键批量解压（默认跳过无密码 `.7z` 冷存储归档，仅解压 `.zip`、`.rar` 与加密 `.7z`），自动尝试同伴 `.txt`、网盘提取码与画师历史密码并持久化记忆，解压成功后原包自动移入回收站。
+  - **全格式支持**：原生支持 JPG/PNG/WebP/AVIF/BMP 图片、GIF 悬停动图预览（未记录尺寸的动图加载时自动探测宽高比）、MP4/WebM/MOV/MKV 视频流播（`ffmpeg` 转码 / HLS），同时索引 `.txt`/`.md`/`.html` 文本，并支持免合图快速提取 `.psd`/`.psb`/`.clip` 内嵌缩略图及选中源文件一键打包 `.7z` 冷存储。
+  - **压缩包免解压快览与智能解压**：点击 ZIP/RAR/7Z 卡片即可浏览包内目录树、文件大小并预览图片（单条目内存受控，支持方向键翻页与序号指示）。支持多选或按画师一键批量解压（默认跳过无密码 `.7z` 冷存储归档，仅解压 `.zip`、`.rar` 与加密 `.7z`，记忆解压到当前目录或新建文件夹偏好并自动修复日文/中文编码乱码文件名），自动采集同伴 `.txt`、订阅正文/公告、网盘提取码与画师常用密码库并支持手动增删，解压成功后原包自动移入回收站。
   - **高效交互与拖拽整理**：提供 `4:3 完整`、`3:4 竖版` 网格与高密度单行列表，搭配宣纸浅色与「墨色」炭黑深色主题及中英文无刷新切换。全屏灯箱支持自由缩放平移、规格参数查看、点击标签筛选与一键「定位文件夹」；卡片可直接拖拽至左侧目录树移动或拖至角色行打标；全站支持 `Shift + 点击` 连续多选，筛选、排序与滚动位置实时同步至地址栏。
 - **画师分区与多维组合检索**
   - **单画师与全库跨画师浏览**：媒体根目录下的第一层子文件夹自动映射为画师，既可按画师独立浏览，也可切入「全库作品」跨画师检索；支持子目录树（含折叠与拼音过滤）、角色标签与媒体类型叠加筛选、日期区间与「无日期」筛选，以及「全部 / 待整理 / 已归档」状态视图。
@@ -35,7 +35,7 @@
   - **链接自动索引**：自动提取画师目录内文本中的网页链接、网盘地址与提取码，并集中管理 Pixiv、Fanbox、Patreon、Twitter/X、Bilibili 等画师主页。
 - **AI 智能角色识别（CCIP）与聚类发现**
   - **自动硬件加速**：默认启用 CCIP 角色识别（支持图片与视频抽帧识别，自动跳过片头纯黑/纯白淡入帧），启动后后台自动准备模型与运行时，按 `CUDA → OpenVINO → CPU` 选择最佳推理后端（GPU 不可用时自动回退 CPU）。
-  - **特征库构建、候选挖掘与角色聚类**：从单角色作品提取参考特征（自动剔除 ≥0.95 近重复与离群图），支持后台批量导入角色、手动上传参考图、一键「挖掘候选参考图」并按「仅看待审核」逐张或批量转正；支持对未标注作品按 64 位差分哈希折重与特征聚类发现潜在角色簇，AI 建议与聚类结果均在确认后落库。
+  - **特征库构建、候选挖掘与角色聚类**：支持角色绑定所属作品 IP（`series`）筛选检索；从单角色作品提取参考特征（自动剔除 ≥0.95 近重复与离群图），支持后台批量导入角色、手动上传参考图、一键「挖掘候选参考图」并按「仅看待审核」逐张或批量转正；内置「角色聚类发现」工作台与对应 API（基于 ≥0.95 近重复变体折叠与 Complete-Linkage 特征聚类），支持高置信已知角色一键落标及未知角色簇看图裁决提交。
 - **内容哈希查重与移动追踪**
   - **BLAKE3 精准查重**：提供重复文件夹与重复文件分组视图，后台哈希计算完成后静默刷新列表。
   - **库外移动自动重连**：文件在库外重命名或移动后，结合 BLAKE3 哈希与 inode 自动恢复关联；同画师移动自动保留标签，跨画师冲突转入维护页人工复核。
@@ -45,7 +45,7 @@
   - **双模式回收站**：可在维护页切换「飞牛系统回收站」或「应用内部回收站」（附对比卡片），支持文件与整目录移入回收站、图片/视频/压缩包封面缩略图预览、网格/列表视图切换、一键批量还原（含标签与收藏快照）及彻底删除。
 - **创作者订阅与网盘批量派发**
   - **订阅同步与覆盖率日历**：按画师订阅创作者主页，支持自动或手动模式按轮次发现、核对本地目录并断点续传新作品；订阅卡片内置全宽 53 周覆盖率日历，按日查看缺口与作品详情。
-  - **全部作品与 JDownloader 桥接**：提供跨画师「全部作品」筛选、状态核对与手动导入；帖内网盘链接或外部直投链接可通过 Event Scripter 本地桥接批量派发至 JDownloader，下载完成后自动解压入库。
+  - **全部作品与 JDownloader 桥接**：提供跨画师「全部作品」筛选、状态核对与手动导入；订阅帖内网盘链接或绑定画师的独立网盘外链可通过 Event Scripter 本地桥接派发至 JDownloader，下载完成后自动解压入库。
 
 > [!WARNING]
 > **网络安全**：Gallery 默认监听 `8899`，不含内置登录认证，适用于家庭或可信局域网。公网访问请通过 fnOS 反向代理或前置 Nginx / Caddy 配置身份认证。
@@ -103,20 +103,20 @@ Gallery 提供原生 fnOS 安装包（FPK），单一 Rust 二进制直接运行
    - `docker-compose.yml`：通用配置（默认启用 CPU，文件内含 Intel 核显与 NVIDIA 切换注释）
    - `docker-compose.gpu.yml`：Intel 核显独立预设（已配置 `/dev/dri` 直通）
    - `docker-compose.cuda.yml`：NVIDIA 显卡独立预设（已配置 GPU 资源与 CUDA 运行时）
-2. **修改挂载路径**：将 Compose 文件 `volumes` 下的 `/volume1/photo` 替换为 NAS 上的真实媒体目录路径（如需修改默认 `8899` 端口或扫描周期，可在同目录 `.env` 中配置）。
+2. **修改挂载路径**：将 Compose 文件 `volumes` 下的 `/volume1/photo` 替换为 NAS 上的真实媒体目录路径（或在同目录 `.env` 中取消注释 `GALLERY_MEDIA_DIR`；端口 `8899`、扫描周期等参数亦可在 `.env` 中配置）。
 3. **启动服务**：在 NAS Docker 界面启动项目，浏览器访问 `http://<NAS_IP>:8899/` 并点击「扫描全库」。
 
 | 运行模式 | 适用硬件与运行环境要求 |
 | :--- | :--- |
 | `cpu` | 默认模式，使用 CPU 推理，兼容所有 `x86_64` 环境。 |
-| `gpu` | 原生 Linux 下的 Intel 核显（需 `/dev/dri` 直通；NAS 若遇权限不足可在 `.env` 设置 `GALLERY_RENDER_GID` 与 `GALLERY_VIDEO_GID`；Windows Docker Desktop 不支持）。 |
+| `gpu` | 原生 Linux 下的 Intel 核显（需 `/dev/dri` 直通；若遇权限不足，可在宿主机通过 `stat -c '%g' /dev/dri/renderD128` 或 `getent group render video` 查询 GID 后写入 `.env` 的 `GALLERY_RENDER_GID` 与 `GALLERY_VIDEO_GID`；Windows Docker Desktop 不支持）。 |
 | `cuda` | NVIDIA 显卡（Linux 需宿主机驱动与 NVIDIA Container Toolkit；Windows Docker Desktop 需开启 WSL2 后端与对应驱动；镜像已内置 CUDA 12.x / cuDNN 9.x 用户态库）。 |
 
 > [!IMPORTANT]
 > **Docker 数据安全与读写说明**
 > - **保留数据卷**：数据库、日志、备份、缓存与 AI 模型均保存在 `gallery-storage` 数据卷中（离线模型位于卷内 `models/character/ccip-caformer_b36-24/model_feat.onnx`）。升级或切换模式时不要执行 `docker compose down -v`。脚本用户请同时保留项目下的 `.gallery-launcher` 目录以固定 `/mediaN` 槽位映射。
 > - **媒体默认只读**：Compose 默认以 `:ro` 挂载媒体目录，脚本默认同样只读。需要移入回收站或归档整理时，去掉挂载行尾的 `:ro` 重新部署，或使用 `--writable` 启动脚本。
-> - **压缩包工具**：Docker 容器内如需使用压缩包预览与解压，请确保容器环境已安装 7-Zip（`7zz` 或 `p7zip-full`），或通过 `GALLERY_7Z_PATH` 指定可执行文件路径。
+> - **压缩包工具**：官方 Docker 镜像已内置独立 `7zz`（`/usr/local/bin/7zz`）用于压缩包预览、解压与 `.7z` 冷存储；自定义构建环境也可通过 `GALLERY_7Z_PATH` 指定外部 7-Zip 可执行文件路径。
 
 ---
 
@@ -152,7 +152,7 @@ Gallery 原生提供完整的 REST API，并随仓库附带专为多模态与编
 # 一键交叉编译 Rust 运行时并生成校验 FPK 安装包
 python tools/build_release.py --fnpack .\output\fnpack\fnpack-1.2.3-windows-amd64.exe
 
-# 仅编译 Linux Rust 二进制（输出至 app/bin/gallery-accel）
+# 仅编译 Linux Rust 二进制（输出至 output/rust/gallery-accel）
 python tools/build_rust_accel.py
 ```
 
@@ -166,8 +166,8 @@ gallery/
 ├── app/static/           # 响应式 Web 前端：HTML5 单页外壳、styles/ 四层样式体系与原生 ES 模块脚本
 ├── fnpack/               # fnOS 原生应用定义（package.json）、启停生命周期脚本（cmd/main）与权限配置
 ├── Dockerfile            # 纯 Rust Docker 镜像构建定义（Dockerfile.cuda 为 CUDA 变体）
-├── docker-compose.yml    # Docker Compose 编排文件（配套 .gpu.yml / .cuda.yml / gallery.yml）
-├── docs/API_USAGE.md     # AI Agent 专用 HTTP REST API 工作流指南与全量路由速查表
+├── docker-compose.yml    # Docker Compose 编排文件（配套 .gpu.yml / .cuda.yml / .env / gallery.yml / start.cmd / start.sh）
+├── docs/API_USAGE.md     # AI Agent 专用 HTTP REST API 工作流指南与核心路由速查表
 └── tools/                # 自动化脚本：Rust 交叉编译、FPK 打包、启动器与公开源码树生成工具
 ```
 
@@ -177,4 +177,4 @@ gallery/
 
 本项目基于 [GNU General Public License v3.0 only](LICENSE)（`GPL-3.0-only`）开源发布，Copyright (C) 2026 h-void。重新分发本项目或其修改版本时，必须保持 `GPL-3.0-only` 授权并提供完整对应源码。
 
-随安装包与镜像分发的 ONNX Runtime、OpenVINO、7-Zip (`7zz`, © Igor Pavlov, LGPL-2.1+) 及 Rust 第三方依赖许可证声明均位于 `fnpack/app/licenses/`。
+随安装包或镜像分发的 ONNX Runtime、OpenVINO、7-Zip (`7zz`, © Igor Pavlov, LGPL-2.1+) 及 Rust 第三方依赖许可证声明均位于 `fnpack/app/licenses/`。

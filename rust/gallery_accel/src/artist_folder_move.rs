@@ -194,6 +194,28 @@ fn indexed_conflicts(conn: &Connection, target: &str, artist_id: i64) -> Result<
     Ok(conflicts)
 }
 
+fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canon) = safe_canonicalize(path) {
+        return canon;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut canon) = safe_canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
 pub fn preview_artist_folder_move(
     conn: &Connection,
     roots: &MediaRoots,
@@ -222,7 +244,7 @@ pub fn preview_artist_folder_move(
         bail!("destination escapes the configured media root");
     }
     let source_canonical = safe_canonicalize(&source)?;
-    let target_canonical = safe_canonicalize(&target).unwrap_or_else(|_| target.clone());
+    let target_canonical = canonicalize_with_existing_ancestor(&target);
     if target_canonical == source_canonical || target_canonical.starts_with(&source_canonical) {
         bail!("destination cannot be the source or inside it");
     }
@@ -325,13 +347,7 @@ fn create_directory_at_no_follow(
     parent: std::os::raw::c_int,
     name: &std::ffi::CStr,
 ) -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::raw::{c_char, c_int, c_uint};
-
-    unsafe extern "C" {
-        fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: c_uint) -> c_int;
-    }
-
-    if unsafe { mkdirat(parent, name.as_ptr(), 0o755) } != 0 {
+    if unsafe { libc::mkdirat(parent, name.as_ptr(), 0o755) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     open_dir_at(parent, name)
@@ -358,21 +374,12 @@ fn open_regular_file_at_no_follow(
     name: &std::ffi::CStr,
 ) -> std::io::Result<std::fs::File> {
     use std::os::fd::FromRawFd;
-    use std::os::raw::{c_char, c_int};
 
-    unsafe extern "C" {
-        fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
-    }
-
-    const O_RDONLY: c_int = 0;
-    const O_CLOEXEC: c_int = 0o2000000;
-    const O_NOFOLLOW: c_int = 0o400000;
-    const O_NONBLOCK: c_int = 0o4000;
     let fd = unsafe {
-        openat(
+        libc::openat(
             parent,
             name.as_ptr(),
-            O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
         )
     };
     if fd < 0 {
@@ -388,23 +395,13 @@ fn create_regular_file_at_no_follow(
     name: &std::ffi::CStr,
 ) -> std::io::Result<std::fs::File> {
     use std::os::fd::FromRawFd;
-    use std::os::raw::{c_char, c_int};
 
-    unsafe extern "C" {
-        fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
-    }
-
-    const O_WRONLY: c_int = 1;
-    const O_CREAT: c_int = 0o100;
-    const O_EXCL: c_int = 0o200;
-    const O_CLOEXEC: c_int = 0o2000000;
-    const O_NOFOLLOW: c_int = 0o400000;
     let fd = unsafe {
-        openat(
+        libc::openat(
             parent,
             name.as_ptr(),
-            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-            0o644,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0o644 as libc::c_uint,
         )
     };
     if fd < 0 {
@@ -485,11 +482,24 @@ pub(crate) fn update_recycle_entries_for_move(
     source: &str,
     target: &str,
 ) -> Result<i64> {
+    update_recycle_entries_for_move_multi(conn, artist_id, &[(source, target)])
+}
+
+fn update_recycle_entries_for_move_multi(
+    conn: &Connection,
+    artist_id: i64,
+    prefixes: &[(&str, &str)],
+) -> Result<i64> {
     if !table_has_column(conn, "recycle_entries", "original_path")?
         || !table_has_column(conn, "recycle_entries", "item_snapshot")?
     {
         return Ok(0);
     }
+    let remap_any = |path: &str| -> Option<String> {
+        prefixes
+            .iter()
+            .find_map(|(source, target)| remap_path(path, source, target))
+    };
     let rows = conn
         .prepare(
             "SELECT id, original_path, item_snapshot FROM recycle_entries
@@ -506,7 +516,7 @@ pub(crate) fn update_recycle_entries_for_move(
     let update = "UPDATE recycle_entries SET original_path=?, item_snapshot=? WHERE id=?";
     let mut changed = 0;
     for (id, original_path, snapshot_raw) in rows {
-        let Some(new_original) = remap_path(&original_path, source, target) else {
+        let Some(new_original) = remap_any(&original_path) else {
             continue;
         };
         // `original_path` and the snapshot `file_path` must remap together:
@@ -524,7 +534,7 @@ pub(crate) fn update_recycle_entries_for_move(
                 .get("file_path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("item_snapshot has no file_path"))?;
-            let new_file_path = remap_path(file_path, source, target)
+            let new_file_path = remap_any(file_path)
                 .ok_or_else(|| anyhow!("snapshot file_path does not remap under source prefix"))?;
             let mut encoded = snapshot;
             encoded["file_path"] = Value::String(new_file_path);
@@ -992,7 +1002,7 @@ fn apply_artist_move_db_updates(
                         }
                     }
                     if let Some(p) = val.get("target_dir").and_then(|v| v.as_str()) {
-                        if let Some(next) = remap_path(p, source_text, target_text) {
+                        if let Some(next) = remap_any(p) {
                             val["target_dir"] = serde_json::Value::String(next);
                             changed = true;
                         }
@@ -1036,7 +1046,7 @@ fn apply_artist_move_db_updates(
     }
     // Active recycle entries follow the move so a later restore lands in the
     // new directory instead of rebuilding the abandoned source path.
-    updated += update_recycle_entries_for_move(&transaction, artist_id, source_text, target_text)?;
+    updated += update_recycle_entries_for_move_multi(&transaction, artist_id, &prefixes)?;
     if table_has_column(&transaction, "folder_rename_plans", "artist_id")? {
         transaction.execute(
             "UPDATE folder_rename_plans
@@ -1049,6 +1059,7 @@ fn apply_artist_move_db_updates(
         )?;
     }
     transaction.commit()?;
+    crate::artists::invalidate_artists_cache();
     Ok(updated)
 }
 
@@ -1185,7 +1196,10 @@ pub fn execute_artist_folder_move(
     let updated = match result {
         Ok(updated) => updated,
         Err(error) => {
-            clear_pending_move_intent();
+            // Keep `pending-artist-move.json` on disk until filesystem rollback
+            // succeeds: if rollback fails or the process dies mid-rollback,
+            // startup `reconcile_pending_artist_move` still needs the intent to
+            // recover instead of leaving disk at `target` and DB at `source`.
             // Roll back only through no-replace renames: a concurrently
             // recreated source must never be clobbered; if safe rollback is
             // impossible, report a manual-reconciliation outcome instead.
@@ -1251,6 +1265,7 @@ pub fn execute_artist_folder_move(
                     ));
                 }
             }
+            clear_pending_move_intent();
             return Err(error);
         }
     };

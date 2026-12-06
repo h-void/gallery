@@ -21,12 +21,11 @@ use std::collections::HashSet;
 use rusqlite::OptionalExtension;
 
 use crate::fs_util::safe_canonicalize;
-use crate::image_preview::{clamp_max_edge, image_preview_bytes};
+use crate::image_preview::clamp_max_edge;
 #[cfg(not(target_os = "linux"))]
 use crate::media_roots::path_under_authorized_roots;
-use crate::media_roots::MediaRoots;
+use crate::media_roots::{is_persistent_data_path, MediaRoots};
 use crate::media_type::media_type_for_file;
-use crate::recycle::{capture_item_snapshot, ensure_recycle_schema};
 
 const TEXT_PREVIEW_MAX_BYTES: u64 = 512 * 1024;
 const TRANSCODE_MARKER_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
@@ -170,15 +169,32 @@ fn real_media_roots(roots: &MediaRoots) -> Vec<String> {
     roots.allowed_roots()
 }
 
-fn is_under_allowed_root(path: &Path, allowed: &[String]) -> bool {
-    let Ok(canon) = safe_canonicalize(path) else {
-        // If file does not exist yet, check logical path only.
-        let logical = normalize_slashes(&path.to_string_lossy());
-        return allowed.iter().any(|root| {
-            let root = root.trim_end_matches(['/', '\\']);
-            logical == root || logical.starts_with(&format!("{root}/"))
-        });
-    };
+fn cached_canonical_root(root: &str) -> Option<PathBuf> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    const TTL: std::time::Duration = std::time::Duration::from_secs(15);
+    static CACHE: OnceLock<Mutex<HashMap<String, (PathBuf, Instant)>>> = OnceLock::new();
+    let mutex = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(16)));
+    if let Ok(guard) = mutex.lock() {
+        if let Some((canon, at)) = guard.get(root) {
+            if at.elapsed() < TTL {
+                return Some(canon.clone());
+            }
+        }
+    }
+    let canon = safe_canonicalize(Path::new(root)).ok()?;
+    if let Ok(mut guard) = mutex.lock() {
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert(root.to_string(), (canon.clone(), Instant::now()));
+    }
+    Some(canon)
+}
+
+fn is_canonical_under_allowed_root(canon: &Path, allowed: &[String]) -> bool {
     let logical = normalize_slashes(&canon.to_string_lossy());
     // A canonical Windows path carries the `\\?\` verbatim prefix. Roots that
     // answer the final-path query are canonicalized the same way and compare with
@@ -187,8 +203,7 @@ fn is_under_allowed_root(path: &Path, allowed: &[String]) -> bool {
     // configured in plain form, so that case compares without it.
     let logical_plain = logical.strip_prefix("//?/").unwrap_or(&logical);
     allowed.iter().any(|root| {
-        let root_path = PathBuf::from(root);
-        if let Ok(root_canon) = safe_canonicalize(&root_path) {
+        if let Some(root_canon) = cached_canonical_root(root) {
             let root_s = normalize_slashes(&root_canon.to_string_lossy());
             logical == root_s
                 || logical.starts_with(&format!("{root_s}/"))
@@ -211,18 +226,24 @@ pub fn resolve_allowed_path(path: &str, roots: &MediaRoots) -> Result<PathBuf> {
     }
     let allowed = real_media_roots(roots);
 
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(2);
     // Map virtual roots to real paths via MediaRoots (single env parse at startup).
     if let Ok(mapped) = roots.map_to_real(&cleaned) {
         candidates.push(mapped);
     }
-    candidates.push(PathBuf::from(&cleaned));
+    let fallback = PathBuf::from(&cleaned);
+    if candidates.first() != Some(&fallback) {
+        candidates.push(fallback);
+    }
 
     for cand in candidates {
         let Ok(canonical) = safe_canonicalize(&cand) else {
             continue;
         };
-        if is_under_allowed_root(&canonical, &allowed) && canonical.is_file() {
+        if is_persistent_data_path(&canonical) {
+            continue;
+        }
+        if is_canonical_under_allowed_root(&canonical, &allowed) && canonical.is_file() {
             // Callers must use this verified path rather than resolving the
             // user-supplied path a second time after the allowlist check.
             return Ok(canonical);
@@ -394,6 +415,15 @@ fn if_range_allows(value: &str, etag: &str, modified: Option<SystemTime>) -> boo
 /// One constructor decides `200` / `206` / `304` for every media route, and the
 /// validator it emits and the range it answers both come from the same handle,
 /// so a response cannot describe one version of a file while streaming another.
+/// Stream media in 64-128 KiB chunks (clamped to the transfer length) instead
+/// of `ReaderStream`'s 4 KiB default, cutting blocking-pool read hops by 16-32x
+/// on video and large-image transfers.
+fn stream_chunk_capacity(total_bytes: u64) -> usize {
+    const MIN_CHUNK: u64 = 4 * 1024;
+    const MAX_CHUNK: u64 = 128 * 1024;
+    total_bytes.clamp(MIN_CHUNK, MAX_CHUNK) as usize
+}
+
 async fn file_response(
     opened: OpenedMedia,
     mime: &str,
@@ -459,7 +489,10 @@ async fn file_response(
                         builder.header(header::CONTENT_DISPOSITION, attachment_disposition(name));
                 }
                 return builder
-                    .body(Body::from_stream(ReaderStream::new(file.take(take))))
+                    .body(Body::from_stream(ReaderStream::with_capacity(
+                        file.take(take),
+                        stream_chunk_capacity(take),
+                    )))
                     .map_err(internal);
             }
             ParsedRange::Unsatisfiable => {
@@ -492,7 +525,10 @@ async fn file_response(
         builder = builder.header(header::CONTENT_DISPOSITION, attachment_disposition(name));
     }
     builder
-        .body(Body::from_stream(ReaderStream::new(file)))
+        .body(Body::from_stream(ReaderStream::with_capacity(
+            file,
+            stream_chunk_capacity(len),
+        )))
         .map_err(internal)
 }
 

@@ -5,7 +5,7 @@
 import { API, scheduleFolderRenamesRefresh } from '../api.js';
 import { state, nextRequestSeq, isCurrentRequestSeq, isActionBusy, setActionBusy } from '../store.js';
 import {
-  $, $$, escHtml, buttonIcon, searchableTextMatches, UI_FIELD_SEPARATOR, compareNameParts, compareCharacterNames,
+  $, $$, escHtml, buttonIcon, formatSize, searchableTextMatches, UI_FIELD_SEPARATOR, compareNameParts, compareCharacterNames,
 } from '../utils.js';
 import { toast, logUiAction, collectUiLogContext, collectSelectionLayoutLogContext } from '../logging.js';
 import { t } from '../i18n.js';
@@ -13,8 +13,8 @@ import {
   isTaggableItem, captureGridScrollAnchor, restoreGridScrollAnchor, renderGrid, syncSelectedCards,
 } from './grid.js';
 import { loadItems, loadItemsPreservingDepth, isCurrentFolderScopeActive } from './sidebar.js';
-import { deleteMediaItem } from './lightbox.js';
-import { isBatchExtractableArchiveItem } from './archive_modal.js';
+import { deleteMediaItem, applyLocalMediaDeletion } from './lightbox.js';
+import { isBatchExtractableArchiveItem, showExtractionProgress, hideExtractionProgress } from './archive_modal.js';
 
 const CHARACTER_SUGGESTION_SELECTED_LIMIT = 3;
 const CHARACTER_SUGGESTION_DELAY_MS = 120;
@@ -31,16 +31,35 @@ let editGlobalTagSearchToken = 0;
 let editItemsIndexRef = null;
 let editItemsIndexLen = -1;
 let editTaggableIdSet = new Set();
+let editTaggableItems = [];
+let editTaggableIndexById = new Map();
 let editItemsById = new Map();
 
 function ensureEditItemsIndex() {
   const items = state.allItems || [];
-  if (items === editItemsIndexRef && items.length === editItemsIndexLen) {
-    return;
+  if (items === editItemsIndexRef) {
+    if (items.length === editItemsIndexLen) return;
+    if (items.length > editItemsIndexLen) {
+      for (let i = editItemsIndexLen; i < items.length; i += 1) {
+        const item = items[i];
+        if (!item || item.id == null) continue;
+        const id = Number(item.id);
+        editItemsById.set(id, item);
+        if (isTaggableItem(item)) {
+          editTaggableIdSet.add(id);
+          editTaggableIndexById.set(id, editTaggableItems.length);
+          editTaggableItems.push(item);
+        }
+      }
+      editItemsIndexLen = items.length;
+      return;
+    }
   }
   editItemsIndexRef = items;
   editItemsIndexLen = items.length;
   editTaggableIdSet = new Set();
+  editTaggableItems = [];
+  editTaggableIndexById = new Map();
   editItemsById = new Map();
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
@@ -49,6 +68,8 @@ function ensureEditItemsIndex() {
     editItemsById.set(id, item);
     if (isTaggableItem(item)) {
       editTaggableIdSet.add(id);
+      editTaggableIndexById.set(id, editTaggableItems.length);
+      editTaggableItems.push(item);
     }
   }
 }
@@ -66,6 +87,8 @@ function selectionSetsEqual(a, b) {
   return true;
 }
 
+let lastSelectionLayoutSnapshot = null;
+
 export function applySelectionChange(ids, options = {}) {
   // A marquee drag never scrolls the grid and selection classes never reflow
   // cards, so the per-frame anchor capture — a getBoundingClientRect walk over
@@ -82,20 +105,39 @@ export function applySelectionChange(ids, options = {}) {
     : captureGridScrollAnchor();
   const restoreSeq = nextRequestSeq('selectionRestoreSeq');
   if (nextIds.size === 0) state.lastSelectedItemId = null;
+  const prevSelectedIds = state.selectedIds;
+  let changedIds = null;
   if (changed) {
+    changedIds = [];
+    for (const id of prevSelectedIds) {
+      if (!nextIds.has(id)) changedIds.push(id);
+    }
+    for (const id of nextIds) {
+      if (!prevSelectedIds.has(id)) changedIds.push(id);
+    }
     state.selectedIds = nextIds;
     resetCharacterTagSuggestions();
     resetEditDeleteSelectedButton();
   }
   updateEditBar();
-  syncSelectedCards();
-  restoreGridScrollAnchor(gridScrollAnchor);
-  requestAnimationFrame(() => {
-    if (!isCurrentRequestSeq('selectionRestoreSeq', restoreSeq)) return;
-    restoreGridScrollAnchor(gridScrollAnchor);
-  });
+  if (changed && changedIds) syncSelectedCards($('#grid'), null, changedIds);
+  else syncSelectedCards();
+  const restoreResult = restoreGridScrollAnchor(gridScrollAnchor);
+  lastSelectionLayoutSnapshot = gridScrollAnchor
+    ? {
+      first_visible_id: restoreResult?.first_visible_id ?? (gridScrollAnchor.id != null ? Number(gridScrollAnchor.id) : null),
+      edit_bar_height: restoreResult?.edit_bar_height ?? gridScrollAnchor.edit_bar_height,
+    }
+    : null;
+  if (gridScrollAnchor) {
+    requestAnimationFrame(() => {
+      if (!isCurrentRequestSeq('selectionRestoreSeq', restoreSeq)) return;
+      restoreGridScrollAnchor(gridScrollAnchor);
+    });
+  }
   if (options.log !== false && (changed || options.forceLog)) {
     logUiAction(options.event || 'selection_change', collectSelectionLayoutLogContext({
+      ...(lastSelectionLayoutSnapshot || {}),
       reason: options.reason || 'selection',
       selected_count: state.selectedIds.size,
       boxed_count: options.boxed_count ?? null,
@@ -112,14 +154,18 @@ export function toggleSelect(id, options = {}) {
   const numId = Number(id);
   const nextIds = new Set(state.selectedIds);
   if (options.shift && state.lastSelectedItemId != null) {
-    const taggable = (state.allItems || []).filter(isTaggableItem);
-    const prevIdx = taggable.findIndex(item => Number(item.id) === Number(state.lastSelectedItemId));
-    const currIdx = taggable.findIndex(item => Number(item.id) === numId);
+    ensureEditItemsIndex();
+    const prevIdx = editTaggableIndexById.has(Number(state.lastSelectedItemId))
+      ? editTaggableIndexById.get(Number(state.lastSelectedItemId))
+      : -1;
+    const currIdx = editTaggableIndexById.has(numId)
+      ? editTaggableIndexById.get(numId)
+      : -1;
     if (prevIdx !== -1 && currIdx !== -1) {
       const start = Math.min(prevIdx, currIdx);
       const end = Math.max(prevIdx, currIdx);
       for (let i = start; i <= end; i += 1) {
-        nextIds.add(Number(taggable[i].id));
+        nextIds.add(Number(editTaggableItems[i].id));
       }
     } else if (state.selectedIds.has(id)) {
       nextIds.delete(id);
@@ -138,6 +184,7 @@ export function toggleSelect(id, options = {}) {
     log: false,
   });
   logUiAction('item_select', collectSelectionLayoutLogContext({
+    ...(lastSelectionLayoutSnapshot || {}),
     reason: options.reason || 'toggle',
     id,
     selected: state.selectedIds.has(id),
@@ -157,6 +204,7 @@ export function selectOnly(id, options = {}) {
   });
   if (Number.isFinite(numId)) state.lastSelectedItemId = numId;
   logUiAction('item_select', collectSelectionLayoutLogContext({
+    ...(lastSelectionLayoutSnapshot || {}),
     reason: options.reason || 'click',
     id,
     selected: state.selectedIds.has(id),
@@ -165,6 +213,7 @@ export function selectOnly(id, options = {}) {
 }
 
 function selectedMediaItemsForDelete() {
+  if (!state.selectedIds || state.selectedIds.size === 0) return [];
   const ids = new Set([...state.selectedIds].map(Number));
   return (state.allItems || []).filter(item => ids.has(Number(item.id)) && item.file_path);
 }
@@ -175,13 +224,14 @@ function resetEditDeleteSelectedButton(btn = $('#editDeleteSelectedBtn')) {
   // 只会让下一次点击被 isActionBusy 静默吞掉。忙碌中保持忙碌，由 finally
   // 在 setActionBusy(..., false) 之后复位。
   if (isActionBusy('edit-delete-selected')) return;
-  btn.disabled = false;
+  btn.disabled = Boolean(state.readOnlyMode);
   btn.classList.remove('deleting');
   btn.textContent = '删除所选';
   btn.title = '';
 }
 
 export async function deleteSelectedMediaItems() {
+  if (state.readOnlyMode) return;
   const btn = $('#editDeleteSelectedBtn');
   if (isActionBusy('edit-delete-selected')) return;
   const ids = [...state.selectedIds];
@@ -196,12 +246,16 @@ export async function deleteSelectedMediaItems() {
   if (btn) {
     btn.disabled = true;
     btn.classList.add('deleting');
-    btn.textContent = '删除中';
+    btn.textContent = items.length > 1
+      ? t('删除中 ({done}/{total})', {done: 0, total: items.length})
+      : '删除中';
   }
   const deletedItemIds = [];
   const failedItemIds = [];
+  const DELETE_BATCH_LIMIT = 500;
   try {
-    for (const item of items) {
+    if (items.length === 1) {
+      const item = items[0];
       const itemId = Number(item.id);
       const ok = await deleteMediaItem({
         filePath: item.file_path,
@@ -215,6 +269,39 @@ export async function deleteSelectedMediaItems() {
         deletedItemIds.push(itemId);
       } else {
         failedItemIds.push(itemId);
+      }
+    } else {
+      for (let offset = 0; offset < items.length; offset += DELETE_BATCH_LIMIT) {
+        const chunk = items.slice(offset, offset + DELETE_BATCH_LIMIT);
+        const chunkIds = chunk.map(item => Number(item.id));
+        try {
+          const res = await API.postJson('/api/file/delete-batch', {item_ids: chunkIds}, {timeoutMs: 120000});
+          const failedSet = new Set(
+            Array.isArray(res?.failed)
+              ? res.failed.map(entry => Number(entry?.item_id)).filter(Number.isFinite)
+              : []
+          );
+          const deletedSet = Array.isArray(res?.deleted_item_ids)
+            ? new Set(res.deleted_item_ids.map(Number).filter(Number.isFinite))
+            : null;
+          for (const itemId of chunkIds) {
+            const ok = deletedSet ? deletedSet.has(itemId) : !failedSet.has(itemId);
+            if (ok) {
+              applyLocalMediaDeletion(itemId);
+              deletedItemIds.push(itemId);
+            } else {
+              failedItemIds.push(itemId);
+            }
+          }
+        } catch (_) {
+          chunkIds.forEach(itemId => failedItemIds.push(itemId));
+        }
+        if (btn) {
+          btn.textContent = t('删除中 ({done}/{total})', {
+            done: deletedItemIds.length + failedItemIds.length,
+            total: items.length,
+          });
+        }
       }
     }
     if (deletedItemIds.length) {
@@ -290,6 +377,33 @@ export function syncEditModeButton() {
   btn.classList.toggle('active', on);
 }
 
+function syncEditBarReadOnlyState() {
+  const readOnly = Boolean(state.readOnlyMode);
+  const writeSelectors = [
+    '#editApplyBtn',
+    '#editDeleteRoleBtn',
+    '#editArchiveFolderBtn',
+    '#editExtractArchivesBtn',
+    '#editBundleItemsBtn',
+    '#editTagSearch',
+    '#editDatePrecision',
+    '#editDateMonth',
+    '#editDateDay',
+  ];
+  for (const selector of writeSelectors) {
+    const el = $(selector);
+    if (el) el.disabled = readOnly;
+  }
+  const compressSourcesBtn = $('#editCompressSourcesBtn');
+  if (compressSourcesBtn) {
+    compressSourcesBtn.disabled = readOnly || isActionBusy('compress-cold-storage', '');
+  }
+  const deleteSelectedBtn = $('#editDeleteSelectedBtn');
+  if (deleteSelectedBtn) {
+    deleteSelectedBtn.disabled = readOnly || isActionBusy('edit-delete-selected');
+  }
+}
+
 export function updateEditBar() {
   syncEditModeButton();
   // Several browse paths clear state.selectedIds directly (search, filters,
@@ -352,6 +466,24 @@ export function updateEditBar() {
         extractArchivesBtn.hidden = true;
       }
     }
+    const compressSourcesBtn = $('#editCompressSourcesBtn');
+    if (compressSourcesBtn) {
+      let selectedSourceCount = 0;
+      if (selectionActive) {
+        ensureEditItemsIndex();
+        state.selectedIds.forEach(id => {
+          const item = editItemsById.get(Number(id));
+          if (item && isCompressibleRawSourceItem(item)) selectedSourceCount += 1;
+        });
+      }
+      if (selectedSourceCount > 0) {
+        compressSourcesBtn.hidden = false;
+        compressSourcesBtn.disabled = Boolean(state.readOnlyMode) || isActionBusy('compress-cold-storage', '');
+        compressSourcesBtn.textContent = t('压缩源文件 ({count})', {count: selectedSourceCount});
+      } else {
+        compressSourcesBtn.hidden = true;
+      }
+    }
   } else {
     bar.classList.remove('visible');
     bar.classList.remove('is-empty-selection');
@@ -362,9 +494,11 @@ export function updateEditBar() {
     if (bundleBtn) bundleBtn.hidden = true;
     const extractArchivesBtn = $('#editExtractArchivesBtn');
     if (extractArchivesBtn) extractArchivesBtn.hidden = true;
+    const compressSourcesBtn = $('#editCompressSourcesBtn');
+    if (compressSourcesBtn) compressSourcesBtn.hidden = true;
   }
   if (!selectionActive) resetEditDeleteSelectedButton();
-  renderEditTagPicker();
+  syncEditBarReadOnlyState();
   renderCharacterTagSuggestions();
   renderEditDateControl();
   ensureEditTagContext();
@@ -401,6 +535,7 @@ export function syncEditDatePrecisionInputs() {
 }
 
 export function renderEditDateControl() {
+  syncEditBarReadOnlyState();
   const picker = $('#editDatePicker');
   if (!picker) return;
   picker.classList.toggle('visible', state.selectedIds.size > 0);
@@ -445,6 +580,7 @@ export function editDateEnteredValue() {
 }
 
 export async function applyItemDateBatch(manualDate) {
+  if (state.readOnlyMode) return;
   if (isActionBusy('edit-date-batch')) return;
   const ids = [...state.selectedIds].map(Number).filter(id => id > 0);
   if (ids.length === 0) {
@@ -456,6 +592,12 @@ export async function applyItemDateBatch(manualDate) {
     toast('无法确定当前画师', 'error');
     return;
   }
+  const refreshArtistId = state.currentArtist ? Number(state.currentArtist.id) : null;
+  const artistLoadSeq = Number(state.artistLoadSeq || 0);
+  const isSameBrowseContext = () =>
+    state.mode !== 'moves'
+    && isCurrentRequestSeq('artistLoadSeq', artistLoadSeq)
+    && (state.currentArtist ? Number(state.currentArtist.id) : null) === refreshArtistId;
   setActionBusy('edit-date-batch', '', true);
   const gridScrollAnchor = captureGridScrollAnchor();
   try {
@@ -473,10 +615,12 @@ export async function applyItemDateBatch(manualDate) {
       plans_invalidated: result?.plans_invalidated || 0,
     });
     toast(manualDate ? t('已设置日期 {manualDate}（{updated} 项）', {manualDate, updated: result.updated}) : t('已恢复检测日期（{updated} 项）', {updated: result.updated}), 'success');
+    scheduleFolderRenamesRefresh(artistId);
+    if (!isSameBrowseContext()) return result;
     renderEditDateControl();
-    if (state.currentArtist && Number(state.currentArtist.id) === Number(artistId)) {
+    if (refreshArtistId != null && Number(refreshArtistId) === Number(artistId)) {
       API.get(`/api/artists/${artistId}/stats`).then(stats => {
-        if (state.currentArtist && Number(state.currentArtist.id) === Number(artistId) && stats) {
+        if (isSameBrowseContext() && stats) {
           state.stats = stats;
           renderSidebar();
           renderToolbar();
@@ -484,8 +628,8 @@ export async function applyItemDateBatch(manualDate) {
       }).catch(() => {});
     }
     await loadItemsPreservingDepth();
+    if (!isSameBrowseContext()) return result;
     restoreGridScrollAnchor(gridScrollAnchor);
-    scheduleFolderRenamesRefresh(artistId);
     const workbench = $('#archiveWorkbenchPanel');
     if (workbench && workbench.open) {
       loadArchiveWorkbench({keepPreview: false, autoPreview: false}).catch(() => {});
@@ -638,9 +782,50 @@ export function editAvailableTags() {
   return cachedEditAvailableTags;
 }
 
+const DEFAULT_GLOBAL_EDIT_TAG_CACHE_TTL_MS = 30000;
+let defaultGlobalEditTagCache = null;
+let editGlobalTagSearchAbortController = null;
+
+export function invalidateDefaultGlobalEditTagCache() {
+  defaultGlobalEditTagCache = null;
+}
+
+function readDefaultGlobalEditTagCache(query) {
+  if (query !== '' || !defaultGlobalEditTagCache) return null;
+  if ((Date.now() - defaultGlobalEditTagCache.fetchedAt) >= DEFAULT_GLOBAL_EDIT_TAG_CACHE_TTL_MS) {
+    defaultGlobalEditTagCache = null;
+    return null;
+  }
+  return defaultGlobalEditTagCache;
+}
+
+function writeDefaultGlobalEditTagCache(query, globalTags, characters) {
+  if (query !== '') return;
+  defaultGlobalEditTagCache = {
+    fetchedAt: Date.now(),
+    globalTags: globalTags.slice(),
+    characters: characters.slice(),
+  };
+}
+
 async function loadGlobalEditTagResults(query = '') {
   const clean = (query || '').trim();
   const token = ++editGlobalTagSearchToken;
+  if (editGlobalTagSearchAbortController) {
+    editGlobalTagSearchAbortController.abort();
+  }
+  const cached = readDefaultGlobalEditTagCache(clean);
+  if (cached) {
+    editGlobalTagSearchAbortController = null;
+    state.editGlobalTagSearchLoading = false;
+    state.editGlobalTagResults = cached.globalTags.slice();
+    state.editCharacterResults = cached.characters.slice();
+    renderEditTagPicker();
+    return;
+  }
+  editGlobalTagSearchAbortController = typeof AbortController === 'function' ? new AbortController() : null;
+  const signal = editGlobalTagSearchAbortController ? editGlobalTagSearchAbortController.signal : undefined;
+  const fetchOpts = signal ? {signal} : undefined;
 
   state.editGlobalTagSearchLoading = true;
   logUiAction('edit_tag_search', {
@@ -658,8 +843,8 @@ async function loadGlobalEditTagResults(query = '') {
     // name. Entries merge by name with tags inside editAvailableTags().
     const charParams = clean ? `?search=${encodeURIComponent(clean)}` : '';
     const [tagData, charData] = await Promise.all([
-      API.get('/api/tags/search?' + params.toString()),
-      API.get('/api/characters' + charParams).catch(() => ({characters: []})),
+      API.get('/api/tags/search?' + params.toString(), fetchOpts),
+      API.get('/api/characters' + charParams, fetchOpts).catch(() => ({characters: []})),
     ]);
     if (token !== editGlobalTagSearchToken) return;
     state.editGlobalTagResults = (tagData.tags || []).map(tag => ({...tag, global: true}));
@@ -670,6 +855,7 @@ async function loadGlobalEditTagResults(query = '') {
       virtual: true,
       character_library: true,
     }));
+    writeDefaultGlobalEditTagCache(clean, state.editGlobalTagResults, state.editCharacterResults);
   } catch (e) {
     if (token === editGlobalTagSearchToken) {
       state.editGlobalTagResults = [];
@@ -781,7 +967,7 @@ export function renderCharacterTagSuggestions() {
   if (status) status.textContent = characterSuggestionStatusText();
   if (!list) return;
   if (!suggestions.length) {
-    list.innerHTML = '';
+    list.replaceChildren();
     return;
   }
   const selectedNameKeys = selectedEditTagNameKeys();
@@ -978,19 +1164,22 @@ async function loadCharacterTagSuggestions() {
   const results = [];
   let failedCount = 0;
   try {
-    for (const item of candidates) {
-      if (!isCurrentCharacterSuggestionRequest(seq, pageKey)) return;
-      try {
-        const result = await recognizeCharacterSuggestionItem(item);
-        if (!isCurrentCharacterSuggestionRequest(seq, pageKey)) return;
+    const settled = await Promise.allSettled(
+      candidates.map(item => recognizeCharacterSuggestionItem(item))
+    );
+    if (!isCurrentCharacterSuggestionRequest(seq, pageKey)) return;
+    for (let i = 0; i < settled.length; i += 1) {
+      const entry = settled[i];
+      const item = candidates[i];
+      if (entry.status === 'fulfilled') {
+        const result = entry.value || {};
         results.push({...result, item_id: result.item_id || item.id});
-        if (result?.reason === 'no_references' || result?.reason === 'disabled') {
+        if (result.reason === 'no_references' || result.reason === 'disabled') {
           state.characterSuggestionCache.delete(characterSuggestionItemKey(item));
-          break;
         }
-      } catch (e) {
-        if (!isCurrentCharacterSuggestionRequest(seq, pageKey)) return;
+      } else {
         failedCount += 1;
+        const e = entry.reason;
         logUiAction('edit_character_suggestions_failed', {
           candidate_count: candidates.length,
           sample_total: selection.total,
@@ -1001,16 +1190,15 @@ async function loadCharacterTagSuggestions() {
           item_id: item.id,
           file_name: item.file_name || '',
           artist_id: item.artist_id || null,
-          error: e.message || String(e),
+          error: e?.message || String(e),
           ...(results.length ? characterSuggestionRuntimeSummary(results) : characterSuggestionErrorSummary(e)),
         });
-        if (!results.length) {
-          state.characterSuggestionStatus = 'unavailable';
-          state.characterSuggestionMessage = '识别不可用';
-          return;
-        }
-        break;
       }
+    }
+    if (!results.length && failedCount > 0) {
+      state.characterSuggestionStatus = 'unavailable';
+      state.characterSuggestionMessage = '识别不可用';
+      return;
     }
     if (!isCurrentCharacterSuggestionRequest(seq, pageKey)) return;
     state.characterTagSuggestions = aggregateCharacterTagSuggestions(results);
@@ -1083,12 +1271,7 @@ export async function ensureEditTagContext() {
     renderEditTagPicker();
     return;
   }
-  if (
-    state.currentArtist &&
-    artistIds.length === 1 &&
-    artistIds[0] === Number(state.currentArtist.id) &&
-    state.editContextKey === contextKey
-  ) {
+  if (contextKey && state.editContextKey === contextKey) {
     // A zero-tag artist caches an empty list too: without this early return
     // every updateEditBar (each pointermove during drag-select) would re-hit
     // /api/tags.
@@ -1105,6 +1288,7 @@ export async function ensureEditTagContext() {
   // Reuse one in-flight load per context key instead of firing duplicate
   // concurrent requests.
   if (editTagContextInFlight && editTagContextInFlight.contextKey === contextKey) {
+    renderEditTagPicker();
     await editTagContextInFlight.promise;
     return;
   }
@@ -1297,6 +1481,10 @@ export function cancelGlobalEditTagSearch() {
   // query owns the results immediately, even before its request starts.
   editGlobalTagSearchToken++;
   state.editGlobalTagSearchLoading = false;
+  if (editGlobalTagSearchAbortController) {
+    editGlobalTagSearchAbortController.abort();
+    editGlobalTagSearchAbortController = null;
+  }
   if (editGlobalTagSearchTimer) {
     clearTimeout(editGlobalTagSearchTimer);
     editGlobalTagSearchTimer = null;
@@ -1479,6 +1667,7 @@ function addVirtualEditTag(tagName) {
 }
 
 async function createOrSelectEditTag(name = '') {
+  if (state.readOnlyMode) return null;
   const tagName = (name || state.editTagQuery || $('#editTagSearch')?.value || '').trim();
   if (!tagName) {
     toast('请输入角色名', 'error');
@@ -1500,9 +1689,11 @@ async function createOrSelectEditTag(name = '') {
   const artistChanged = () => Number(state.artistLoadSeq || 0) !== artistLoadSeqAtStart;
   try {
     const created = await API.post(`/api/tags?artist_id=${artistId}&name=${encodeURIComponent(tagName)}`);
+    invalidateDefaultGlobalEditTagCache();
     if (artistChanged()) return null;
     const refreshedTags = await API.get(`/api/tags?artist_id=${artistId}`);
-    if (!artistChanged()) state.tags = refreshedTags;
+    if (artistChanged()) return null;
+    state.tags = refreshedTags;
     if (created && created.id) selectEditTag(Number(created.id), created.name || tagName);
     setSelectedEditTagName(tagName, true);
     clearEditTagQuery();
@@ -1518,8 +1709,8 @@ async function createOrSelectEditTag(name = '') {
   }
 }
 
-export async function selectOrCreateEditTagQuery() {
-  const tagName = (state.editTagQuery || $('#editTagSearch')?.value || '').trim();
+export async function selectOrCreateEditTagQuery(query = '') {
+  const tagName = (String(query || '').trim() || state.editTagQuery || $('#editTagSearch')?.value || '').trim();
   if (!tagName) return null;
   return createOrSelectEditTag(tagName);
 }
@@ -1576,12 +1767,16 @@ export function characterSuggestionCoverageWarning(itemIds, tagNames) {
 }
 
 export async function classifyItems(ids, tagIds, mode='add') {
+  if (state.readOnlyMode) return;
   if (!ids.length) return;
   if (isActionBusy('edit-classify-items')) return;
   setActionBusy('edit-classify-items', '', true);
   const artistId = currentEditArtistId();
   const refreshArtistId = state.currentArtist ? state.currentArtist.id : null;
   const artistLoadSeq = Number(state.artistLoadSeq || 0);
+  const isSameArtistContext = () =>
+    (state.currentArtist ? state.currentArtist.id : null) === refreshArtistId
+    && isCurrentRequestSeq('artistLoadSeq', artistLoadSeq);
   const tagNames = selectedEditTagNames(tagIds);
   if (!tagNames.length && !tagIds.length) {
     setActionBusy('edit-classify-items', '', false);
@@ -1595,6 +1790,7 @@ export async function classifyItems(ids, tagIds, mode='add') {
     } else if (artistId) {
       result = await API.put(`/api/items/tags?artist_id=${artistId}&item_ids=${ids.join(',')}&tag_ids=${tagIds.join(',')}&mode=${mode}`);
     }
+    invalidateDefaultGlobalEditTagCache();
     logUiAction('edit_apply_result', {
       target: 'items',
       mode,
@@ -1609,39 +1805,45 @@ export async function classifyItems(ids, tagIds, mode='add') {
       changed_count: result?.changed_count || 0,
       changed_item_ids: result?.changed_item_ids || [],
     });
-    clearSelectedEditTags();
-    applySelectionChange([], {reason: 'classify_items_cleared', schedule: false});
-    // Tag state changed on these items: recognition cached against the old
-    // state would re-surface names that were just applied.
-    resetCharacterTagSuggestions({clearCache: true});
     const changedCount = Number(result?.changed_count ?? result?.updated ?? 0);
     if (changedCount > 0) {
       toast('角色已更新', 'success');
     } else {
       toast('角色未变化', 'warn');
     }
+    if (refreshArtistId && changedCount > 0) {
+      scheduleFolderRenamesRefresh(refreshArtistId);
+    }
+
+    // A concurrent artist switch or view refresh owns newer state now; a late
+    // response here must not clear the new artist's selection, tags, or grid.
+    if (!isSameArtistContext()) {
+      state.characterSuggestionCache?.clear?.();
+      return;
+    }
+
+    clearSelectedEditTags();
+    applySelectionChange([], {reason: 'classify_items_cleared', schedule: false});
+    // Tag state changed on these items: recognition cached against the old
+    // state would re-surface names that were just applied.
+    resetCharacterTagSuggestions({clearCache: true});
 
     if (refreshArtistId) {
-      if (changedCount > 0) {
-        scheduleFolderRenamesRefresh(refreshArtistId);
-      }
       const [stats, tags] = await Promise.all([
         API.get(`/api/artists/${refreshArtistId}/stats`),
         API.get(`/api/tags?artist_id=${refreshArtistId}`),
       ]);
-      // A concurrent artist switch or view refresh owns newer state now; a
-      // late response here must not overwrite it with the old artist's data.
-      if (state.currentArtist && state.currentArtist.id === refreshArtistId
-          && isCurrentRequestSeq('artistLoadSeq', artistLoadSeq)) {
-        state.stats = stats;
-        state.tags = tags;
-        renderSidebar();
-      }
+      if (!isSameArtistContext()) return;
+      state.stats = stats;
+      state.tags = tags;
+      renderSidebar();
     } else {
       await ensureEditTagContext();
+      if (!isSameArtistContext()) return;
     }
     renderEditTagPicker();
     await loadItemsPreservingDepth();
+    if (!isSameArtistContext()) return;
     const restoreResult = restoreGridScrollAnchor(gridScrollAnchor);
     const workbench = $('#archiveWorkbenchPanel');
     if (workbench && workbench.open) {
@@ -1678,11 +1880,16 @@ export async function classifyItems(ids, tagIds, mode='add') {
 }
 
 export async function classifyFolder(folder, tagIds, mode='add', explicitTagNames = null) {
+  if (state.readOnlyMode) return;
   if (!state.currentArtist || !folder) return;
   if (isActionBusy('edit-classify-folder', folder)) return;
   setActionBusy('edit-classify-folder', folder, true);
   const refreshArtistId = state.currentArtist.id;
   const artistLoadSeq = Number(state.artistLoadSeq || 0);
+  const isSameArtistContext = () =>
+    state.mode !== 'moves'
+    && state.currentArtist && Number(state.currentArtist.id) === Number(refreshArtistId)
+    && isCurrentRequestSeq('artistLoadSeq', artistLoadSeq);
   const tagNames = selectedEditTagNames(tagIds);
   if (explicitTagNames && explicitTagNames.length) {
     tagNames.splice(0, tagNames.length, ...explicitTagNames);
@@ -1696,14 +1903,15 @@ export async function classifyFolder(folder, tagIds, mode='add', explicitTagName
     let result = null;
     if (tagNames.length) {
       result = await API.putJson('/api/folders/tags-by-name', {
-        artist_id: state.currentArtist.id,
+        artist_id: refreshArtistId,
         folder,
         tag_names: tagNames,
         mode,
       }, {timeoutMs: 60000});
     } else {
-      result = await API.put(`/api/folders/tags?artist_id=${state.currentArtist.id}&folder=${encodeURIComponent(folder)}&tag_ids=${tagIds.join(',')}&mode=${mode}`);
+      result = await API.put(`/api/folders/tags?artist_id=${refreshArtistId}&folder=${encodeURIComponent(folder)}&tag_ids=${tagIds.join(',')}&mode=${mode}`);
     }
+    invalidateDefaultGlobalEditTagCache();
     logUiAction('edit_apply_result', {
       target: 'folder',
       mode,
@@ -1712,9 +1920,6 @@ export async function classifyFolder(folder, tagIds, mode='add', explicitTagName
       tag_ids: tagIds,
       tag_names: result?.tag_names || tagNames,
     });
-    clearSelectedEditTags();
-    resetCharacterTagSuggestions({clearCache: true});
-    updateEditBar();
     const folderChanged = Number(result?.updated ?? 0);
     if (folderChanged > 0) {
       toast(t('文件夹角色已更新：{count} 张', {count: result.updated}), 'success');
@@ -1726,6 +1931,17 @@ export async function classifyFolder(folder, tagIds, mode='add', explicitTagName
       scheduleFolderRenamesRefresh(refreshArtistId);
     }
 
+    // A concurrent artist switch or mode switch owns newer state now; a late
+    // response here must not clear the new artist's selected edit tags or grid.
+    if (!isSameArtistContext()) {
+      state.characterSuggestionCache?.clear?.();
+      return;
+    }
+
+    clearSelectedEditTags();
+    resetCharacterTagSuggestions({clearCache: true});
+    updateEditBar();
+
     const [stats, tags, folders] = await Promise.all([
       API.get(`/api/artists/${refreshArtistId}/stats`),
       API.get(`/api/tags?artist_id=${refreshArtistId}`),
@@ -1733,8 +1949,7 @@ export async function classifyFolder(folder, tagIds, mode='add', explicitTagName
     ]);
     // Skip stale overwrites when the artist changed or a newer load started
     // while these refetches were in flight.
-    if (state.currentArtist && state.currentArtist.id === refreshArtistId
-        && isCurrentRequestSeq('artistLoadSeq', artistLoadSeq)) {
+    if (isSameArtistContext()) {
       state.stats = stats;
       state.tags = tags;
       state.folders = folders;
@@ -1742,6 +1957,7 @@ export async function classifyFolder(folder, tagIds, mode='add', explicitTagName
       renderSidebar();
       renderFolderTree();
       await loadItemsPreservingDepth();
+      if (!isSameArtistContext()) return;
       const restoreResult = restoreGridScrollAnchor(gridScrollAnchor);
       const workbench = $('#archiveWorkbenchPanel');
       if (workbench && workbench.open) {
@@ -1809,6 +2025,7 @@ function archivePlanNotReadyMessage(plan) {
 }
 
 export async function archiveCurrentFolder() {
+  if (state.readOnlyMode) return;
   const folder = state.activeFolder;
   const artist = state.currentArtist;
   const artistIdAtStart = artist ? Number(artist.id) : null;
@@ -1888,6 +2105,7 @@ export async function archiveCurrentFolder() {
 }
 
 export async function removeSelectedTagsFromItems() {
+  if (state.readOnlyMode) return;
   if (isActionBusy('edit-remove-tags')) return;
   const ids = [...state.selectedIds];
   const tagIds = selectedEditTagIds();
@@ -1973,6 +2191,7 @@ export function closeItemMoveFolderDialog() {
 }
 
 export function openItemMoveFolderDialog() {
+  if (state.readOnlyMode) return;
   const dialog = $('#itemMoveFolderDialog');
   if (!dialog || typeof dialog.showModal !== 'function') return;
   if (state.selectedIds.size === 0 || !state.currentArtist) return;
@@ -1990,9 +2209,72 @@ export function setItemMoveFolderFilter(query) {
   renderItemMoveFolderDialog();
 }
 
+let moveFolderFlatCache = {source: null, list: []};
+
+function flatMoveFolders(root) {
+  if (moveFolderFlatCache.source === root) return moveFolderFlatCache.list;
+  const allFolders = [];
+  function collect(node, level = 0) {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return;
+    if (node.path) {
+      allFolders.push({
+        path: node.path,
+        pathLower: node.path.toLowerCase(),
+        name: node.name || node.path,
+        nameLower: (node.name || node.path).toLowerCase(),
+        item_count: node.item_count || 0,
+        level,
+      });
+    }
+    const children = Array.isArray(node.children) ? node.children : [];
+    for (let i = 0; i < children.length; i += 1) {
+      collect(children[i], node.path ? level + 1 : 0);
+    }
+  }
+  collect(root);
+  moveFolderFlatCache = {source: root, list: allFolders};
+  return allFolders;
+}
+
+function syncItemMoveFolderSelectionDom() {
+  const currentTarget = state.itemMoveFolderTarget;
+  const filter = String(state.itemMoveFolderFilter || '').trim();
+  const tree = $('#itemMoveFolderTree');
+  const recentList = $('#itemMoveRecentList');
+  if (recentList && typeof recentList.querySelectorAll === 'function') {
+    recentList.querySelectorAll('[data-item-move-folder]').forEach(el => {
+      el.classList.toggle('active', el.dataset.itemMoveFolder === currentTarget);
+    });
+  }
+  if (tree && typeof tree.querySelectorAll === 'function') {
+    tree.querySelectorAll('[data-item-move-folder]').forEach(el => {
+      el.classList.toggle('selected', el.dataset.itemMoveFolder === currentTarget);
+    });
+  }
+  const preview = $('#itemMoveTargetPreview');
+  const confirmBtn = $('#itemMoveFolderConfirmBtn');
+  if (preview) {
+    if (currentTarget) {
+      preview.textContent = t('目标文件夹：{folder}', {folder: currentTarget});
+    } else if (filter) {
+      preview.textContent = t('将创建新文件夹：{folder}', {folder: filter});
+    } else {
+      preview.textContent = t('未选择目标文件夹');
+    }
+  }
+  if (confirmBtn) {
+    confirmBtn.disabled = Boolean(state.readOnlyMode) || (!currentTarget && !filter);
+  }
+}
+
 export function selectItemMoveFolderTarget(folder) {
   state.itemMoveFolderTarget = String(folder || '').trim();
-  renderItemMoveFolderDialog();
+  const tree = $('#itemMoveFolderTree');
+  if (tree && typeof tree.querySelector === 'function' && tree.querySelector('[data-item-move-folder]')) {
+    syncItemMoveFolderSelectionDom();
+  } else {
+    renderItemMoveFolderDialog();
+  }
 }
 
 export function moveItemMoveFolderActive(step) {
@@ -2008,8 +2290,7 @@ export function moveItemMoveFolderActive(step) {
   const target = entries[nextIdx]?.dataset?.itemMoveFolder || '';
   if (target) {
     selectItemMoveFolderTarget(target);
-    const updatedEntries = Array.from(tree.querySelectorAll('[data-item-move-folder]'));
-    updatedEntries[nextIdx]?.scrollIntoView?.({block: 'nearest'});
+    entries[nextIdx]?.scrollIntoView?.({block: 'nearest'});
   }
 }
 
@@ -2028,70 +2309,57 @@ export function renderItemMoveFolderDialog() {
     if (recents.length > 0 && !filter) {
       recentBar.hidden = false;
       recentList.innerHTML = recents.map(folder => `
-        <button class="item-move-recent-pill${state.itemMoveFolderTarget === folder ? ' active' : ''}" type="button" data-i18n-skip data-item-move-folder="${escHtml(folder)}">
+        <button class="item-move-recent-pill${state.itemMoveFolderTarget === folder ? ' active' : ''}" type="button" data-i18n-skip data-i18n-skip-subtree data-item-move-folder="${escHtml(folder)}">
           ${escHtml(folder)}
         </button>
       `).join('');
     } else {
       recentBar.hidden = true;
-      recentList.innerHTML = '';
+      recentList.replaceChildren();
     }
   }
 
   // 2. Folder List / Tree
   const treeContainer = $('#itemMoveFolderTree');
   if (treeContainer) {
-    const allFolders = [];
-    function collect(node, level = 0) {
-      if (!node || typeof node !== 'object' || Array.isArray(node)) return;
-      if (node.path) {
-        allFolders.push({
-          path: node.path,
-          name: node.name || node.path,
-          item_count: node.item_count || 0,
-          level,
-        });
-      }
-      const children = Array.isArray(node.children) ? node.children : [];
-      children.forEach(c => collect(c, node.path ? level + 1 : 0));
-    }
-    collect(state.folders);
-
+    const allFolders = flatMoveFolders(state.folders);
     const filtered = filterLower
-      ? allFolders.filter(f => f.path.toLowerCase().includes(filterLower) || f.name.toLowerCase().includes(filterLower))
+      ? allFolders.filter(f => f.pathLower.includes(filterLower) || f.nameLower.includes(filterLower))
       : allFolders;
+    const folderIcon = buttonIcon('folder');
 
-    let itemsHtml = '';
-    const exactMatch = allFolders.some(f => f.path.toLowerCase() === filterLower);
+    const parts = [];
+    const exactMatch = filterLower ? allFolders.some(f => f.pathLower === filterLower) : false;
 
     if (filter && !exactMatch) {
       const isSelected = state.itemMoveFolderTarget === filter;
-      itemsHtml += `
+      parts.push(`
         <button class="artist-folder-picker-entry item-move-create-entry${isSelected ? ' selected' : ''}" type="button" data-item-move-folder="${escHtml(filter)}">
-          <span class="artist-folder-entry-icon" aria-hidden="true">${buttonIcon('folder')}</span>
+          <span class="artist-folder-entry-icon" aria-hidden="true">${folderIcon}</span>
           <span class="artist-folder-entry-name">${t('创建「{folder}」并移动', {folder: escHtml(filter)})}</span>
         </button>
-      `;
+      `);
     }
 
     if (filtered.length > 0) {
-      itemsHtml += filtered.map(folder => {
+      for (let i = 0; i < filtered.length; i += 1) {
+        const folder = filtered[i];
         const isSelected = state.itemMoveFolderTarget === folder.path;
-        return `
-          <button class="artist-folder-picker-entry${isSelected ? ' selected' : ''}" type="button" data-item-move-folder="${escHtml(folder.path)}" style="--level: ${folder.level}">
-            <span class="artist-folder-entry-icon" aria-hidden="true">${buttonIcon('folder')}</span>
+        parts.push(`
+          <button class="artist-folder-picker-entry${isSelected ? ' selected' : ''}" type="button" data-i18n-skip-subtree data-item-move-folder="${escHtml(folder.path)}" style="--level: ${folder.level}">
+            <span class="artist-folder-entry-icon" aria-hidden="true">${folderIcon}</span>
             <span class="artist-folder-entry-name" data-i18n-skip>${escHtml(folder.path)}</span>
             <span class="artist-folder-entry-count">${folder.item_count}</span>
           </button>
-        `;
-      }).join('');
+        `);
+      }
     } else if (!filter) {
-      itemsHtml = `<div class="move-empty small">${t('当前画师暂无子文件夹，可直接在上方输入新文件夹名')}</div>`;
-    } else if (!itemsHtml) {
-      itemsHtml = `<div class="move-empty small">${t('未找到匹配的文件夹')}</div>`;
+      parts.push(`<div class="move-empty small">${t('当前画师暂无子文件夹，可直接在上方输入新文件夹名')}</div>`);
+    } else if (!parts.length) {
+      parts.push(`<div class="move-empty small">${t('未找到匹配的文件夹')}</div>`);
     }
 
-    treeContainer.innerHTML = itemsHtml;
+    treeContainer.innerHTML = parts.join('');
   }
 
   // 3. Footer Preview & Confirm Button
@@ -2111,11 +2379,12 @@ export function renderItemMoveFolderDialog() {
 
   if (confirmBtn) {
     const effectiveTarget = currentTarget || filter;
-    confirmBtn.disabled = !effectiveTarget;
+    confirmBtn.disabled = Boolean(state.readOnlyMode) || !effectiveTarget;
   }
 }
 
 export async function executeBundleSelectedItems(targetFolder) {
+  if (state.readOnlyMode) return;
   const artist = state.currentArtist;
   const artistIdAtStart = artist ? Number(artist.id) : null;
   const artistLoadSeqAtStart = Number(state.artistLoadSeq || 0);
@@ -2172,6 +2441,7 @@ export async function executeBundleSelectedItems(targetFolder) {
 }
 
 export async function repeatLastBundleSelectedItems() {
+  if (state.readOnlyMode) return;
   if (state.selectedIds.size === 0 || !state.currentArtist) return;
   const recents = getRecentMoveFolders();
   if (recents.length > 0) {
@@ -2185,6 +2455,7 @@ export async function repeatLastBundleSelectedItems() {
 }
 
 export async function bundleSelectedItems(directTarget) {
+  if (state.readOnlyMode) return;
   if (typeof directTarget === 'string' && directTarget.trim()) {
     return executeBundleSelectedItems(directTarget.trim());
   }
@@ -2198,6 +2469,118 @@ export async function bundleSelectedItems(directTarget) {
   const folderName = window.prompt(t('输入目标文件夹名称（例如 2024-05 [展会]）：'));
   if (!folderName || !folderName.trim()) return;
   return executeBundleSelectedItems(folderName.trim());
+}
+
+export function isCompressibleRawSourceItem(item) {
+  if (!item || item.media_type !== 'source') return false;
+  const name = String(item.file_name || item.file_path || '').toLowerCase();
+  return name.endsWith('.psd') || name.endsWith('.psb') || name.endsWith('.clip');
+}
+
+const COLD_STORAGE_BATCH_LIMIT = 200;
+
+export async function compressSelectedSourceFiles() {
+  if (state.readOnlyMode) return null;
+  if (isActionBusy('compress-cold-storage', '')) return null;
+  ensureEditItemsIndex();
+  const sourceItems = [];
+  state.selectedIds.forEach(id => {
+    const item = editItemsById.get(Number(id));
+    if (item && isCompressibleRawSourceItem(item)) sourceItems.push(item);
+  });
+  if (!sourceItems.length) return null;
+  if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+    const ok = window.confirm(
+      t('将选中的 {count} 个源文件压缩为 .7z 并将原文件移入回收站？', {count: sourceItems.length})
+    );
+    if (!ok) return null;
+  }
+  setActionBusy('compress-cold-storage', '', true);
+  updateEditBar();
+  const total = sourceItems.length;
+  let totalCompressed = 0;
+  let totalSavedBytes = 0;
+  let totalFailed = 0;
+  const allResults = [];
+  const allErrors = [];
+  const compressedIds = new Set();
+  let processed = 0;
+  try {
+    for (let offset = 0; offset < total; offset += COLD_STORAGE_BATCH_LIMIT) {
+      const chunk = sourceItems.slice(offset, offset + COLD_STORAGE_BATCH_LIMIT);
+      const chunkIds = chunk.map(it => Number(it.id));
+      showExtractionProgress({
+        current: total <= COLD_STORAGE_BATCH_LIMIT ? 1 : processed,
+        total,
+        currentFile: chunk[0]?.file_name || '',
+        indeterminate: total <= COLD_STORAGE_BATCH_LIMIT,
+      });
+      try {
+        const res = await API.postJson(
+          '/api/sources/compress-cold-storage',
+          { item_ids: chunkIds },
+          { timeoutMs: 600000 }
+        );
+        totalCompressed += Number(res?.compressed_count || 0);
+        totalSavedBytes += Math.max(0, Number(res?.saved_bytes || 0));
+        if (Array.isArray(res?.results)) {
+          for (const row of res.results) {
+            allResults.push(row);
+            const id = Number(row?.item_id);
+            if (id) compressedIds.add(id);
+          }
+        }
+        if (Array.isArray(res?.errors)) {
+          for (const err of res.errors) {
+            if (err) allErrors.push(err);
+          }
+        }
+        const reportedFailed = Number(res?.failed_count || 0);
+        if (reportedFailed > 0) {
+          totalFailed += reportedFailed;
+        } else if (Array.isArray(res?.errors) && res.errors.length > 0) {
+          totalFailed += res.errors.length;
+        }
+      } catch (err) {
+        totalFailed += chunk.length;
+        allErrors.push(err?.message || String(err));
+      }
+      processed += chunk.length;
+      showExtractionProgress({
+        current: processed,
+        total,
+        currentFile: chunk[chunk.length - 1]?.file_name || '',
+      });
+    }
+    compressedIds.forEach(id => state.selectedIds.delete(id));
+    updateEditBar();
+    if (totalCompressed > 0 || allResults.length > 0) {
+      const { refreshCurrentView } = await import('../events.js');
+      await refreshCurrentView();
+    }
+    if (totalCompressed > 0 && allErrors.length === 0) {
+      toast(t('已压缩 {count} 个源文件，节省 {size}', {count: totalCompressed, size: formatSize(totalSavedBytes)}), 'success');
+    } else if (totalCompressed > 0 && allErrors.length > 0) {
+      toast(t('已压缩 {count} 个源文件，节省 {size}', {count: totalCompressed, size: formatSize(totalSavedBytes)}), 'warn');
+      toast(t('源文件压缩失败：{reason}', {reason: allErrors[0]}), 'error');
+    } else if (allErrors.length > 0) {
+      toast(t('源文件压缩失败：{reason}', {reason: allErrors[0]}), 'error');
+    } else {
+      toast(t('源文件压缩未完成'), 'error');
+    }
+    return {
+      ok: allErrors.length === 0 && totalFailed === 0,
+      compressed_count: totalCompressed,
+      failed_count: totalFailed,
+      saved_bytes: totalSavedBytes,
+      results: allResults,
+      errors: allErrors,
+    };
+  } finally {
+    hideExtractionProgress();
+    setActionBusy('compress-cold-storage', '', false);
+    updateEditBar();
+  }
 }
 
 // Cross-module imports closing the editbar cycles; all call sites are inside

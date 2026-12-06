@@ -68,10 +68,8 @@ pub fn log_event(level: &str, message: &str) {
     }
 }
 
-
 /// Read per call (no caching) so tests can redirect `DATA_DIR` freely.
 fn log_dir() -> Option<PathBuf> {
-
     let data_dir = std::env::var_os("DATA_DIR")?;
     let dir = PathBuf::from(data_dir).join("logs");
     (!dir.as_os_str().is_empty()).then_some(dir)

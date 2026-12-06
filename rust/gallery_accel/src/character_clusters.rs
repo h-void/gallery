@@ -79,8 +79,29 @@ pub struct ClusterResult {
 }
 
 /// Cosine similarity of two L2-normalized vectors (their dot product).
+#[inline]
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    let len = a.len().min(b.len());
+    let a = &a[..len];
+    let b = &b[..len];
+    let mut acc = [0.0f32; 8];
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        acc[0] += ac[0] * bc[0];
+        acc[1] += ac[1] * bc[1];
+        acc[2] += ac[2] * bc[2];
+        acc[3] += ac[3] * bc[3];
+        acc[4] += ac[4] * bc[4];
+        acc[5] += ac[5] * bc[5];
+        acc[6] += ac[6] * bc[6];
+        acc[7] += ac[7] * bc[7];
+    }
+    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+        sum += x * y;
+    }
+    sum
 }
 
 /// Union-find over `0..n` with path compression.
@@ -172,6 +193,46 @@ fn medoid_of_from_sim(sim_matrix: &[f32], n: usize, indices: &[usize]) -> usize 
 /// `diameter_threshold`. Returns one cluster (a `Vec` of *positions* into
 /// `reps`) per final group, singletons included. The lowest pair index wins
 /// distance ties, so the outcome is deterministic.
+#[derive(Copy, Clone)]
+struct MergeEdge {
+    dist: f32,
+    i: usize,
+    j: usize,
+    ver_i: u32,
+    ver_j: u32,
+}
+
+impl PartialEq for MergeEdge {
+    fn eq(&self, other: &Self) -> bool {
+        self.dist.to_bits() == other.dist.to_bits()
+            && self.i == other.i
+            && self.j == other.j
+            && self.ver_i == other.ver_i
+            && self.ver_j == other.ver_j
+    }
+}
+
+impl Eq for MergeEdge {}
+
+impl Ord for MergeEdge {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Min-heap order: smallest distance first, ties broken by smallest (i, j).
+        other
+            .dist
+            .total_cmp(&self.dist)
+            .then_with(|| other.i.cmp(&self.i))
+            .then_with(|| other.j.cmp(&self.j))
+            .then_with(|| self.ver_i.cmp(&other.ver_i))
+            .then_with(|| self.ver_j.cmp(&other.ver_j))
+    }
+}
+
+impl PartialOrd for MergeEdge {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 fn complete_linkage_from_sim(
     sim_matrix: &[f32],
     n: usize,
@@ -182,46 +243,74 @@ fn complete_linkage_from_sim(
     if r == 0 {
         return Vec::new();
     }
-    // Cluster-to-cluster distances start as rep-to-rep distances and grow by
-    // the max update on merges.
+    // Cluster-to-cluster distances start as rep-to-rep distances and grow
+    // monotonically under the Lance-Williams max update, so pairs above
+    // `diameter_threshold` can never become eligible after a merge.
     let mut dist = vec![f32::INFINITY; r * r];
+    let mut heap = std::collections::BinaryHeap::with_capacity(r.saturating_mul(4));
     for i in 0..r {
         let rep_i_offset = reps[i] * n;
+        let row_i = i * r;
         for j in (i + 1)..r {
             let d = 1.0 - sim_matrix[rep_i_offset + reps[j]];
-            dist[i * r + j] = d;
+            dist[row_i + j] = d;
             dist[j * r + i] = d;
+            if d <= diameter_threshold {
+                heap.push(MergeEdge {
+                    dist: d,
+                    i,
+                    j,
+                    ver_i: 0,
+                    ver_j: 0,
+                });
+            }
         }
     }
     let mut active = vec![true; r];
+    let mut active_list: Vec<usize> = (0..r).collect();
+    let mut version = vec![0u32; r];
     let mut members: Vec<Vec<usize>> = (0..r).map(|i| vec![i]).collect();
-    loop {
-        let mut best = (f32::INFINITY, usize::MAX, usize::MAX);
-        for i in 0..r {
-            if !active[i] {
-                continue;
-            }
-            let row_offset = i * r;
-            for j in (i + 1)..r {
-                if active[j] && dist[row_offset + j] < best.0 {
-                    best = (dist[row_offset + j], i, j);
-                }
-            }
+
+    while let Some(edge) = heap.pop() {
+        let (i, j) = (edge.i, edge.j);
+        if !active[i] || !active[j] || version[i] != edge.ver_i || version[j] != edge.ver_j {
+            continue;
         }
-        let (best_dist, i, j) = best;
-        if i == usize::MAX || best_dist > diameter_threshold {
+        if !edge.dist.is_finite() || edge.dist > diameter_threshold {
             break;
         }
-        for k in 0..r {
-            if active[k] && k != i && k != j {
-                let merged = dist[i * r + k].max(dist[j * r + k]);
-                dist[i * r + k] = merged;
-                dist[k * r + i] = merged;
+        active[j] = false;
+        if let Some(pos) = active_list.iter().position(|&x| x == j) {
+            active_list.swap_remove(pos);
+        }
+        version[i] += 1;
+        let ver_i = version[i];
+        let row_i = i * r;
+        let row_j = j * r;
+        for &k in &active_list {
+            if k == i {
+                continue;
+            }
+            let merged = dist[row_i + k].max(dist[row_j + k]);
+            dist[row_i + k] = merged;
+            dist[k * r + i] = merged;
+            if merged <= diameter_threshold {
+                let (lo, hi, v_lo, v_hi) = if i < k {
+                    (i, k, ver_i, version[k])
+                } else {
+                    (k, i, version[k], ver_i)
+                };
+                heap.push(MergeEdge {
+                    dist: merged,
+                    i: lo,
+                    j: hi,
+                    ver_i: v_lo,
+                    ver_j: v_hi,
+                });
             }
         }
         let drained = std::mem::take(&mut members[j]);
         members[i].extend(drained);
-        active[j] = false;
     }
     (0..r)
         .filter(|i| active[*i])
@@ -256,11 +345,19 @@ pub fn cluster_unorganized(
     }
 
     let n = vectors.len();
+    let dim = vectors.first().map_or(0, Vec::len);
+    let mut flat = Vec::with_capacity(n.saturating_mul(dim));
+    for v in vectors {
+        flat.extend_from_slice(v);
+    }
     let mut sim_matrix = vec![1.0f32; n * n];
     for i in 0..n {
+        let vi = &flat[i * dim..(i + 1) * dim];
+        let row_i = i * n;
         for j in (i + 1)..n {
-            let s = dot(&vectors[i], &vectors[j]);
-            sim_matrix[i * n + j] = s;
+            let vj = &flat[j * dim..(j + 1) * dim];
+            let s = dot(vi, vj);
+            sim_matrix[row_i + j] = s;
             sim_matrix[j * n + i] = s;
         }
     }

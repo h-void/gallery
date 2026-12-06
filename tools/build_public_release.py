@@ -34,6 +34,7 @@ ROOT_FILES = frozenset(
 TOOL_FILES = frozenset(
     (
         "tools/__init__.py",
+        "tools/_fetch_7z_binary.py",
         "tools/_fetch_ort_openvino_libs.py",
         "tools/build_fnpack.py",
         "tools/build_release.py",
@@ -261,20 +262,160 @@ def _prune_preceding_outer_doc_comments(out: list[str]) -> None:
         out.append(res)
 
 
+def _skip_balanced_brackets(text: str, open_index: int, open_ch: str, close_ch: str) -> int:
+    """Index just past the balanced ``open_ch``..``close_ch`` delimiter pair."""
+    depth = 0
+    i = open_index
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            i = _rust_string_end(text, i)
+        elif c == "r" and (m := _rust_raw_string_end(text, i)) is not None:
+            i = m
+        elif c == "'":
+            i = _rust_char_or_lifetime_end(text, i)
+        elif c == open_ch:
+            depth += 1
+            i += 1
+        elif c == close_ch:
+            depth -= 1
+            i += 1
+            if depth == 0:
+                return i
+        else:
+            i += 1
+    return n
+
+
+def _read_ident(text: str, start: int) -> tuple[str, int]:
+    k = start
+    n = len(text)
+    while k < n and (text[k].isalnum() or text[k] == "_"):
+        k += 1
+    return text[start:k], k
+
+
+_RUST_ITEM_KEYWORDS = {
+    "fn",
+    "struct",
+    "enum",
+    "trait",
+    "impl",
+    "mod",
+    "use",
+    "let",
+    "static",
+    "type",
+    "const",
+    "unsafe",
+    "async",
+    "extern",
+    "macro_rules",
+    "union",
+    "where",
+    "match",
+    "if",
+    "for",
+    "while",
+    "loop",
+    "return",
+}
+
+
+def _cfg_item_is_struct_field(text: str, start: int) -> bool:
+    """Return True for a `#[cfg(test)]` struct/initializer field (`[pub] name: Type[,]`)."""
+    n = len(text)
+    k = _skip_trivia(text, start)
+    while k < n and text.startswith("#[", k):
+        k = _skip_balanced_brackets(text, k + 1, "[", "]")
+        k = _skip_trivia(text, k)
+    ident, after = _read_ident(text, k)
+    if ident == "pub":
+        k = _skip_trivia(text, after)
+        if k < n and text[k] == "(":
+            k = _skip_balanced_brackets(text, k, "(", ")")
+            k = _skip_trivia(text, k)
+        ident, after = _read_ident(text, k)
+    if not ident or ident in _RUST_ITEM_KEYWORDS:
+        return False
+    k = _skip_trivia(text, after)
+    return k < n and text[k] == ":" and not text.startswith("::", k)
+
+
+def _cfg_item_is_semicolon_terminated(text: str, start: int) -> bool:
+    """Return True for #[cfg(test)] items that terminate with ';' even if they contain '{...}'."""
+    n = len(text)
+    k = _skip_trivia(text, start)
+    while k < n and text.startswith("#[", k):
+        k = _skip_balanced_brackets(text, k + 1, "[", "]")
+        k = _skip_trivia(text, k)
+    ident, after = _read_ident(text, k)
+    if ident == "pub":
+        k = _skip_trivia(text, after)
+        if k < n and text[k] == "(":
+            k = _skip_balanced_brackets(text, k, "(", ")")
+            k = _skip_trivia(text, k)
+        ident, after = _read_ident(text, k)
+    if ident in {"use", "let", "static", "type"}:
+        return True
+    if ident == "const":
+        nxt, _ = _read_ident(text, _skip_trivia(text, after))
+        return nxt not in {"fn", "unsafe", "extern"}
+    return False
+
+
+def _match_cfg_test_attr(text: str, start: int) -> int | None:
+    """Return index just past a `#[cfg(test)]` or `#[cfg(all(..., test, ...))]` attr, else None."""
+    if text.startswith("#[cfg(test)]", start):
+        return start + len("#[cfg(test)]")
+    if not text.startswith("#[cfg(all(", start):
+        return None
+    end = _skip_balanced_brackets(text, start + 1, "[", "]")
+    if end < start + len("#[cfg(all())]"):
+        return None
+    inner = text[start + len("#[cfg(all(") : end - 3]
+    # Split top-level comma-separated predicates inside `all(...)`.
+    depth = 0
+    part_start = 0
+    for idx, ch in enumerate(inner):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            if inner[part_start:idx].strip() == "test":
+                return end
+            part_start = idx + 1
+    if inner[part_start:].strip() == "test":
+        return end
+    return None
+
+
+def _drop_trailing_horizontal_ws(out: list[str]) -> None:
+    """Trim spaces/tabs written on the current line when removing a standalone attribute line."""
+    while out and out[-1] in (" ", "\t"):
+        out.pop()
+
+
 def strip_inline_test_modules(text: str) -> str:
-    """Remove ``#[cfg(test)]`` items (brace-balanced) from Rust source.
+    """Remove ``#[cfg(test)]`` items and un-gate ``#[cfg(not(test))]`` in Rust source.
 
     The public snapshot ships production sources only: cfg(test) code — inline
     test modules, test-only helpers, gated `use`/`static` items — references
     ``crate::test_support``, which is not published, so leaving any of it
-    behind breaks `cargo test` in the public tree. A ``mod`` item is removed
-    with its balanced block; any other item or statement is removed up to and
-    including its first top-level ``;`` or brace-balanced ``{…}`` group, which
-    mirrors how rustc drops the cfg'd code from non-test builds. The scanner
-    skips comments and string/char/raw-string literals so braces inside them
-    cannot derail the extent search.
+    behind breaks `cargo test` in the public tree. Paired ``#[cfg(not(test))]``
+    attributes must also be unwrapped so production branches stay active when
+    users run `cargo test` against the public snapshot (and
+    ``#[cfg_attr(not(test), ...)]`` unwraps to ``#[...]``). A ``mod`` item is
+    removed with its balanced block; any other item or statement is removed up
+    to and including its first top-level ``;`` or brace-balanced ``{…}`` group,
+    which mirrors how rustc drops the cfg'd code from non-test builds. The
+    scanner skips comments and string/char/raw-string literals so braces inside
+    them cannot derail the extent search.
     """
-    attribute = "#[cfg(test)]"
+    not_test_attr = "#[cfg(not(test))]"
+    cfg_attr_not_test = "#[cfg_attr(not(test),"
     out: list[str] = []
     i = 0
     n = len(text)
@@ -309,9 +450,27 @@ def strip_inline_test_modules(text: str) -> str:
             j = _rust_char_or_lifetime_end(text, i)
             out.append(text[i:j])
             i = j
-        elif text.startswith(attribute, i):
+        elif text.startswith(not_test_attr, i):
+            k = i + len(not_test_attr)
+            while k < n and text[k] in " \t":
+                k += 1
+            if text.startswith("\r\n", k):
+                _drop_trailing_horizontal_ws(out)
+                k += 2
+            elif k < n and text[k] == "\n":
+                _drop_trailing_horizontal_ws(out)
+                k += 1
+            i = k
+            continue
+        elif text.startswith(cfg_attr_not_test, i):
+            end = _skip_balanced_brackets(text, i + 1, "[", "]")
+            inner = text[i + len(cfg_attr_not_test) : end - 2].strip()
+            out.append(f"#[{inner}]")
+            i = end
+            continue
+        elif (attr_end := _match_cfg_test_attr(text, i)) is not None:
             _prune_preceding_outer_doc_comments(out)
-            j = _skip_trivia(text, i + len(attribute))
+            j = _skip_trivia(text, attr_end)
             if (
                 text.startswith("mod", j)
                 and (j + 3 >= n or not (text[j + 3].isalnum() or text[j + 3] == "_"))
@@ -331,6 +490,11 @@ def strip_inline_test_modules(text: str) -> str:
                     i = k
                     continue
             # Non-mod item or statement: drop the extent rustc would drop.
+            semi_only = _cfg_item_is_semicolon_terminated(text, j)
+            field_item = not semi_only and _cfg_item_is_struct_field(text, j)
+            paren_depth = 0
+            bracket_depth = 0
+            angle_depth = 0
             k = j
             while k < n:
                 c2 = text[k]
@@ -354,14 +518,55 @@ def strip_inline_test_modules(text: str) -> str:
                     k = m
                 elif c2 == "'":
                     k = _rust_char_or_lifetime_end(text, k)
-                elif c2 == ";":
+                elif c2 == "(":
+                    paren_depth += 1
+                    k += 1
+                elif c2 == ")":
+                    if paren_depth > 0:
+                        paren_depth -= 1
+                    k += 1
+                elif c2 == "[":
+                    bracket_depth += 1
+                    k += 1
+                elif c2 == "]":
+                    if bracket_depth > 0:
+                        bracket_depth -= 1
+                    k += 1
+                elif field_item and c2 == "<" and paren_depth == 0 and bracket_depth == 0:
+                    angle_depth += 1
+                    k += 1
+                elif field_item and c2 == ">" and paren_depth == 0 and bracket_depth == 0:
+                    if angle_depth > 0:
+                        angle_depth -= 1
+                    k += 1
+                elif (
+                    field_item
+                    and c2 == ","
+                    and paren_depth == 0
+                    and bracket_depth == 0
+                    and angle_depth == 0
+                ):
+                    k += 1
+                    break
+                elif c2 == ";" and paren_depth == 0 and bracket_depth == 0:
                     k += 1
                     break
                 elif c2 == "{":
                     k = _skip_balanced_braces(text, k)
+                    if not semi_only and not field_item and paren_depth == 0 and bracket_depth == 0:
+                        break
+                elif c2 == "}" and paren_depth == 0 and bracket_depth == 0:
+                    # Never swallow an enclosing block's closing brace (e.g. a
+                    # trailing #[cfg(test)] struct field without a comma).
                     break
                 else:
                     k += 1
+            while k < n and text[k] in " \t":
+                k += 1
+            if text.startswith("\r\n", k):
+                k += 2
+            elif k < n and text[k] == "\n":
+                k += 1
             i = k
             continue
         else:
@@ -379,6 +584,76 @@ def sanitize_public_env(text: str) -> str:
         or line.lstrip().startswith("#")
         or line.strip().startswith("COMPOSE_PROFILES=")
     )
+
+
+_PRIVATE_IGNORE_EXACT = frozenset(
+    (
+        "1.txt",
+        "D/",
+        "/D/",
+        ".credentials",
+        "/.credentials",
+        "%SystemDrive%/",
+        "/%SystemDrive%/",
+        "verify-scratch-tmp/",
+        "/verify-scratch-tmp/",
+        "docs/superpowers/plans/",
+    )
+)
+_PRIVATE_IGNORE_SUBSTRINGS = (
+    ".codegraph",
+    ".workbuddy",
+    ".playwright-cli",
+    "fnnas-docs",
+    ".commandcode",
+    ".git-damaged",
+    ".git-destroyed",
+    "recovered-448-history",
+    "character_art",
+)
+
+
+def _is_private_ignore_rule(stripped: str) -> bool:
+    if stripped in _PRIVATE_IGNORE_EXACT:
+        return True
+    return any(token in stripped for token in _PRIVATE_IGNORE_SUBSTRINGS)
+
+
+def sanitize_public_ignore_file(text: str) -> str:
+    """Strip internal/forensic/machine-specific entries (and their headers) for public releases."""
+    kept: list[str] = []
+    pending_comments: list[str] = []
+    block_had_private = False
+
+    def flush_comments(*, keep: bool) -> None:
+        nonlocal pending_comments
+        if keep and pending_comments:
+            kept.extend(pending_comments)
+        pending_comments = []
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            flush_comments(keep=not block_had_private)
+            if kept and kept[-1] != "":
+                kept.append("")
+            block_had_private = False
+            continue
+        if stripped.startswith("#"):
+            pending_comments.append(line)
+            continue
+        if _is_private_ignore_rule(stripped):
+            block_had_private = True
+            pending_comments = []
+            continue
+        flush_comments(keep=True)
+        kept.append(line)
+        block_had_private = False
+
+    flush_comments(keep=not block_had_private)
+    while kept and kept[-1] == "":
+        kept.pop()
+    return ("\n".join(kept) + "\n") if kept else ""
 
 
 def is_public_file(path: str | Path) -> bool:
@@ -519,6 +794,12 @@ def stage_public_release(
                 sanitize_public_env(source.read_text(encoding="utf-8")),
                 encoding="utf-8",
                 newline="",
+            )
+        elif relative in {".gitignore", ".dockerignore"}:
+            destination.write_text(
+                sanitize_public_ignore_file(source.read_text(encoding="utf-8")),
+                encoding="utf-8",
+                newline="\n",
             )
         elif relative == "gallery.yml":
             # Never publish user-entered local media paths or the selected mode.

@@ -1,6 +1,6 @@
 [package]
 name = "gallery_accel"
-version = "1.1.10"
+version = "1.1.11"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/h-void/gallery"
@@ -21,7 +21,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "net", "fs", "sync", "time", "process", "io-util", "signal"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["fs"] }
+tower-http = { version = "0.6", features = ["fs", "compression-gzip"] }
 futures-util = "0.3"
 http-body-util = "0.1"
 bytes = "1"
@@ -52,3 +52,9 @@ tower = "0.5"
 # `trace` is only used by tests that assert *which* statements a batch runs.
 # Kept out of [dependencies] so release builds do not carry the hook.
 rusqlite = { version = "0.37", features = ["trace"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

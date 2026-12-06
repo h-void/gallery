@@ -17,6 +17,23 @@ SKELETON = ROOT / "fnpack"
 DEFAULT_OUTPUT = ROOT / "output" / "fnpack"
 PACKAGE_METADATA_FILE = SKELETON / "package.json"
 RUST_ACCEL_BINARY = ROOT / "output" / "rust" / "gallery-accel"
+SEVEN_Z_BINARY = ROOT / "output" / "rust" / "7zz"
+ORT_LIBS_DIR = ROOT / "output" / "rust" / "ort-libs"
+ORT_SHIP_AS = {
+    # real source name in ort-libs -> dest name(s) in package bin/
+    # One copy under SONAME; cmd/main sets ORT_DYLIB_PATH to this file.
+    "libonnxruntime.so.1.24.1": ("libonnxruntime.so.1",),
+    "libonnxruntime_providers_openvino.so": ("libonnxruntime_providers_openvino.so",),
+    "libonnxruntime_providers_shared.so": ("libonnxruntime_providers_shared.so",),
+    "libopenvino.so.2025.4.1": ("libopenvino.so.2541",),
+    "libopenvino_c.so.2025.4.1": ("libopenvino_c.so.2541",),
+    "libopenvino_onnx_frontend.so.2025.4.1": ("libopenvino_onnx_frontend.so.2541",),
+    "libopenvino_intel_gpu_plugin.so": ("libopenvino_intel_gpu_plugin.so",),
+    "libopenvino_auto_plugin.so": ("libopenvino_auto_plugin.so",),
+    "libopenvino_hetero_plugin.so": ("libopenvino_hetero_plugin.so",),
+    "libtbb.so.12": ("libtbb.so.12",),
+    "libtbbmalloc.so": ("libtbbmalloc.so",),
+}
 PACKAGE_ROOT_FILES = (
     "package.json",
     "config/privilege",
@@ -39,22 +56,80 @@ GZIP_MAGIC = b"\x1f\x8b"
 ZIP_MAGIC = b"PK"
 MIN_FNPACK_SIZE = 64
 REQUIRED_FPK_FILES = frozenset(("manifest", "cmd/main", "app.tgz"))
-REQUIRED_APP_FILES = frozenset(("bin/gallery-accel", "bin/7zz", "ui/config"))
-
-
-def _copy_tree(source: Path, target: Path) -> None:
-    ignore = shutil.ignore_patterns(
+REQUIRED_ORT_APP_FILES = frozenset(
+    f"bin/{dest_name}"
+    for dest_names in ORT_SHIP_AS.values()
+    for dest_name in dest_names
+)
+REQUIRED_APP_FILES = (
+    frozenset(("bin/gallery-accel", "bin/7zz", "ui/config")) | REQUIRED_ORT_APP_FILES
+)
+PACKAGE_COPY_IGNORE_PATTERNS = (
+    "__pycache__",
+    "*.pyc",
+    "*.pyo",
+    "*.db",
+    "*.db-wal",
+    "*.db-shm",
+    "*.log",
+    "*.tmp",
+    "*.bak",
+    ".gitignore",
+    ".DS_Store",
+    "Thumbs.db",
+    ".credentials",
+    "node_modules",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".playwright-cli",
+)
+FORBIDDEN_FPK_BASENAMES = frozenset(
+    (".gitignore", ".DS_Store", "Thumbs.db", ".credentials")
+)
+FORBIDDEN_FPK_DIR_SEGMENTS = frozenset(
+    (
         "__pycache__",
-        "*.pyc",
-        "*.pyo",
-        "*.db",
-        "*.db-wal",
-        "*.db-shm",
-        "*.log",
         ".pytest_cache",
         ".mypy_cache",
         ".ruff_cache",
+        ".playwright-cli",
+        "node_modules",
     )
+)
+FORBIDDEN_FPK_SUFFIXES = (
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".log",
+    ".bak",
+    ".tmp",
+    ".pyc",
+    ".pyo",
+)
+
+
+def _is_forbidden_packaged_entry(member_name: str) -> bool:
+    normalized = member_name.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    normalized = normalized.lstrip("/")
+    if not normalized:
+        return False
+    parts = [part for part in normalized.split("/") if part]
+    if not parts:
+        return False
+    if any(part in FORBIDDEN_FPK_DIR_SEGMENTS for part in parts):
+        return True
+    basename = parts[-1]
+    if basename in FORBIDDEN_FPK_BASENAMES:
+        return True
+    lowered = basename.lower()
+    return any(lowered.endswith(suffix) for suffix in FORBIDDEN_FPK_SUFFIXES)
+
+
+def _copy_tree(source: Path, target: Path) -> None:
+    ignore = shutil.ignore_patterns(*PACKAGE_COPY_IGNORE_PATTERNS)
     shutil.copytree(source, target, ignore=ignore, dirs_exist_ok=True)
 
 
@@ -72,11 +147,14 @@ def _copy_rust_accel(staging_dir: Path) -> None:
     target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     # Stage 7zz standalone binary
-    seven_z = ROOT / "output" / "rust" / "7zz"
+    seven_z = SEVEN_Z_BINARY
     if not seven_z.is_file():
         try:
-            from _fetch_7z_binary import fetch_linux_7zz
-            seven_z = fetch_linux_7zz(ROOT / "output" / "rust")
+            try:
+                from tools._fetch_7z_binary import fetch_linux_7zz
+            except ImportError:
+                from _fetch_7z_binary import fetch_linux_7zz
+            seven_z = fetch_linux_7zz(seven_z.parent)
         except Exception as e:
             print(f"fnpack notice: failed to auto-fetch 7zz ({e})")
     if seven_z.is_file():
@@ -86,7 +164,7 @@ def _copy_rust_accel(staging_dir: Path) -> None:
         print(f"fnpack staged 7-Zip: {target_7z.name} ({target_7z.stat().st_size} bytes)")
 
     # OpenVINO-enabled ORT + GPU plugin (prefer ort-libs with SONAME symlinks).
-    ort_dir = ROOT / "output" / "rust" / "ort-libs"
+    ort_dir = ORT_LIBS_DIR
     if not ort_dir.is_dir():
         ort_dir = RUST_ACCEL_BINARY.parent
     if not ort_dir.is_dir():
@@ -94,21 +172,7 @@ def _copy_rust_accel(staging_dir: Path) -> None:
     # Windows fnpack.exe cannot open Linux symlinks on DrvFS. Ship one real
     # file per unique payload under the loader SONAME (+ one ORT_DYLIB name).
     # Prefer SONAME names so the dynamic linker resolves plugins correctly.
-    ship_as = {
-        # real source name in ort-libs → dest name(s) in package bin/
-        # One copy under SONAME; cmd/main sets ORT_DYLIB_PATH to this file.
-        "libonnxruntime.so.1.24.1": ("libonnxruntime.so.1",),
-        "libonnxruntime_providers_openvino.so": ("libonnxruntime_providers_openvino.so",),
-        "libonnxruntime_providers_shared.so": ("libonnxruntime_providers_shared.so",),
-        "libopenvino.so.2025.4.1": ("libopenvino.so.2541",),
-        "libopenvino_c.so.2025.4.1": ("libopenvino_c.so.2541",),
-        "libopenvino_onnx_frontend.so.2025.4.1": ("libopenvino_onnx_frontend.so.2541",),
-        "libopenvino_intel_gpu_plugin.so": ("libopenvino_intel_gpu_plugin.so",),
-        "libopenvino_auto_plugin.so": ("libopenvino_auto_plugin.so",),
-        "libopenvino_hetero_plugin.so": ("libopenvino_hetero_plugin.so",),
-        "libtbb.so.12": ("libtbb.so.12",),
-        "libtbbmalloc.so": ("libtbbmalloc.so",),
-    }
+    ship_as = ORT_SHIP_AS
     missing = []
     for src_name, dest_names in ship_as.items():
         src = ort_dir / src_name
@@ -329,7 +393,7 @@ def stage_package(staging_dir: Path, metadata: dict | None = None) -> Path:
     if staging_dir.exists():
         shutil.rmtree(staging_dir)
 
-    shutil.copytree(SKELETON, staging_dir)
+    _copy_tree(SKELETON, staging_dir)
     render_generated_files(staging_dir, metadata)
     stage_versioned_ui_icons(staging_dir, metadata)
     (staging_dir / "wizard").mkdir(parents=True, exist_ok=True)
@@ -446,6 +510,21 @@ def validate_fnpack_artifact(artifact: Path, metadata: dict) -> None:
     if empty_files:
         raise ValueError(
             f"{artifact.name} app.tgz has empty required files: {', '.join(empty_files)}"
+        )
+
+    forbidden_outer = sorted(
+        name for name in outer_files if _is_forbidden_packaged_entry(name)
+    )
+    if forbidden_outer:
+        raise ValueError(
+            f"{artifact.name} contains forbidden entries: {', '.join(forbidden_outer)}"
+        )
+    forbidden_inner = sorted(
+        name for name in inner_files if _is_forbidden_packaged_entry(name)
+    )
+    if forbidden_inner:
+        raise ValueError(
+            f"{artifact.name} app.tgz contains forbidden entries: {', '.join(forbidden_inner)}"
         )
 
 

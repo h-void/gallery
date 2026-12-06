@@ -50,7 +50,6 @@ pub(crate) struct RenderContext {
     pub task_date: Option<String>,
 }
 
-
 #[derive(Debug, Clone)]
 pub(crate) struct RenderedTarget {
     pub target_folder: String,

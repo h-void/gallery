@@ -301,7 +301,11 @@ pub fn group_is_excluded(
     // An exclusion made before the group changed is not evidence about the
     // content that is there now, so it stops applying. The decision itself is
     // still on the row; this only reports whether it is live.
-    Ok(state == "excluded" && excluded_generation <= expected_generation)
+    Ok(
+        state == "excluded"
+            && excluded_generation > 0
+            && excluded_generation >= expected_generation,
+    )
 }
 
 /// The long-term identity of a working post, and its manifest revision.

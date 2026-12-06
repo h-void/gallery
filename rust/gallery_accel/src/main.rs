@@ -12,14 +12,11 @@ use std::sync::Arc;
 // reorder the startup sequence, change this note in the same commit.
 
 use clap::Parser;
-use gallery_accel::{env_db_path, log_error, log_info, spawn_configured_workers};
+use gallery_accel::{env_db_path, log_error, log_info, routes, spawn_configured_workers};
 
 #[cfg(target_os = "linux")]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-mod route_params;
-mod routes;
 
 #[derive(Parser, Debug, Clone)]
 struct Args {
@@ -299,6 +296,16 @@ fn startup_initialization(
     // the workers were started in this process.
     if args.primary && !read_only {
         gate.set_phase("starting background workers");
+        // Open the dedicated idle-worker pool before spawning background
+        // workers and skip redundant schema DDL: `AppState::with_options` has
+        // already initialized and migrated the database above.
+        let idle_pool = gallery_accel::DbPool::open_existing(
+            db_path.clone(),
+            gallery_accel::DbConfig {
+                read_only: false,
+                pool_size: 1,
+            },
+        );
         let (worker_pool, worker_roots, worker_scan, worker_status, stats_gate) =
             state.worker_inputs();
         let _ = shutdown_control_slot.set(Arc::clone(&worker_scan));
@@ -309,19 +316,18 @@ fn startup_initialization(
             worker_status,
             stats_gate,
         );
-        if let Ok(idle_pool) = gallery_accel::DbPool::with_config(
-            db_path.clone(),
-            gallery_accel::DbConfig {
-                read_only: false,
-                pool_size: 1,
-            },
-        ) {
-            gallery_accel::spawn_character_import_idle_worker(Arc::new(idle_pool));
+        match idle_pool {
+            Ok(idle_pool) => {
+                gallery_accel::spawn_character_import_idle_worker(Arc::new(idle_pool));
+            }
+            Err(error) => {
+                log_error!("character idle import pool open failed: {error}");
+            }
         }
     }
 
     gate.set_phase("publishing the application");
-    let real = routes::router(state);
+    let real = routes::router_for_boot_gate(state, args.primary);
     if let Err(previous) = gate.real_slot().set(real.into_service()) {
         // Only a double initialization can land here; the loser keeps quiet.
         let _ = previous;

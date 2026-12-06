@@ -73,6 +73,10 @@ pub(crate) struct RefRec {
 }
 
 impl RefRec {
+    pub(crate) fn is_auto_tag_single(&self) -> bool {
+        self.source_type == "tag_single"
+    }
+
     pub(crate) fn candidate(
         item_id: i64,
         vector: Vec<f32>,
@@ -186,6 +190,68 @@ pub(crate) fn load_character_refs(conn: &Connection, character_id: i64) -> Resul
     Ok(out)
 }
 
+fn load_all_character_refs(
+    conn: &Connection,
+) -> Result<std::collections::HashMap<i64, Vec<RefRec>>> {
+    let (repo, variant, file) = crate::character_ccip::embedding_model_meta();
+    let mut stmt = conn.prepare_cached(
+        "SELECT cr.character_id, cr.id, cr.source_type, cr.embedding, cr.embedding_dim,
+                i.artist_id, i.file_path
+         FROM character_references cr
+         LEFT JOIN items i ON i.id = cr.item_id
+         WHERE cr.embedding IS NOT NULL
+           AND cr.embedding_dim = ?
+           AND COALESCE(cr.verified, 1) = 1
+           AND (
+             (cr.embedding_model_repo_id = ? AND cr.embedding_model_variant = ? AND cr.embedding_model_file = ?)
+             OR (cr.embedding_model_variant = ? AND (cr.embedding_model_file = '' OR cr.embedding_model_file IS NULL))
+             OR (cr.embedding_model_repo_id = ? AND cr.embedding_model_variant = ?)
+           )
+         ORDER BY cr.character_id ASC, cr.id DESC",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            crate::character_ccip::CCIP_EMBEDDING_DIM as i64,
+            repo,
+            variant,
+            file,
+            variant,
+            repo,
+            variant
+        ],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<Vec<u8>>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        },
+    )?;
+    let mut by_char: std::collections::HashMap<i64, Vec<RefRec>> = std::collections::HashMap::new();
+    for row in rows {
+        let (character_id, id, source_type, emb, dim, artist_id, path) = row?;
+        let Some(emb) = emb else {
+            continue;
+        };
+        let Some(vector) = parse_embedding(&emb, dim) else {
+            continue;
+        };
+        let folder = path.as_deref().map(folder_key).unwrap_or_default();
+        by_char.entry(character_id).or_default().push(RefRec {
+            id,
+            source_type,
+            vector,
+            artist_id,
+            folder,
+        });
+    }
+    Ok(by_char)
+}
+
 fn density_order(refs: &[RefRec]) -> Vec<usize> {
     if refs.is_empty() {
         return Vec::new();
@@ -273,6 +339,94 @@ pub(crate) fn select_diverse_indices(refs: &[RefRec], desired: usize) -> Vec<usi
                 .any(|&s| sim_at_least(dot(&refs[idx].vector, &refs[s].vector), min_s))
     };
 
+    // Anchor the densest prototype first so cross-artist and cross-folder passes
+    // always evaluate `is_supported_by_selected` against the core medoid even
+    // when the densest reference has no `artist_id` or `folder`.
+    if let Some(&first_idx) = order.first() {
+        push(
+            &mut selected,
+            &mut used_artists,
+            &mut used_folders,
+            refs,
+            first_idx,
+        );
+    }
+    // Tier 1: non-duplicate candidates supported (>= min_similarity) by the
+    // already-chosen core, preferring artist/folder spread before same-source.
+    if multi_artist {
+        for &idx in &order {
+            if selected.len() >= desired {
+                break;
+            }
+            if let Some(a) = refs[idx].artist_id {
+                if !used_artists.contains(&a)
+                    && !is_dup_of_selected(&selected, idx)
+                    && is_supported_by_selected(&selected, idx)
+                {
+                    push(
+                        &mut selected,
+                        &mut used_artists,
+                        &mut used_folders,
+                        refs,
+                        idx,
+                    );
+                }
+            }
+        }
+    }
+    if multi_folder {
+        for &idx in &order {
+            if selected.len() >= desired {
+                break;
+            }
+            let f = refs[idx].folder.clone();
+            if !f.is_empty()
+                && !used_folders.contains(&f)
+                && !is_dup_of_selected(&selected, idx)
+                && is_supported_by_selected(&selected, idx)
+            {
+                push(
+                    &mut selected,
+                    &mut used_artists,
+                    &mut used_folders,
+                    refs,
+                    idx,
+                );
+            }
+        }
+    }
+    for &idx in &order {
+        if selected.len() >= desired {
+            break;
+        }
+        if !is_dup_of_selected(&selected, idx) && is_supported_by_selected(&selected, idx) {
+            push(
+                &mut selected,
+                &mut used_artists,
+                &mut used_folders,
+                refs,
+                idx,
+            );
+        }
+    }
+    // Tier 2: supported near-duplicates still belong to the same cluster and
+    // must outrank unsupported cross-artist/folder outliers.
+    for &idx in &order {
+        if selected.len() >= desired {
+            break;
+        }
+        if is_supported_by_selected(&selected, idx) {
+            push(
+                &mut selected,
+                &mut used_artists,
+                &mut used_folders,
+                refs,
+                idx,
+            );
+        }
+    }
+    // Tier 3: unsupported fallback (only when the pool has fewer than `desired`
+    // mutually supported items); preserve artist/folder diversity here too.
     if multi_artist {
         for &idx in &order {
             if selected.len() >= desired {
@@ -306,22 +460,6 @@ pub(crate) fn select_diverse_indices(refs: &[RefRec], desired: usize) -> Vec<usi
                     idx,
                 );
             }
-        }
-    }
-    // Prefer non-duplicate candidates that share at least min_similarity with
-    // the already-chosen seeds before falling back to near-duplicates.
-    for &idx in &order {
-        if selected.len() >= desired {
-            break;
-        }
-        if !is_dup_of_selected(&selected, idx) && is_supported_by_selected(&selected, idx) {
-            push(
-                &mut selected,
-                &mut used_artists,
-                &mut used_folders,
-                refs,
-                idx,
-            );
         }
     }
     for &idx in &order {
@@ -414,8 +552,9 @@ fn stable_core(refs: &[RefRec]) -> Vec<usize> {
     core_indices
 }
 
+#[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    crate::character_clusters::dot(a, b)
 }
 
 pub(crate) struct CoreVote {
@@ -423,36 +562,61 @@ pub(crate) struct CoreVote {
     pub(crate) supported: bool,
 }
 
-fn core_vote(vector: &[f32], core: &[&RefRec]) -> CoreVote {
+fn core_vote_with_params(
+    vector: &[f32],
+    core: &[&RefRec],
+    min_s: f32,
+    dup_s: f32,
+    core_artist_count: usize,
+) -> CoreVote {
     if core.is_empty() {
         return CoreVote {
             duplicate: false,
             supported: false,
         };
     }
-    let min_s = min_similarity();
-    let dup_s = duplicate_similarity();
     let mut max_similarity = 0.0f32;
-    let mut support_refs: Vec<&RefRec> = Vec::new();
+    let mut support_count = 0usize;
+    let mut first_support_artist: Option<i64> = None;
+    let mut has_two_support_artists = false;
     for r in core {
         let s = dot(vector, &r.vector);
         if s > max_similarity {
             max_similarity = s;
         }
         if sim_at_least(s, min_s) {
-            support_refs.push(r);
+            support_count += 1;
+            if !has_two_support_artists {
+                if let Some(aid) = r.artist_id {
+                    match first_support_artist {
+                        None => first_support_artist = Some(aid),
+                        Some(first) if first != aid => has_two_support_artists = true,
+                        _ => {}
+                    }
+                }
+            }
         }
     }
-    let core_artists: std::collections::HashSet<i64> =
-        core.iter().filter_map(|r| r.artist_id).collect();
-    let support_artists: std::collections::HashSet<i64> =
-        support_refs.iter().filter_map(|r| r.artist_id).collect();
-    let artist_supported = core_artists.len() < 2 || support_artists.len() >= 2;
-    let support_count = support_refs.len();
+    let artist_supported = core_artist_count < 2 || has_two_support_artists;
     CoreVote {
         duplicate: sim_at_least(max_similarity, dup_s),
         supported: support_count >= 2 && artist_supported,
     }
+}
+
+fn core_vote(vector: &[f32], core: &[&RefRec]) -> CoreVote {
+    let core_artist_count = core
+        .iter()
+        .filter_map(|r| r.artist_id)
+        .collect::<std::collections::HashSet<i64>>()
+        .len();
+    core_vote_with_params(
+        vector,
+        core,
+        min_similarity(),
+        duplicate_similarity(),
+        core_artist_count,
+    )
 }
 
 pub(crate) fn stable_core_records(refs: &[RefRec]) -> Vec<RefRec> {
@@ -477,6 +641,74 @@ pub(crate) fn is_near_duplicate_of_any(vector: &[f32], existing: &[RefRec]) -> b
         .any(|r| sim_at_least(dot(vector, &r.vector), dup_s))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanupDeleteKind {
+    LowSimilarity,
+    Duplicate,
+}
+
+fn count_verified_character_refs(conn: &Connection, character_id: i64) -> Result<usize> {
+    Ok(load_character_refs(conn, character_id)?.len())
+}
+
+fn execute_cleanup_deletions_in_tx(
+    conn: &Connection,
+    planned_by_char: &[(i64, Vec<(i64, CleanupDeleteKind)>)],
+    min_keep: usize,
+) -> Result<(Vec<i64>, usize, usize)> {
+    let mut deleted_ids = Vec::new();
+    let mut deleted_low_similarity = 0usize;
+    let mut deleted_duplicate = 0usize;
+    if planned_by_char.is_empty() {
+        return Ok((deleted_ids, deleted_low_similarity, deleted_duplicate));
+    }
+
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| -> Result<()> {
+        let mut stmt = conn.prepare_cached(
+            "DELETE FROM character_references
+             WHERE id = ?1
+               AND character_id = ?2
+               AND source_type = 'tag_single'
+               AND COALESCE(verified, 1) = 1",
+        )?;
+        for (cid, planned) in planned_by_char {
+            if planned.is_empty() {
+                continue;
+            }
+            // Re-check each character's remaining verified active-model count
+            // inside BEGIN IMMEDIATE so concurrent deletions never violate
+            // `min_references_floor`.
+            let mut live_remaining = count_verified_character_refs(conn, *cid)?;
+            for &(ref_id, kind) in planned {
+                if live_remaining <= min_keep {
+                    break;
+                }
+                let changed = stmt.execute(params![ref_id, cid])?;
+                if changed > 0 {
+                    live_remaining = live_remaining.saturating_sub(changed);
+                    deleted_ids.push(ref_id);
+                    match kind {
+                        CleanupDeleteKind::LowSimilarity => deleted_low_similarity += 1,
+                        CleanupDeleteKind::Duplicate => deleted_duplicate += 1,
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => conn.execute_batch("COMMIT")?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+    }
+    deleted_ids.sort_unstable();
+    deleted_ids.dedup();
+    Ok((deleted_ids, deleted_low_similarity, deleted_duplicate))
+}
+
 /// Vector quality cleanup for the whole library (or no-op when disabled / no vectors).
 pub fn cleanup_character_references(conn: &Connection) -> Result<Value> {
     if !auto_cleanup_enabled() {
@@ -490,20 +722,25 @@ pub fn cleanup_character_references(conn: &Connection) -> Result<Value> {
     }
 
     let min_keep = cleanup_min_references();
+    let min_s = min_similarity();
+    let dup_s = duplicate_similarity();
     let character_ids: Vec<i64> = conn
-        .prepare("SELECT id FROM characters ORDER BY id")?
+        .prepare_cached("SELECT id FROM characters ORDER BY id")?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    let mut refs_by_char = load_all_character_refs(conn)?;
 
-    let mut low_similarity_ids = Vec::new();
-    let mut duplicate_ids = Vec::new();
+    let mut planned_by_char: Vec<(i64, Vec<(i64, CleanupDeleteKind)>)> = Vec::new();
     let mut checked_auto = 0i64;
     let mut protected_count = 0i64;
     let mut characters_with_vectors = 0i64;
     let mut skipped_no_vectors = 0i64;
 
     for cid in character_ids {
-        let refs = load_character_refs(conn, cid)?;
+        let Some(refs) = refs_by_char.remove(&cid) else {
+            skipped_no_vectors += 1;
+            continue;
+        };
         if refs.is_empty() {
             skipped_no_vectors += 1;
             continue;
@@ -529,16 +766,21 @@ pub fn cleanup_character_references(conn: &Connection) -> Result<Value> {
 
         let core_idx = stable_core(&refs);
         let core: Vec<&RefRec> = core_idx.iter().map(|&i| &refs[i]).collect();
+        let core_artist_count = core
+            .iter()
+            .filter_map(|r| r.artist_id)
+            .collect::<std::collections::HashSet<i64>>()
+            .len();
         let keep_ids: std::collections::HashSet<i64> = core.iter().map(|r| r.id).collect();
-        let dup_s = duplicate_similarity();
-        let mut kept_vectors: Vec<&[f32]> = core.iter().map(|r| r.vector.as_slice()).collect();
+        let mut extra_kept_vectors: Vec<&[f32]> = Vec::new();
         for r in &protected {
             if !keep_ids.contains(&r.id) {
-                kept_vectors.push(r.vector.as_slice());
+                extra_kept_vectors.push(r.vector.as_slice());
             }
         }
 
         let mut remaining = refs.len();
+        let mut char_deletions: Vec<(i64, CleanupDeleteKind)> = Vec::new();
         for r in &auto_refs {
             if keep_ids.contains(&r.id) {
                 continue;
@@ -546,53 +788,35 @@ pub fn cleanup_character_references(conn: &Connection) -> Result<Value> {
             if remaining <= min_keep {
                 break;
             }
-            let vote = core_vote(&r.vector, &core);
-            let dup_of_kept = kept_vectors
-                .iter()
-                .any(|k| sim_at_least(dot(&r.vector, k), dup_s));
-            if vote.duplicate || dup_of_kept {
-                duplicate_ids.push(r.id);
+            let vote = core_vote_with_params(&r.vector, &core, min_s, dup_s, core_artist_count);
+            if vote.duplicate
+                || extra_kept_vectors
+                    .iter()
+                    .any(|k| sim_at_least(dot(&r.vector, k), dup_s))
+            {
+                char_deletions.push((r.id, CleanupDeleteKind::Duplicate));
                 remaining -= 1;
                 continue;
             }
             if !vote.supported {
-                low_similarity_ids.push(r.id);
+                char_deletions.push((r.id, CleanupDeleteKind::LowSimilarity));
                 remaining -= 1;
                 continue;
             }
-            kept_vectors.push(r.vector.as_slice());
+            extra_kept_vectors.push(r.vector.as_slice());
+        }
+        if !char_deletions.is_empty() {
+            planned_by_char.push((cid, char_deletions));
         }
     }
 
-    let mut delete_ids = low_similarity_ids.clone();
-    delete_ids.extend(duplicate_ids.iter().copied());
-    delete_ids.sort_unstable();
-    delete_ids.dedup();
-
-    if !delete_ids.is_empty() {
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| -> Result<()> {
-            for id in &delete_ids {
-                conn.execute(
-                    "DELETE FROM character_references WHERE id=? AND source_type='tag_single'",
-                    params![id],
-                )?;
-            }
-            Ok(())
-        })();
-        match result {
-            Ok(()) => conn.execute_batch("COMMIT")?,
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                return Err(e);
-            }
-        }
-    }
+    let (delete_ids, deleted_low_similarity, deleted_duplicate) =
+        execute_cleanup_deletions_in_tx(conn, &planned_by_char, min_keep)?;
 
     Ok(json!({
         "status": if delete_ids.is_empty() { "ok" } else { "cleaned" },
-        "auto_deleted_low_similarity": low_similarity_ids.len(),
-        "auto_deleted_duplicate": duplicate_ids.len(),
+        "auto_deleted_low_similarity": deleted_low_similarity,
+        "auto_deleted_duplicate": deleted_duplicate,
         "cleanup_checked_references": checked_auto,
         "cleanup_protected_references": protected_count,
         "cleanup_deleted_reference_ids": delete_ids,

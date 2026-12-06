@@ -3,7 +3,7 @@
 
 import { API } from '../../api.js';
 import { state, isActionBusy, setActionBusy } from '../../store.js';
-import { $, $$, escHtml } from '../../utils.js';
+import { $, $$, escHtml, setHtmlIfChanged } from '../../utils.js';
 import { toast, logUiAction } from '../../logging.js';
 import { t } from '../../i18n.js';
 import { refreshActiveMaintenanceView, syncMaintenanceTabBadges } from './index.js';
@@ -29,8 +29,17 @@ export function renderMovePathSummary() {
   $('#movePreviewCount').textContent = historyTotal;
 }
 
+export const MOVE_GROUPS_FOLD_THRESHOLD = 5;
+
+export function toggleMoveCandidateGroupsFold() {
+  state.moveCandidateGroupsExpanded = !state.moveCandidateGroupsExpanded;
+  renderMoveCandidateGroups();
+}
+
 export function renderMoveCandidateGroups() {
   const list = $('#moveCandidateGroupList');
+  const foldWrap = $('#moveCandidateGroupsFoldWrap');
+  const foldBtn = $('#moveCandidateGroupsFoldBtn');
   if (!list) return;
   const canApplyGroup = group => {
     const applicable = Number(group.applicable_candidate_count ?? group.candidate_count ?? 0);
@@ -38,11 +47,30 @@ export function renderMoveCandidateGroups() {
   };
   const groups = (state.moveCandidateGroups || []).filter(canApplyGroup);
   if (groups.length === 0) {
-    list.innerHTML = '';
+    list.replaceChildren();
+    if (foldWrap) foldWrap.hidden = true;
     return;
   }
 
-  list.innerHTML = groups.map(group => {
+  const shouldFold = groups.length > MOVE_GROUPS_FOLD_THRESHOLD;
+  const isExpanded = Boolean(state.moveCandidateGroupsExpanded);
+  const visibleGroups = (shouldFold && !isExpanded)
+    ? groups.slice(0, MOVE_GROUPS_FOLD_THRESHOLD)
+    : groups;
+  if (foldWrap && foldBtn) {
+    if (shouldFold) {
+      foldWrap.hidden = false;
+      const hiddenCount = groups.length - MOVE_GROUPS_FOLD_THRESHOLD;
+      foldBtn.setAttribute?.('aria-expanded', isExpanded ? 'true' : 'false');
+      foldBtn.textContent = isExpanded
+        ? t('收起')
+        : `${t('展开剩余 {hiddenCount} 组画师路径', {hiddenCount})}`;
+    } else {
+      foldWrap.hidden = true;
+    }
+  }
+
+  list.innerHTML = visibleGroups.map(group => {
     const oldArtistPath = group.display_item_artist_path || group.item_artist_path || '';
     const newArtistPath = group.display_candidate_artist_path || group.candidate_artist_path || '';
     const oldArtistId = group.item_artist_id;
@@ -171,64 +199,88 @@ export function renderMoveCandidates() {
   bindMoveActions();
 }
 
-export function renderMoveHistory() {
-  const list = $('#moveHistoryList');
-  const more = $('#moveHistoryMore');
-  if (!list) return;
-  const history = state.moveHistory || [];
-  if (history.length === 0) {
-    list.innerHTML = '<div class="move-empty small">暂无自动确认记录</div>';
-    if (more) more.innerHTML = '';
-    return;
-  }
-  list.innerHTML = history.map(h => {
-    const oldPath = h.display_old_path || h.old_path || '';
-    const newPath = h.display_new_path || h.new_path || '';
-    return `
-      <div class="move-history-row">
+function moveHistoryRowHtml(h) {
+  const oldPath = h.display_old_path || h.old_path || '';
+  const newPath = h.display_new_path || h.new_path || '';
+  return `
+      <div class="move-history-row" data-i18n-skip-subtree>
         <span>${escHtml(moveReasonLabel(h.reason))}</span>
         <code title="${escHtml(h.old_path || oldPath)}">${escHtml(oldPath)}</code>
         <b>&rarr;</b>
         <code title="${escHtml(h.new_path || newPath)}">${escHtml(newPath)}</code>
       </div>
     `;
-  }).join('');
+}
+
+function renderMoveHistoryMoreControl(history) {
+  const more = $('#moveHistoryMore');
+  if (!more) return;
   const total = Number(state.moveHistoryTotal ?? history.length);
   const hasMore = history.length < total || state.moveHistoryHasMore === true;
-  if (more) {
-    more.innerHTML = hasMore
-      ? `<button class="btn btn-ghost" type="button" data-move-history-load-more ${state.moveHistoryLoading ? 'aria-busy="true"' : ''}>${state.moveHistoryLoading ? t('读取中') : t('加载更多')}</button>`
-      : '';
-  }
+  const html = hasMore
+    ? `<button class="btn btn-ghost" type="button" data-move-history-load-more ${state.moveHistoryLoading ? 'aria-busy="true"' : ''}>${state.moveHistoryLoading ? t('读取中') : t('加载更多')}</button>`
+    : '';
+  setHtmlIfChanged(more, html);
   bindMoveHistoryMore();
+}
+
+export function renderMoveHistory() {
+  const list = $('#moveHistoryList');
+  const more = $('#moveHistoryMore');
+  if (!list) return;
+  const history = state.moveHistory || [];
+  if (history.length === 0) {
+    setHtmlIfChanged(list, '<div class="move-empty small">暂无自动确认记录</div>');
+    if (more) more.replaceChildren();
+    return;
+  }
+  setHtmlIfChanged(list, history.map(moveHistoryRowHtml).join(''));
+  renderMoveHistoryMoreControl(history);
 }
 
 export async function loadMoreMoveHistory(options = {}) {
   if (state.moveHistoryLoading) return null;
   state.moveHistoryLoading = true;
-  renderMoveHistory();
+  renderMoveHistoryMoreControl(state.moveHistory || []);
   const limit = Number(state.moveHistoryLimit || MOVE_HISTORY_PAGE_SIZE);
   const offset = (state.moveHistory || []).length;
   const fetchOptions = options.signal ? {signal: options.signal} : {};
+  let nextRows = null;
   try {
     const page = await API.get(
       `/api/move-history?status=applied&limit=${limit}&offset=${offset}`,
       fetchOptions
     );
-    const nextRows = page.history || [];
+    nextRows = page.history || [];
     const merged = [...(state.moveHistory || []), ...nextRows];
     state.moveHistory = merged;
     state.moveHistoryTotal = Number(page.total ?? merged.length);
     state.moveHistoryHasMore = page.has_more === true;
-    renderMoveHistory();
     return page;
   } catch (e) {
     toast('加载更多历史记录失败：' + (e.message || String(e)), 'error');
-    renderMoveHistory();
     return null;
   } finally {
     state.moveHistoryLoading = false;
-    renderMoveHistory();
+    const list = $('#moveHistoryList');
+    if (
+      Array.isArray(nextRows)
+      && offset > 0
+      && list
+      && typeof list.insertAdjacentHTML === 'function'
+      && (typeof list.querySelector !== 'function' || Boolean(list.querySelector('.move-history-row')))
+    ) {
+      if (nextRows.length > 0) {
+        const deltaHtml = nextRows.map(moveHistoryRowHtml).join('');
+        list.insertAdjacentHTML('beforeend', deltaHtml);
+        if (typeof list.__lastRenderedHtml === 'string') {
+          list.__lastRenderedHtml += deltaHtml;
+        }
+      }
+      renderMoveHistoryMoreControl(state.moveHistory || []);
+    } else {
+      renderMoveHistory();
+    }
   }
 }
 

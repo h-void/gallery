@@ -5,9 +5,11 @@
 //! escaping paths), temporary private staging, streaming BLAKE3 verification,
 //! atomic non-overwriting publish, and handoff to library scanning.
 
+use std::collections::HashSet;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, Context, Result};
@@ -113,6 +115,8 @@ pub fn ensure_ingest_publish_schema(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_download_publish_jobs_engine_stage
             ON download_publish_jobs(engine, stage);
+        CREATE INDEX IF NOT EXISTS idx_download_publish_jobs_target_path
+            ON download_publish_jobs(target_path);
         "#,
     )?;
     Ok(())
@@ -182,19 +186,7 @@ pub(crate) fn open_authorized_publish_dir(
     use crate::fs_util::safe_canonicalize;
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::raw::{c_char, c_int, c_uint};
     use std::os::unix::ffi::OsStrExt;
-
-    unsafe extern "C" {
-        fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
-        fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
-        fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: c_uint) -> c_int;
-    }
-
-    const O_CLOEXEC: c_int = 0o2000000;
-    const O_DIRECTORY: c_int = 0o200000;
-    const O_NOFOLLOW: c_int = 0o400000;
-    const O_PATH: c_int = 0o10000000;
 
     if !path_under_authorized_roots(target_parent, roots) {
         return Err(anyhow!(
@@ -239,9 +231,9 @@ pub(crate) fn open_authorized_publish_dir(
 
     let slash = CString::new("/").unwrap();
     let root_fd = unsafe {
-        open(
+        libc::open(
             slash.as_ptr(),
-            O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW,
+            libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
         )
     };
     if root_fd < 0 {
@@ -258,10 +250,10 @@ pub(crate) fn open_authorized_publish_dir(
         let name =
             CString::new(c.as_bytes()).map_err(|_| anyhow!("invalid path component: {:?}", c))?;
         let next = unsafe {
-            openat(
+            libc::openat(
                 current.as_raw_fd(),
                 name.as_ptr(),
-                O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW,
+                libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
             )
         };
         if next < 0 {
@@ -275,16 +267,16 @@ pub(crate) fn open_authorized_publish_dir(
         let name = CString::new(comp.as_bytes())
             .map_err(|_| anyhow!("invalid path component: {:?}", comp))?;
         let next = unsafe {
-            openat(
+            libc::openat(
                 current.as_raw_fd(),
                 name.as_ptr(),
-                O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW,
+                libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
             )
         };
         let next = if next >= 0 {
             next
         } else if std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
-            let mk = unsafe { mkdirat(current.as_raw_fd(), name.as_ptr(), 0o755) };
+            let mk = unsafe { libc::mkdirat(current.as_raw_fd(), name.as_ptr(), 0o755) };
             if mk != 0
                 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists
             {
@@ -292,10 +284,10 @@ pub(crate) fn open_authorized_publish_dir(
                     .with_context(|| format!("failed to create directory component {:?}", comp));
             }
             unsafe {
-                openat(
+                libc::openat(
                     current.as_raw_fd(),
                     name.as_ptr(),
-                    O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW,
+                    libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
                 )
             }
         } else {
@@ -445,7 +437,6 @@ fn rename_noreplace_linux(temp: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::raw::{c_char, c_int, c_uint};
     use std::os::unix::ffi::OsStrExt;
 
-    const AT_FDCWD: c_int = -100;
     const RENAME_NOREPLACE: c_uint = 1;
 
     unsafe extern "C" {
@@ -465,9 +456,9 @@ fn rename_noreplace_linux(temp: &Path, target: &Path) -> std::io::Result<()> {
 
     let res = unsafe {
         renameat2(
-            AT_FDCWD,
+            libc::AT_FDCWD,
             temp_c.as_ptr(),
-            AT_FDCWD,
+            libc::AT_FDCWD,
             target_c.as_ptr(),
             RENAME_NOREPLACE,
         )
@@ -726,7 +717,6 @@ impl Drop for PublishReservation<'_> {
     }
 }
 
-
 /// Atomically publish a completed download file to an authorized media destination.
 ///
 /// Implements Section 7.1 of the download specifications:
@@ -743,6 +733,91 @@ pub fn publish_completed_file(
     req: &IngestPublishRequest,
     roots: &MediaRoots,
 ) -> Result<PublishResult> {
+    publish_completed_file_inner(conn, req, roots, false)
+}
+
+/// Variant of [`publish_completed_file`] for callers that do not yet hold an
+/// external digest and would otherwise read the source file twice (once to
+/// hash, once to copy). Computes BLAKE3 in a single streaming copy pass and
+/// persists it onto `download_publish_jobs.expected_blake3`.
+pub fn publish_completed_file_computing_hash(
+    conn: &Connection,
+    req: &IngestPublishRequest,
+    roots: &MediaRoots,
+) -> Result<PublishResult> {
+    publish_completed_file_inner(conn, req, roots, true)
+}
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+struct PublishKey {
+    engine: String,
+    source_job_id: String,
+    manifest_version: i64,
+    source_identity: String,
+}
+
+struct PublishKeyLockTable {
+    active: Mutex<HashSet<PublishKey>>,
+    cv: Condvar,
+}
+
+fn publish_key_lock_table() -> &'static PublishKeyLockTable {
+    static TABLE: OnceLock<PublishKeyLockTable> = OnceLock::new();
+    TABLE.get_or_init(|| PublishKeyLockTable {
+        active: Mutex::new(HashSet::new()),
+        cv: Condvar::new(),
+    })
+}
+
+struct PublishKeyGuard {
+    key: PublishKey,
+}
+
+impl PublishKeyGuard {
+    /// Serialize concurrent in-process publishers for the same job key so one
+    /// pass cannot unlink another active pass's staging `.part` file.
+    fn acquire(req: &IngestPublishRequest<'_>) -> Self {
+        let key = PublishKey {
+            engine: req.engine.to_string(),
+            source_job_id: req.source_job_id.to_string(),
+            manifest_version: req.manifest_version,
+            source_identity: req.source_identity.to_string(),
+        };
+        let table = publish_key_lock_table();
+        let mut active = table
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while active.contains(&key) {
+            active = table
+                .cv
+                .wait(active)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        active.insert(key.clone());
+        Self { key }
+    }
+}
+
+impl Drop for PublishKeyGuard {
+    fn drop(&mut self) {
+        let table = publish_key_lock_table();
+        let mut active = table
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.remove(&self.key);
+        table.cv.notify_all();
+    }
+}
+
+fn publish_completed_file_inner(
+    conn: &Connection,
+    req: &IngestPublishRequest,
+    roots: &MediaRoots,
+    allow_compute_hash: bool,
+) -> Result<PublishResult> {
+    let _key_guard = PublishKeyGuard::acquire(req);
     // Acquire before resolving/creating the target directory. The guard stays
     // held through every return, even when a copy outlives its ledger lease.
     let _operation_lock = crate::pawchive_groups::lock_group_operations(conn, false)?;
@@ -813,9 +888,9 @@ pub fn publish_completed_file(
     ensure_ingest_publish_schema(conn)?;
     let target_str = req.target_path.to_string_lossy().to_string();
 
-    let existing: Option<(i64, String, Option<i64>, String)> = conn
+    let existing: Option<(i64, String, Option<i64>, String, String)> = conn
         .query_row(
-            "SELECT id, stage, item_id, private_temp_path FROM download_publish_jobs
+            "SELECT id, stage, item_id, private_temp_path, expected_blake3 FROM download_publish_jobs
              WHERE engine = ?1 AND source_job_id = ?2 AND source_identity = ?3 AND manifest_version = ?4",
             params![
                 req.engine,
@@ -823,35 +898,65 @@ pub fn publish_completed_file(
                 req.source_identity,
                 req.manifest_version
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
 
+    let mut effective_expected_blake3 = req.expected_blake3.to_string();
+    let compute_source_hash_once = || -> Result<String> {
+        let mut src = File::open(req.source_path)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hasher.finalize().to_hex().to_string())
+    };
+
     let job_id = match existing {
-        Some((id, stage_str, _, _private_temp_path)) => {
+        Some((id, stage_str, _, _private_temp_path, stored_blake3)) => {
             let stage = PublishStage::parse(&stage_str).unwrap_or(PublishStage::Failed);
+            if effective_expected_blake3.is_empty() && allow_compute_hash {
+                if matches!(stage, PublishStage::Published | PublishStage::Ingested)
+                    && !stored_blake3.is_empty()
+                {
+                    effective_expected_blake3 = stored_blake3;
+                } else if req.target_path.is_file() {
+                    effective_expected_blake3 =
+                        if !stored_blake3.is_empty() && stage != PublishStage::Failed {
+                            stored_blake3
+                        } else {
+                            compute_source_hash_once()?
+                        };
+                }
+            }
             if matches!(stage, PublishStage::Published | PublishStage::Ingested) {
-                // Already published. Repeat the call idempotently when the file
-                // is still the one this job wrote, and refuse to touch anything
-                // else that now sits at the target.
                 if req.target_path.is_file() {
                     if file_matches_artifact(
                         req.target_path,
                         req.expected_length,
-                        req.expected_blake3,
+                        &effective_expected_blake3,
                     )? {
                         return Ok(PublishResult {
                             job_id: id,
                             published_path: req.target_path.to_path_buf(),
                             stage,
-                            blake3_hash: req.expected_blake3.to_string(),
+                            blake3_hash: effective_expected_blake3,
                             file_length: req.expected_length,
                         });
                     }
-                    // The refusal is correct (the file is not this job's
-                    // artifact), but it used to leave no trace on the job row:
-                    // a publish blocked forever by an occupied target read as a
-                    // healthy `published` job.
                     let message = format!(
                         "target path holds a different file: refuse to overwrite {:?}",
                         req.target_path
@@ -864,29 +969,49 @@ pub fn publish_completed_file(
                     );
                     return Err(anyhow!("{}", message));
                 }
-                // The file is gone: this job may publish again.
+                if stage == PublishStage::Ingested {
+                    // `ingested` is strictly terminal: never regress it back
+                    // to `verified` even when the indexed library file moved or
+                    // vanished on disk.
+                    let message = format!(
+                        "ingested job {id} target file is missing; refusing to regress terminal stage: {:?}",
+                        req.target_path
+                    );
+                    let _ = conn.execute(
+                        "UPDATE download_publish_jobs
+                         SET error_message = ?1, updated_at = strftime('%s','now')
+                         WHERE id = ?2",
+                        params![message, id],
+                    );
+                    return Err(anyhow!("{}", message));
+                }
             } else if req.target_path.is_file() {
-                // A crash between the final link and the ledger write leaves the
-                // target in place while the row still says `verified` or
-                // `staged`. The artifact is identified by its content, not by
-                // its name, so this job's own publish is recognised and the
-                // ledger is completed — while a file that is not this artifact
-                // is still refused rather than replaced.
-                if file_matches_artifact(req.target_path, req.expected_length, req.expected_blake3)
-                    .unwrap_or(false)
+                if file_matches_artifact(
+                    req.target_path,
+                    req.expected_length,
+                    &effective_expected_blake3,
+                )
+                .unwrap_or(false)
                 {
                     conn.execute(
                         "UPDATE download_publish_jobs
                          SET stage = 'published', private_temp_path = '', error_message = NULL,
+                             target_path = ?3, expected_length = ?4,
+                             expected_blake3 = CASE WHEN ?2 != '' THEN ?2 ELSE expected_blake3 END,
                              updated_at = strftime('%s','now')
                          WHERE id = ?1",
-                        params![id],
+                        params![
+                            id,
+                            effective_expected_blake3,
+                            target_str,
+                            req.expected_length as i64
+                        ],
                     )?;
                     return Ok(PublishResult {
                         job_id: id,
                         published_path: req.target_path.to_path_buf(),
                         stage: PublishStage::Published,
-                        blake3_hash: req.expected_blake3.to_string(),
+                        blake3_hash: effective_expected_blake3,
                         file_length: req.expected_length,
                     });
                 }
@@ -902,47 +1027,58 @@ pub fn publish_completed_file(
                 );
                 return Err(anyhow!("{}", message));
             }
-            // The staging file of the interrupted attempt is this job's own
-            // and is replaced below; leaving it would accumulate one part file
-            // per retry. A concurrent publisher of the same key can be writing
-            // it, but the failure paths below are stage-guarded, so the worst
-            // case of deleting under it is one wasted copy — never a ledger
-            // that contradicts the disk.
-            if !_private_temp_path.trim().is_empty() {
-                let _ = std::fs::remove_file(&_private_temp_path);
-            }
-            // CAS on the stage this pass read: a concurrent publisher of the
-            // same key may have carried the row to `published` between the
-            // read above and here, and an unconditional write used to stomp
-            // that back to `verified` — after which this pass's occupied
-            // target failure passed its own guard and left a correct file
-            // marked failed, re-fetched by reconcile forever. When the CAS
-            // loses, the winner's state decides: its published artifact is
-            // answered idempotently, a foreign file is refused, and a target
-            // that is still absent re-enters the staging flow.
+            // Perform the CAS transition *before* touching `_private_temp_path`
+            // so a concurrent publisher whose stage moved under us never loses
+            // its active `.part` file. Keep `target_path`, `expected_length`,
+            // and `expected_blake3` aligned with this retry's request.
             let re_staged = conn.execute(
-                "UPDATE download_publish_jobs SET stage = 'verified', private_temp_path = '', error_message = NULL, updated_at = strftime('%s','now') WHERE id = ?1 AND stage = ?2",
-                params![id, stage_str],
+                "UPDATE download_publish_jobs
+                 SET stage = 'verified',
+                     target_path = ?3,
+                     expected_length = ?4,
+                     expected_blake3 = CASE WHEN ?5 != '' THEN ?5 ELSE expected_blake3 END,
+                     private_temp_path = '',
+                     error_message = NULL,
+                     updated_at = strftime('%s','now')
+                 WHERE id = ?1 AND stage = ?2 AND stage != 'ingested'",
+                params![
+                    id,
+                    stage_str,
+                    target_str,
+                    req.expected_length as i64,
+                    effective_expected_blake3
+                ],
             )?;
-            if re_staged == 0 {
-                let (current_stage, _): (String, Option<i64>) = conn.query_row(
-                    "SELECT stage, item_id FROM download_publish_jobs WHERE id = ?1",
+            if re_staged == 1 {
+                if !_private_temp_path.trim().is_empty() {
+                    let _ = std::fs::remove_file(&_private_temp_path);
+                }
+            } else {
+                let (current_stage, _, winner_hash): (String, Option<i64>, String) = conn.query_row(
+                    "SELECT stage, item_id, expected_blake3 FROM download_publish_jobs WHERE id = ?1",
                     params![id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;
+                if effective_expected_blake3.is_empty() && allow_compute_hash {
+                    if !winner_hash.is_empty() {
+                        effective_expected_blake3 = winner_hash;
+                    } else if req.target_path.is_file() {
+                        effective_expected_blake3 = compute_source_hash_once()?;
+                    }
+                }
                 match PublishStage::parse(&current_stage) {
                     Some(stage @ (PublishStage::Published | PublishStage::Ingested)) => {
                         if req.target_path.is_file() {
                             if file_matches_artifact(
                                 req.target_path,
                                 req.expected_length,
-                                req.expected_blake3,
+                                &effective_expected_blake3,
                             )? {
                                 return Ok(PublishResult {
                                     job_id: id,
                                     published_path: req.target_path.to_path_buf(),
                                     stage,
-                                    blake3_hash: req.expected_blake3.to_string(),
+                                    blake3_hash: effective_expected_blake3,
                                     file_length: req.expected_length,
                                 });
                             }
@@ -958,22 +1094,33 @@ pub fn publish_completed_file(
                             );
                             return Err(anyhow!("{}", message));
                         }
-                        // The winner's file is gone the same way ours was:
-                        // continue staging, leaving the row's stage as it is.
+                        if stage == PublishStage::Ingested {
+                            let message = format!(
+                                "ingested job {id} target file is missing; refusing to regress terminal stage: {:?}",
+                                req.target_path
+                            );
+                            let _ = conn.execute(
+                                "UPDATE download_publish_jobs
+                                 SET error_message = ?1, updated_at = strftime('%s','now')
+                                 WHERE id = ?2",
+                                params![message, id],
+                            );
+                            return Err(anyhow!("{}", message));
+                        }
+                        return Err(anyhow!(
+                            "publish job {id} target disappeared after concurrent {current_stage} transition"
+                        ));
                     }
                     _ => {
-                        conn.execute(
-                            "UPDATE download_publish_jobs SET stage = 'verified', private_temp_path = '', error_message = NULL, updated_at = strftime('%s','now') WHERE id = ?1",
-                            params![id],
-                        )?;
+                        return Err(anyhow!(
+                            "publish job {id} changed stage concurrently to {current_stage}"
+                        ));
                     }
                 }
             }
             id
         }
         None => {
-            // A file this ledger never wrote is somebody else's, and is never
-            // overwritten.
             if req.target_path.exists() {
                 return Err(anyhow!(
                     "target path already exists: refuse to overwrite {:?}",
@@ -990,7 +1137,7 @@ pub fn publish_completed_file(
                     req.manifest_version,
                     req.source_identity,
                     req.expected_length as i64,
-                    req.expected_blake3,
+                    effective_expected_blake3,
                     target_str,
                 ],
             )?;
@@ -1063,10 +1210,15 @@ pub fn publish_completed_file(
         // attempt's and the startup sweep skips it as unattributed. Recording
         // first inverts the gap — a kill then leaves a row naming a file that
         // does not exist, which the retry clears harmlessly.
-        conn.execute(
-            "UPDATE download_publish_jobs SET private_temp_path = ?1, updated_at = strftime('%s','now') WHERE id = ?2",
+        let recorded = conn.execute(
+            "UPDATE download_publish_jobs SET private_temp_path = ?1, updated_at = strftime('%s','now') WHERE id = ?2 AND stage NOT IN ('published', 'ingested')",
             params![temp_path_str, job_id],
         )?;
+        if recorded != 1 {
+            return Err(anyhow!(
+                "publish job {job_id} became terminal before staging copy began"
+            ));
+        }
 
         let mut dst_file = OpenOptions::new()
             .write(true)
@@ -1086,7 +1238,6 @@ pub fn publish_completed_file(
             hasher.update(&buffer[..read_bytes]);
             dst_file.write_all(&buffer[..read_bytes])?;
             total_bytes += read_bytes as u64;
-
         }
 
         dst_file.sync_all()?;
@@ -1100,11 +1251,13 @@ pub fn publish_completed_file(
             ));
         }
 
-        if !computed_hash.eq_ignore_ascii_case(req.expected_blake3) {
+        if !(allow_compute_hash && effective_expected_blake3.is_empty())
+            && !computed_hash.eq_ignore_ascii_case(&effective_expected_blake3)
+        {
             return Err(anyhow!(
                 "blake3 hash mismatch: computed {}, expected {}",
                 computed_hash,
-                req.expected_blake3
+                effective_expected_blake3
             ));
         }
 
@@ -1177,10 +1330,25 @@ pub fn publish_completed_file(
 
     // Update job stage to staged. Guarded like the failure writes: a row
     // another publisher already carried to published/ingested must not be
-    // regressed by a pass that was staging at the same time.
+    // regressed by a pass that was staging at the same time. Always keep
+    // `target_path`, `expected_length`, and `expected_blake3` in sync with the
+    // staged bytes so retried jobs never leave stale path/size metadata behind.
     conn.execute(
-        "UPDATE download_publish_jobs SET stage = 'staged', private_temp_path = ?1, updated_at = strftime('%s','now') WHERE id = ?2 AND stage NOT IN ('published', 'ingested')",
-        params![temp_path_str, job_id],
+        "UPDATE download_publish_jobs
+         SET stage = 'staged',
+             private_temp_path = ?1,
+             target_path = ?4,
+             expected_length = ?5,
+             expected_blake3 = ?3,
+             updated_at = strftime('%s','now')
+         WHERE id = ?2 AND stage NOT IN ('published', 'ingested')",
+        params![
+            temp_path_str,
+            job_id,
+            computed_hash,
+            target_str,
+            total_bytes as i64
+        ],
     )?;
 
     // 5. Atomic publish. `link` refuses an occupied target atomically, so a
@@ -1216,7 +1384,6 @@ pub fn publish_completed_file(
         return Err(err);
     }
 
-
     if let Err(err) = fsync_dir(target_parent) {
         let err_msg = format!("failed to sync directory to disk: {err:#}");
         let _ = conn.execute(
@@ -1229,10 +1396,19 @@ pub fn publish_completed_file(
     // 6. Update stage to published. An `ingested` row is further along than
     // this pass and must not be pulled back; a `published` row is re-asserted
     // (this pass just created the file, so the previous published claim was
-    // the vanished-file fall-through).
+    // the vanished-file fall-through). Always update `target_path`,
+    // `expected_length`, and `expected_blake3` to match the published bytes.
     conn.execute(
-        "UPDATE download_publish_jobs SET stage = 'published', private_temp_path = '', error_message = NULL, updated_at = strftime('%s','now') WHERE id = ?1 AND stage != 'ingested'",
-        params![job_id],
+        "UPDATE download_publish_jobs
+         SET stage = 'published',
+             private_temp_path = '',
+             error_message = NULL,
+             target_path = ?3,
+             expected_length = ?4,
+             expected_blake3 = ?2,
+             updated_at = strftime('%s','now')
+         WHERE id = ?1 AND stage != 'ingested'",
+        params![job_id, computed_hash, target_str, total_bytes as i64],
     )?;
 
     Ok(PublishResult {
@@ -1283,37 +1459,36 @@ pub fn mark_job_delivered_unindexed(conn: &Connection, job_id: i64) -> Result<()
 }
 
 pub fn mark_job_ingested(conn: &Connection, job_id: i64, item_id: i64) -> Result<()> {
-    let has_error_col = conn
-        .prepare("PRAGMA table_info(download_publish_jobs)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .any(|col| col.as_deref() == Ok("error_message"));
-
-    let update_sql = if has_error_col {
+    let (updated, has_error_col) = match conn.prepare_cached(
         "UPDATE download_publish_jobs SET stage = 'ingested', item_id = ?1, error_message = '', updated_at = strftime('%s','now')
-         WHERE id = ?2 AND stage = 'published'"
-    } else {
-        "UPDATE download_publish_jobs SET stage = 'ingested', item_id = ?1, updated_at = strftime('%s','now')
-         WHERE id = ?2 AND stage = 'published'"
+         WHERE id = ?2 AND stage = 'published'",
+    ) {
+        Ok(mut stmt) => (stmt.execute(params![item_id, job_id])?, true),
+        Err(err) if err.to_string().contains("no such column: error_message") => (
+            conn.prepare_cached(
+                "UPDATE download_publish_jobs SET stage = 'ingested', item_id = ?1, updated_at = strftime('%s','now')
+                 WHERE id = ?2 AND stage = 'published'",
+            )?
+            .execute(params![item_id, job_id])?,
+            false,
+        ),
+        Err(err) => return Err(err.into()),
     };
-    let updated = conn.execute(update_sql, params![item_id, job_id])?;
     if updated > 0 {
         return Ok(());
     }
     let existing: Option<(String, Option<i64>)> = conn
-        .query_row(
-            "SELECT stage, item_id FROM download_publish_jobs WHERE id = ?1",
-            params![job_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        .prepare_cached("SELECT stage, item_id FROM download_publish_jobs WHERE id = ?1")?
+        .query_row(params![job_id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     match existing {
         Some((stage, item)) if stage == "ingested" && item == Some(item_id) => {
             if has_error_col {
-                conn.execute(
+                conn.prepare_cached(
                     "UPDATE download_publish_jobs SET error_message = '', updated_at = strftime('%s','now')
                      WHERE id = ?1 AND error_message != ''",
-                    params![job_id],
-                )?;
+                )?
+                .execute(params![job_id])?;
             }
             Ok(())
         }

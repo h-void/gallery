@@ -29,22 +29,23 @@ pub fn similarity_matrix(vectors: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
             return Err(anyhow!("vectors must contain only finite values"));
         }
     }
+    let mut flat = Vec::with_capacity(n * dim);
+    for vector in vectors {
+        flat.extend_from_slice(vector);
+    }
     let mut scores = vec![vec![0.0f32; n]; n];
     for i in 0..n {
-        let vi = &vectors[i];
+        let vi = &flat[i * dim..(i + 1) * dim];
         // The matrix is symmetric: compute each pair once and mirror it.
-        scores[i][i] = dot(vi, vi);
+        scores[i][i] = crate::character_clusters::dot(vi, vi);
         for j in (i + 1)..n {
-            let value = dot(vi, &vectors[j]);
+            let vj = &flat[j * dim..(j + 1) * dim];
+            let value = crate::character_clusters::dot(vi, vj);
             scores[i][j] = value;
             scores[j][i] = value;
         }
     }
     Ok(scores)
-}
-
-fn dot(left: &[f32], right: &[f32]) -> f32 {
-    left.iter().zip(right).map(|(a, b)| a * b).sum()
 }
 
 /// JSON envelope for the HTTP route.

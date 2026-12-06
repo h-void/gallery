@@ -34,7 +34,7 @@ fn list_move_candidate_groups(
     sample_limit: i64,
 ) -> Result<Vec<GroupRow>> {
     let (where_sql, params) = move_candidate_where(status, false);
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "
         SELECT
             mc.id,
@@ -87,58 +87,7 @@ fn list_move_candidate_groups(
         HashSet::new()
     };
 
-    let mut total_stmt = conn.prepare(&format!(
-        "
-        WITH filtered AS (
-            SELECT
-                mc.id,
-                mc.item_id,
-                mc.scan_candidate_id,
-                COALESCE(mc.new_path, '') AS new_path,
-                mc.reason,
-                mc.artist_id AS candidate_artist_id,
-                i.artist_id AS item_artist_id,
-                i.id AS source_item_exists,
-                i.missing AS source_item_missing,
-                sc.id AS sc_id,
-                sc.status AS sc_status,
-                sc.file_path AS sc_path
-            FROM move_candidates mc
-            LEFT JOIN items i ON i.id = mc.item_id
-            LEFT JOIN scan_candidates sc ON sc.id = mc.scan_candidate_id
-            WHERE {where_sql}
-        ),
-        live AS (
-            SELECT * FROM filtered f
-            WHERE (f.item_id IS NULL OR f.source_item_exists IS NOT NULL)
-              AND (f.scan_candidate_id IS NULL OR f.sc_id IS NOT NULL)
-              AND (f.sc_id IS NULL OR f.sc_status IN ('pending','candidate'))
-              AND (f.sc_id IS NULL OR COALESCE(f.sc_path, '') = f.new_path)
-              AND (f.source_item_exists IS NULL OR COALESCE(f.source_item_missing, 0) = 1)
-        )
-        SELECT
-            live.item_artist_id,
-            ia.name,
-            ia.path,
-            live.candidate_artist_id,
-            ca.name,
-            ca.path,
-            live.reason,
-            COUNT(*) AS candidate_count,
-            SUM(CASE WHEN (
-                    (live.scan_candidate_id IS NOT NULL AND
-                     (SELECT COUNT(*) FROM live l2
-                      WHERE l2.scan_candidate_id = live.scan_candidate_id) > 1)
-                 OR (live.new_path <> '' AND
-                     (SELECT COUNT(*) FROM live l3 WHERE l3.new_path = live.new_path) > 1)
-                ) THEN 1 ELSE 0 END) AS blocked_count
-        FROM live
-        LEFT JOIN artists ia ON ia.id = live.item_artist_id
-        LEFT JOIN artists ca ON ca.id = live.candidate_artist_id
-        GROUP BY live.item_artist_id, ia.name, ia.path,
-                 live.candidate_artist_id, ca.name, ca.path, live.reason
-        ",
-    ))?;
+    let mut total_stmt = conn.prepare_cached(&move_group_totals_sql(&where_sql))?;
     let totals: GroupTotals = total_stmt
         .query_map(rusqlite::params_from_iter(params.iter()), |row| {
             Ok((
@@ -273,6 +222,72 @@ fn list_move_candidate_groups(
 /// Per-group aggregate row: (candidate_count, blocked_count, identity).
 type GroupTotals = HashMap<(Option<i64>, Option<i64>, String), (i64, i64, GroupIdentity)>;
 
+fn move_group_totals_sql(where_sql: &str) -> String {
+    format!(
+        "
+        WITH filtered AS (
+            SELECT
+                mc.id,
+                mc.item_id,
+                mc.scan_candidate_id,
+                COALESCE(mc.new_path, '') AS new_path,
+                mc.reason,
+                mc.artist_id AS candidate_artist_id,
+                i.artist_id AS item_artist_id,
+                i.id AS source_item_exists,
+                i.missing AS source_item_missing,
+                sc.id AS sc_id,
+                sc.status AS sc_status,
+                sc.file_path AS sc_path
+            FROM move_candidates mc
+            LEFT JOIN items i ON i.id = mc.item_id
+            LEFT JOIN scan_candidates sc ON sc.id = mc.scan_candidate_id
+            WHERE {where_sql}
+        ),
+        live AS (
+            SELECT * FROM filtered f
+            WHERE (f.item_id IS NULL OR f.source_item_exists IS NOT NULL)
+              AND (f.scan_candidate_id IS NULL OR f.sc_id IS NOT NULL)
+              AND (f.sc_id IS NULL OR f.sc_status IN ('pending','candidate'))
+              AND (f.sc_id IS NULL OR COALESCE(f.sc_path, '') = f.new_path)
+              AND (f.source_item_exists IS NULL OR f.source_item_missing = 1)
+        ),
+        annotated AS (
+            SELECT
+                live.*,
+                CASE
+                    WHEN live.scan_candidate_id IS NOT NULL
+                    THEN COUNT(*) OVER (PARTITION BY live.scan_candidate_id)
+                    ELSE 0
+                END AS scan_cand_dup_count,
+                CASE
+                    WHEN live.new_path <> ''
+                    THEN COUNT(*) OVER (PARTITION BY live.new_path)
+                    ELSE 0
+                END AS new_path_dup_count
+            FROM live
+        )
+        SELECT
+            annotated.item_artist_id,
+            ia.name,
+            ia.path,
+            annotated.candidate_artist_id,
+            ca.name,
+            ca.path,
+            annotated.reason,
+            COUNT(*) AS candidate_count,
+            SUM(CASE WHEN annotated.scan_cand_dup_count > 1
+                       OR annotated.new_path_dup_count > 1
+                THEN 1 ELSE 0 END) AS blocked_count
+        FROM annotated
+        LEFT JOIN artists ia ON ia.id = annotated.item_artist_id
+        LEFT JOIN artists ca ON ca.id = annotated.candidate_artist_id
+        GROUP BY annotated.item_artist_id, ia.name, ia.path,
+                 annotated.candidate_artist_id, ca.name, ca.path, annotated.reason
+        "
+    )
+}
+
 /// Artist names/paths attached to an aggregate group row.
 struct GroupIdentity {
     item_artist_name: String,
@@ -280,6 +295,8 @@ struct GroupIdentity {
     candidate_artist_name: String,
     candidate_artist_path: String,
 }
+
+const SAMPLE_MOVE_CHUNK_SIZE: usize = 500;
 
 fn sample_moves_by_id(
     conn: &Connection,
@@ -289,19 +306,27 @@ fn sample_moves_by_id(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let rows = query_move_rows(
-        conn,
-        roots,
-        &format!(
-            "
-            SELECT *
-            FROM move_candidates
-            WHERE id IN ({placeholders})
-            ORDER BY created_at, id
-            "
-        ),
-        rusqlite::params_from_iter(ids.iter()),
-    )?;
-    Ok(rows.into_iter().map(|row| (row.id, row)).collect())
+    let mut by_id = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(SAMPLE_MOVE_CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let rows = query_move_rows(
+            conn,
+            roots,
+            &format!(
+                "
+                SELECT *
+                FROM move_candidates
+                WHERE id IN ({placeholders})
+                ORDER BY created_at, id
+                "
+            ),
+            rusqlite::params_from_iter(chunk.iter()),
+        )?;
+        for row in rows {
+            by_id.insert(row.id, row);
+        }
+    }
+    Ok(by_id)
 }

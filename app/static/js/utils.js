@@ -43,17 +43,142 @@ export function compareCharacterNames(a = '', b = '') {
   return compareNameParts(a, b);
 }
 
-export function searchableTextMatches(query, ...values) {
+function canonicalizeSearchDates(text) {
+  return text.replace(
+    /((?:19|20)\d{2})\s*(?:[-./_]\s*(\d{1,2})(?:\s*[-./_]\s*(\d{1,2}))?|年\s*(\d{1,2})\s*月(?:\s*(\d{1,2})\s*日?)?)/g,
+    (match, year, m1, d1, m2, d2) => {
+      const month = Number(m1 || m2 || 0);
+      if (month < 1 || month > 12) return match;
+      const mm = String(month).padStart(2, '0');
+      const rawDay = d1 || d2;
+      if (rawDay !== undefined && rawDay !== '') {
+        const day = Number(rawDay);
+        if (day < 1 || day > 31) return match;
+        return `${year}-${mm}-${String(day).padStart(2, '0')}`;
+      }
+      return `${year}-${mm}`;
+    },
+  );
+}
+
+const SEARCH_CANDIDATE_CACHE = new Map();
+const MAX_SEARCH_CANDIDATE_CACHE = 4096;
+
+function normalizeSearchCandidate(value) {
+  const raw = typeof value === 'string' ? value : (value === null || value === undefined ? '' : String(value));
+  if (!raw) return null;
+  const cached = SEARCH_CANDIDATE_CACHE.get(raw);
+  if (cached !== undefined) return cached;
+  const text = raw.toLowerCase();
+  const noSpace = /\s/.test(text) ? text.replace(/\s+/g, '') : text;
+  const canon = /(?:\d{4})/.test(text) ? canonicalizeSearchDates(text) : text;
+  const sepFree = /[\s\-./_]/.test(canon) ? canon.replace(/[\s\-./_]+/g, '') : canon;
+  const entry = {text, noSpace, canon, sepFree};
+  if (SEARCH_CANDIDATE_CACHE.size >= MAX_SEARCH_CANDIDATE_CACHE) {
+    SEARCH_CANDIDATE_CACHE.clear();
+  }
+  SEARCH_CANDIDATE_CACHE.set(raw, entry);
+  return entry;
+}
+
+function compileSearchNeedle(needle) {
+  const compact = /\s/.test(needle) ? needle.replace(/\s+/g, '') : needle;
+  const canon = /(?:\d{4})/.test(needle) ? canonicalizeSearchDates(needle) : needle;
+  const sepFree = /[\s\-./_]/.test(canon) ? canon.replace(/[\s\-./_]+/g, '') : canon;
+  return {
+    needle,
+    compact,
+    canon,
+    sepFree,
+    hasCompact: Boolean(compact && compact !== needle),
+    hasCanon: canon !== needle,
+    hasSepFree: sepFree.length >= 2,
+    sepFreeDiffers: sepFree !== needle,
+  };
+}
+
+export function prepareSearchQuery(query) {
   const needle = String(query || '').trim().toLowerCase();
-  if (!needle) return true;
-  const compactNeedle = needle.replace(/\s+/g, '');
-  return values.some(value => {
-    const text = String(value || '').toLowerCase();
-    if (text.includes(needle)) return true;
-    if (!compactNeedle) return false;
-    if (compactNeedle === needle && !/\s/.test(text)) return false;
-    return text.replace(/\s+/g, '').includes(compactNeedle);
-  });
+  if (!needle) return null;
+  const whole = compileSearchNeedle(needle);
+  let tokens = null;
+  if (/\s/.test(needle)) {
+    const parts = needle.split(/\s+/).filter(Boolean);
+    if (parts.length > 1) {
+      tokens = parts.map(compileSearchNeedle);
+    }
+  }
+  return {needle, whole, tokens};
+}
+
+function compiledNeedleMatches(spec, candidates) {
+  const {needle, compact, canon, sepFree, hasCompact, hasCanon, hasSepFree, sepFreeDiffers} = spec;
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    if (!c) continue;
+    if (c.text.includes(needle)) return true;
+    if (compact && (hasCompact || c.noSpace !== c.text) && c.noSpace.includes(compact)) {
+      return true;
+    }
+    if (hasCanon && c.canon.includes(canon)) return true;
+    if (hasSepFree && (sepFreeDiffers || c.sepFree !== c.text) && c.sepFree.includes(sepFree)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function preparedSearchMatches(prepared, ...values) {
+  if (!prepared) return true;
+  const candidates = [];
+  for (let i = 0; i < values.length; i++) {
+    const c = normalizeSearchCandidate(values[i]);
+    if (c) candidates.push(c);
+  }
+  if (candidates.length === 0) return false;
+  if (compiledNeedleMatches(prepared.whole, candidates)) return true;
+  if (prepared.tokens) {
+    for (let i = 0; i < prepared.tokens.length; i++) {
+      if (!compiledNeedleMatches(prepared.tokens[i], candidates)) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function searchableTextMatches(query, ...values) {
+  const prepared = prepareSearchQuery(query);
+  if (!prepared) return true;
+  return preparedSearchMatches(prepared, ...values);
+}
+
+export function setHtmlIfChanged(el, html) {
+  if (!el) return false;
+  const next = String(html ?? '');
+  const hasChildren = el.childNodes ? el.childNodes.length > 0 : (el.innerHTML !== '');
+  if (el.__lastRenderedHtml === next && (next === '' ? !hasChildren : hasChildren)) {
+    return false;
+  }
+  el.__lastRenderedHtml = next;
+  el.innerHTML = next;
+  return true;
+}
+
+export function fileExtensionLabel(nameOrPath, fallback = '') {
+  const base = String(nameOrPath || '').trim().split(/[\\/]/).pop() || '';
+  if (!base) return fallback;
+  const tarMatch = base.match(/\.tar\.(gz|bz2|xz)$/i);
+  if (tarMatch) return `TAR.${tarMatch[1].toUpperCase()}`;
+  const splitMatch = base.match(/\.([a-z0-9]{1,8})\.\d{3,4}$/i);
+  if (splitMatch && /^(?:7z|zip|rar|tar|gz|bz2|xz)$/i.test(splitMatch[1])) {
+    return splitMatch[1].toUpperCase();
+  }
+  const dot = base.lastIndexOf('.');
+  if (dot > 0 && dot < base.length - 1) {
+    const ext = base.slice(dot + 1).trim();
+    if (/^[a-z0-9]{1,12}$/i.test(ext)) return ext.toUpperCase();
+  }
+  return fallback;
 }
 
 export function artistIdNumber(value) {
@@ -155,8 +280,21 @@ export async function copyText(text) {
 }
 
 export function debounce(fn, ms) {
-  let timer;
-  return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), ms); };
+  let timer = null;
+  const debounced = (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      fn(...args);
+    }, ms);
+  };
+  debounced.cancel = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  return debounced;
 }
 
 export function isAbortError(error) {

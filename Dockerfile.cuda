@@ -9,15 +9,24 @@ FROM python:3.12-slim-bookworm AS ort
 
 WORKDIR /src
 COPY tools/_fetch_ort_openvino_libs.py ./fetch_ort.py
-RUN python ./fetch_ort.py --dest /tmp/ort-full --cache /tmp/ort-wheel \
-    && mkdir -p /opt/ort \
-    && cp /tmp/ort-full/libonnxruntime.so.1.24.1 /opt/ort/ \
-    && ln -s libonnxruntime.so.1.24.1 /opt/ort/libonnxruntime.so.1 \
-    && ln -s libonnxruntime.so.1 /opt/ort/libonnxruntime.so
+RUN python ./fetch_ort.py --dest /opt/ort --cache /tmp/ort-wheel \
+    && rm -rf /tmp/ort-wheel /opt/ort/VERSION.txt \
+    && test -f /opt/ort/libonnxruntime.so.1.24.1 \
+    && test -L /opt/ort/libonnxruntime.so.1 \
+    && test -f /opt/ort/libonnxruntime_providers_openvino.so \
+    && test -f /opt/ort/libopenvino_intel_gpu_plugin.so
+
+FROM python:3.12-slim-bookworm AS sevenzip
+
+WORKDIR /src
+COPY tools/_fetch_7z_binary.py ./fetch_7z.py
+RUN python ./fetch_7z.py --linux --dest /opt/7z \
+    && test -x /opt/7z/7zz
 
 FROM rust:1-bookworm AS builder
 
 WORKDIR /src
+ENV RUST_MIN_STACK=67108864
 COPY rust/gallery_accel/Cargo.toml rust/gallery_accel/Cargo.lock ./
 COPY rust/gallery_accel/src/ ./src/
 RUN cargo build --release --locked
@@ -58,11 +67,12 @@ RUN echo "deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://
 
 WORKDIR /opt/gallery
 COPY --from=builder /src/target/release/gallery_accel /usr/local/bin/gallery-accel
+COPY --from=sevenzip /opt/7z/7zz /usr/local/bin/7zz
 COPY --from=ort /opt/ort/ ./lib/
 COPY app/static/ ./static/
 COPY docker-entrypoint.sh ./docker-entrypoint.sh
 COPY LICENSE ./LICENSE
-COPY fnpack/app/licenses/ONNXRUNTIME_LICENSE.txt fnpack/app/licenses/ONNXRUNTIME_THIRD_PARTY_NOTICES.txt ./licenses/
+COPY fnpack/app/licenses/7ZIP_LICENSE.txt fnpack/app/licenses/ONNXRUNTIME_LICENSE.txt fnpack/app/licenses/ONNXRUNTIME_THIRD_PARTY_NOTICES.txt fnpack/app/licenses/OPENVINO_LICENSE.txt fnpack/app/licenses/OPENVINO_THIRD_PARTY_PROGRAMS.txt fnpack/app/licenses/RUST_THIRD_PARTY_LICENSES.yml ./licenses/
 
 RUN mkdir -p /gallery/data/logs /gallery/data/db-backups \
         /gallery/cache/video-frames /gallery/cache/transcode-cache \

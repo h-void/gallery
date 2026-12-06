@@ -141,7 +141,8 @@ pub fn list_subscription_posts(
         None
     };
 
-    let evidence = load_post_evidence(conn, Some(subscription_id), None, &settings)?;
+    let page_ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+    let evidence = load_post_evidence_for_ids(conn, &page_ids, &settings)?;
     let by_post: std::collections::HashMap<i64, PostAssessment> = evidence
         .iter()
         .map(|row| (row.post_db_id, derive_assessment(row)))
@@ -361,23 +362,8 @@ fn decode_stable_cursor(raw: &str) -> Result<(String, i64)> {
     Ok((day.to_string(), id))
 }
 
-/// Where a day sits in the list's order: undated posts sort after dated ones.
-fn stable_undated_rank(day: &str) -> u8 {
-    if day.is_empty() {
-        1
-    } else {
-        0
-    }
-}
-
-/// Whether `row`'s key sorts strictly after the cursor key.
-fn stable_key_after(row_day: &str, row_id: i64, cursor_day: &str, cursor_id: i64) -> bool {
-    (stable_undated_rank(row_day), row_day, row_id)
-        > (stable_undated_rank(cursor_day), cursor_day, cursor_id)
-}
-
-/// One row of the filtered set, before the page is cut out of it.
-struct StableSetRow {
+/// One row of the paginated page, read with SQL `LIMIT`.
+struct StablePageRow {
     id: i64,
     subscription_id: i64,
     post_id: String,
@@ -392,21 +378,240 @@ struct StableSetRow {
     external_links: Option<String>,
 }
 
-/// Identity digest of the filtered set, over its ordered rows.
+/// Sargable SQL `WHERE` clause builder shared by [`list_filtered_post_ids`] and
+/// [`list_artist_posts_page`].
 ///
-/// The day is part of it on purpose: two rows with the same id and manifest
-/// version but a different day are not the same walk, because the day is the
-/// first half of the sort key and moving it moves the row's position.
-fn stable_snapshot_revision(rows: &[StableSetRow]) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&(rows.len() as u64).to_le_bytes());
-    for row in rows {
-        hasher.update(&row.id.to_le_bytes());
-        hasher.update(&row.manifest_version.to_le_bytes());
-        hasher.update(&(row.day.len() as u64).to_le_bytes());
-        hasher.update(row.day.as_bytes());
+/// Emitting clauses only for active filters lets SQLite use indexes on
+/// `kemono_posts(subscription_id)`, `kemono_posts(assessment_state, id)`, and
+/// `kemono_subscriptions(artist_id)` instead of falling back to full-table
+/// scans caused by `(?N IS NULL OR col = ?N)`.
+struct PostListWhere {
+    clauses: Vec<String>,
+    params: Vec<rusqlite::types::Value>,
+}
+
+impl PostListWhere {
+    fn build(
+        subscription_id: Option<i64>,
+        filter: &PostListFilter,
+        post_day: &str,
+        has_external_links: &str,
+    ) -> Self {
+        let non_empty = |value: Option<&str>| {
+            value
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let day_filter = non_empty(filter.day.as_deref());
+        let state_filter = non_empty(filter.state.as_deref());
+        let search_filter = non_empty(filter.search.as_deref());
+
+        let mut clauses: Vec<String> = Vec::new();
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(sub_id) = subscription_id {
+            params.push(rusqlite::types::Value::Integer(sub_id));
+            clauses.push(format!("p.subscription_id = ?{}", params.len()));
+        }
+        if let Some(day) = day_filter {
+            params.push(rusqlite::types::Value::Text(day));
+            clauses.push(format!("{post_day} = ?{}", params.len()));
+        }
+        if let Some(state) = state_filter {
+            match state.as_str() {
+                "missing" => clauses.push(
+                    "p.assessment_state IN ('pending', 'partial', 'unverified', 'unavailable', 'unassessed', 'external')"
+                        .to_string(),
+                ),
+                "completed" => {
+                    clauses.push("p.assessment_state IN ('verified', 'confirmed')".to_string())
+                }
+                "external" => clauses.push(format!(
+                    "(p.assessment_state = 'external' OR {has_external_links} = 1)"
+                )),
+                _ => {
+                    params.push(rusqlite::types::Value::Text(state));
+                    clauses.push(format!("p.assessment_state = ?{}", params.len()));
+                }
+            }
+        }
+        if let Some(search) = search_filter {
+            params.push(rusqlite::types::Value::Text(search));
+            let idx = params.len();
+            clauses.push(format!(
+                "(instr(lower(COALESCE(p.title, '')), lower(?{idx})) > 0 \
+                  OR instr(lower(p.post_id), lower(?{idx})) > 0 \
+                  OR p.id = CAST(?{idx} AS INTEGER))"
+            ));
+        }
+        if let Some(artist_id) = filter.artist_id {
+            params.push(rusqlite::types::Value::Integer(artist_id));
+            clauses.push(format!("s.artist_id = ?{}", params.len()));
+        }
+
+        Self { clauses, params }
     }
-    format!("snap_{}", hasher.finalize().to_hex())
+
+    fn where_sql(&self) -> String {
+        if self.clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", self.clauses.join(" AND "))
+        }
+    }
+}
+
+/// RAII read savepoint so the aggregate (`total` + `snapshot_revision`) and
+/// paginated `SELECT` observe one consistent SQLite WAL snapshot even if a
+/// concurrent discovery round commits between them.
+struct ReadSavepoint<'a> {
+    conn: &'a Connection,
+    name: &'static str,
+    active: bool,
+}
+
+impl<'a> ReadSavepoint<'a> {
+    fn begin(conn: &'a Connection, name: &'static str) -> Result<Self> {
+        conn.execute_batch(&format!("SAVEPOINT {name}"))?;
+        Ok(Self {
+            conn,
+            name,
+            active: true,
+        })
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.active = false;
+        self.conn
+            .execute_batch(&format!("RELEASE SAVEPOINT {}", self.name))?;
+        Ok(())
+    }
+}
+
+impl Drop for ReadSavepoint<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self
+                .conn
+                .execute_batch(&format!("RELEASE SAVEPOINT {}", self.name));
+        }
+    }
+}
+
+/// Compute `total` and `snapshot_revision` in a single SQLite aggregate query
+/// without sorting or deserializing all matching rows into Rust.
+fn query_filtered_set_snapshot(
+    conn: &Connection,
+    where_clause: &PostListWhere,
+    post_day: &str,
+) -> Result<(usize, String)> {
+    let day_num =
+        format!("(ABS(COALESCE(CAST(replace({post_day}, '-', '') AS INTEGER), 0)) % 100000000)");
+    let where_sql = where_clause.where_sql();
+    let sql = format!(
+        "SELECT COUNT(*),
+                COALESCE(MIN(p.id), 0),
+                COALESCE(MAX(p.id), 0),
+                COALESCE(SUM(p.id & 1073741823), 0),
+                COALESCE(SUM((p.id >> 30) & 1073741823), 0),
+                COALESCE(SUM(p.manifest_version & 65535), 0),
+                COALESCE(SUM((p.manifest_version >> 16) & 65535), 0),
+                COALESCE(SUM((((p.id & 1048575) * 2654435761) & 1048575) * (p.manifest_version & 65535)), 0),
+                COALESCE(SUM({day_num}), 0),
+                COALESCE(SUM((((p.id & 1048575) * 2246822519) & 1048575) * ({day_num} & 65535)), 0),
+                COALESCE(SUM((((p.id & 1048575) * 3266489917) & 1048575) * (({day_num} >> 16) & 65535)), 0),
+                COALESCE(SUM(CASE WHEN {post_day} = '' THEN 1 ELSE 0 END), 0),
+                COALESCE(MIN({post_day}), ''),
+                COALESCE(MAX({post_day}), ''),
+                COALESCE(SUM(length({post_day})), 0)
+         FROM kemono_posts p
+         JOIN kemono_subscriptions s ON s.id = p.subscription_id
+         {where_sql}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    type SnapshotDigestRow = (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        String,
+        String,
+        i64,
+    );
+    let (
+        count,
+        min_id,
+        max_id,
+        sum_id_lo,
+        sum_id_hi,
+        sum_mv_lo,
+        sum_mv_hi,
+        mix_id_mv,
+        sum_day,
+        mix_id_day_lo,
+        mix_id_day_hi,
+        undated_count,
+        min_day,
+        max_day,
+        sum_day_len,
+    ): SnapshotDigestRow = stmt.query_row(
+        rusqlite::params_from_iter(where_clause.params.iter()),
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+                row.get(10)?,
+                row.get(11)?,
+                row.get(12)?,
+                row.get(13)?,
+                row.get(14)?,
+            ))
+        },
+    )?;
+
+    let mut hasher = blake3::Hasher::new();
+    for num in [
+        count,
+        min_id,
+        max_id,
+        sum_id_lo,
+        sum_id_hi,
+        sum_mv_lo,
+        sum_mv_hi,
+        mix_id_mv,
+        sum_day,
+        mix_id_day_lo,
+        mix_id_day_hi,
+        undated_count,
+        sum_day_len,
+    ] {
+        hasher.update(&num.to_le_bytes());
+    }
+    hasher.update(&(min_day.len() as u64).to_le_bytes());
+    hasher.update(min_day.as_bytes());
+    hasher.update(&(max_day.len() as u64).to_le_bytes());
+    hasher.update(max_day.as_bytes());
+    Ok((
+        count.max(0) as usize,
+        format!("snap_{}", hasher.finalize().to_hex()),
+    ))
 }
 
 /// The complete manual list: every discovered work in scope, newest order not
@@ -438,15 +643,6 @@ pub fn list_filtered_post_ids(
     filter: &PostListFilter,
     limit: usize,
 ) -> Result<(Vec<i64>, bool)> {
-    let non_empty = |value: Option<&str>| {
-        value
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    };
-    let day_filter = non_empty(filter.day.as_deref());
-    let state_filter = non_empty(filter.state.as_deref());
-    let search_filter = non_empty(filter.search.as_deref());
     // The day is `post_day_sql`, the same expression the calendar groups by, so
     // a day the panel offers is a day this filter can find. Reading the raw
     // `substr(published_at, 1, 10)` here would disagree on a work whose local
@@ -454,40 +650,28 @@ pub fn list_filtered_post_ids(
     let post_day = post_day_sql("p", post_source_date_column(conn));
     // `有网盘` shows what the row badge shows: see `has_external_links_sql`.
     let has_external_links = has_external_links_sql("p");
+    let mut filter_where =
+        PostListWhere::build(subscription_id, filter, &post_day, &has_external_links);
+    let where_sql = filter_where.where_sql();
+    // One past the cap, so the read itself answers whether the filter holds
+    // more than the request may freeze.
+    filter_where.params.push(rusqlite::types::Value::Integer(
+        (limit as i64).saturating_add(1),
+    ));
+    let limit_idx = filter_where.params.len();
     let mut stmt = conn.prepare(&format!(
         "SELECT p.id
          FROM kemono_posts p
          JOIN kemono_subscriptions s ON s.id = p.subscription_id
-         WHERE (?1 IS NULL OR p.subscription_id = ?1)
-           AND (?2 IS NULL OR {post_day} = ?2)
-           AND (?3 IS NULL
-                OR (?3 = 'missing' AND p.assessment_state IN ('pending', 'partial', 'unverified', 'unavailable', 'unassessed', 'external'))
-                OR (?3 = 'completed' AND p.assessment_state IN ('verified', 'confirmed'))
-                OR (?3 = 'external' AND (p.assessment_state = 'external'
-                                         OR {has_external_links} = 1))
-                OR (?3 NOT IN ('missing', 'completed', 'external') AND p.assessment_state = ?3))
-           AND (?4 IS NULL
-                OR instr(lower(COALESCE(p.title, '')), lower(?4)) > 0
-                OR instr(lower(p.post_id), lower(?4)) > 0
-                OR p.id = CAST(?4 AS INTEGER))
-           AND (?5 IS NULL OR s.artist_id = ?5)
+         {where_sql}
          ORDER BY CASE WHEN {post_day} = '' THEN 1 ELSE 0 END,
-                      {post_day} ASC,
-                      p.id ASC
-         LIMIT ?6"
+                  {post_day} ASC,
+                  p.id ASC
+         LIMIT ?{limit_idx}"
     ))?;
     let rows = stmt
         .query_map(
-            params![
-                subscription_id,
-                day_filter,
-                state_filter,
-                search_filter,
-                filter.artist_id,
-                // One past the cap, so the read itself answers whether the filter
-                // holds more than the request may freeze.
-                (limit as i64).saturating_add(1)
-            ],
+            rusqlite::params_from_iter(filter_where.params.iter()),
             |row| row.get::<_, i64>(0),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -497,11 +681,11 @@ pub fn list_filtered_post_ids(
     Ok((ids, truncated))
 }
 
-/// Read in one pass. The filtered set is read once, ordered by
-/// (undated-last, day, id); `total`, `snapshot_revision` and the page are all cut
-/// from that one result, which is what makes them one consistent view instead of
-/// three queries that can disagree with each other while a discovery round
-/// writes. Only the page's rows get the heavier per-row evidence read.
+/// Read under one SQLite read snapshot (`SAVEPOINT`). `total` and
+/// `snapshot_revision` come from a single SQL aggregate query with no full-set
+/// sort or Rust row deserialization, and the page itself is fetched with a SQL
+/// cursor predicate and `LIMIT (limit + 1)`. Only the page's rows get the
+/// heavier per-row evidence read.
 ///
 /// The cursor is a sort key, not an offset and not a bare row id, so a post
 /// discovered mid-walk neither repeats a row that was already shown nor skips
@@ -524,15 +708,6 @@ pub fn list_artist_posts_page(
     let limit = limit
         .unwrap_or(crate::DEFAULT_ITEM_PAGE_LIMIT)
         .clamp(1, crate::MAX_ITEM_PAGE_LIMIT);
-    let non_empty = |value: Option<&str>| {
-        value
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    };
-    let day_filter = non_empty(filter.day.as_deref());
-    let state_filter = non_empty(filter.state.as_deref());
-    let search_filter = non_empty(filter.search.as_deref());
     let cursor_key = cursor.map(decode_stable_cursor).transpose()?;
     // The row's own day is `post_day_sql`, the same expression the calendar
     // groups by: the day a work is listed under and the day a filter matches
@@ -540,9 +715,42 @@ pub fn list_artist_posts_page(
     let post_day = post_day_sql("p", post_source_date_column(conn));
     // `有网盘` shows what the row badge shows: see `has_external_links_sql`.
     let has_external_links = has_external_links_sql("p");
+    let mut filter_where =
+        PostListWhere::build(subscription_id, &filter, &post_day, &has_external_links);
 
-    let mut rows: Vec<StableSetRow> = Vec::new();
-    {
+    let savepoint = ReadSavepoint::begin(conn, "pawchive_artist_posts_page")?;
+    let (total, snapshot_revision) = query_filtered_set_snapshot(conn, &filter_where, &post_day)?;
+
+    let mut page_rows: Vec<StablePageRow> = Vec::new();
+    if total > 0 {
+        if let Some((cursor_day, cursor_id)) = cursor_key.as_ref() {
+            if cursor_day.is_empty() {
+                filter_where
+                    .params
+                    .push(rusqlite::types::Value::Integer(*cursor_id));
+                let id_idx = filter_where.params.len();
+                filter_where
+                    .clauses
+                    .push(format!("({post_day} = '' AND p.id > ?{id_idx})"));
+            } else {
+                filter_where
+                    .params
+                    .push(rusqlite::types::Value::Text(cursor_day.clone()));
+                let day_idx = filter_where.params.len();
+                filter_where
+                    .params
+                    .push(rusqlite::types::Value::Integer(*cursor_id));
+                let id_idx = filter_where.params.len();
+                filter_where.clauses.push(format!(
+                    "({post_day} = '' OR {post_day} > ?{day_idx} OR ({post_day} = ?{day_idx} AND p.id > ?{id_idx}))"
+                ));
+            }
+        }
+        let where_sql = filter_where.where_sql();
+        filter_where
+            .params
+            .push(rusqlite::types::Value::Integer(limit + 1));
+        let limit_idx = filter_where.params.len();
         let mut stmt = conn.prepare(&format!(
             "SELECT p.id, p.subscription_id, p.post_id, p.title,
                     {post_day},
@@ -552,34 +760,17 @@ pub fn list_artist_posts_page(
              FROM kemono_posts p
              JOIN kemono_subscriptions s ON s.id = p.subscription_id
              LEFT JOIN artists a ON a.id = s.artist_id
-             WHERE (?1 IS NULL OR p.subscription_id = ?1)
-               AND (?2 IS NULL OR {post_day} = ?2)
-               AND (?3 IS NULL
-                    OR (?3 = 'missing' AND p.assessment_state IN ('pending', 'partial', 'unverified', 'unavailable', 'unassessed', 'external'))
-                    OR (?3 = 'completed' AND p.assessment_state IN ('verified', 'confirmed'))
-                    OR (?3 = 'external' AND (p.assessment_state = 'external'
-                                             OR {has_external_links} = 1))
-                    OR (?3 NOT IN ('missing', 'completed', 'external') AND p.assessment_state = ?3))
-               AND (?4 IS NULL
-                    OR instr(lower(COALESCE(p.title, '')), lower(?4)) > 0
-                    OR instr(lower(p.post_id), lower(?4)) > 0
-                    OR p.id = CAST(?4 AS INTEGER))
-               AND (?5 IS NULL OR s.artist_id = ?5)
+             {where_sql}
              ORDER BY CASE WHEN {post_day} = '' THEN 1 ELSE 0 END,
                       {post_day} ASC,
-                      p.id ASC"
+                      p.id ASC
+             LIMIT ?{limit_idx}"
         ))?;
         let collected = stmt
             .query_map(
-                params![
-                    subscription_id,
-                    day_filter,
-                    state_filter,
-                    search_filter,
-                    filter.artist_id
-                ],
+                rusqlite::params_from_iter(filter_where.params.iter()),
                 |row| {
-                    Ok(StableSetRow {
+                    Ok(StablePageRow {
                         id: row.get(0)?,
                         subscription_id: row.get(1)?,
                         post_id: row.get(2)?,
@@ -596,50 +787,50 @@ pub fn list_artist_posts_page(
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.extend(collected);
+        page_rows = collected;
     }
 
-    let total = rows.len();
-    let snapshot_revision = stable_snapshot_revision(&rows);
-
-    // The set is already ordered, so the cursor is applied as "the first row
-    // that sorts strictly after it" rather than as SQL predicate: the two are
-    // the same rule, and this one cannot disagree with the ORDER BY above.
-    let start = match cursor_key.as_ref() {
-        Some((cursor_day, cursor_id)) => rows
-            .iter()
-            .position(|row| stable_key_after(&row.day, row.id, cursor_day, *cursor_id))
-            .unwrap_or(rows.len()),
-        None => 0,
-    };
-    let end = start.saturating_add(limit as usize).min(rows.len());
-    let page = &rows[start.min(end)..end];
-    let truncated = end < rows.len();
+    let truncated = page_rows.len() > limit as usize;
+    if truncated {
+        page_rows.truncate(limit as usize);
+    }
     let next_cursor = if truncated {
-        page.last()
+        page_rows
+            .last()
             .map(|row| encode_stable_cursor(&row.day, row.id))
     } else {
         None
     };
 
-    let mut posts = Vec::with_capacity(page.len());
-    let mut manual_attempt_stmt = conn.prepare(
-        "SELECT 1 AS recorded FROM pawchive_attempt_posts ap
-         JOIN pawchive_attempts a ON a.attempt_id = ap.attempt_id
-         WHERE ap.post_id = ?1 AND a.intent = 'manual' LIMIT 1",
-    )?;
-    for row in page {
-        // The counts come from the one evidence query the evaluator uses, so the
-        // list cannot invent a second definition of "已有". It is read per page
-        // row instead of per subscription so the cost stays proportional to the
-        // page and not to the creator's whole backlog.
-        let assessment = load_post_evidence(conn, None, Some(row.id), &settings)?
-            .first()
-            .map(derive_assessment);
-        let manual_attempt: Option<i64> = manual_attempt_stmt
-            .query_row(params![row.id], |row| row.get(0))
-            .optional()?;
-        let manual_attempt = manual_attempt.is_some();
+    let page_ids: Vec<i64> = page_rows.iter().map(|row| row.id).collect();
+    let assessment_by_post: std::collections::HashMap<i64, PostAssessment> =
+        load_post_evidence_for_ids(conn, &page_ids, &settings)?
+            .iter()
+            .map(|row| (row.post_db_id, derive_assessment(row)))
+            .collect();
+    let mut manual_attempt_posts: std::collections::HashSet<i64> =
+        std::collections::HashSet::with_capacity(page_ids.len());
+    for chunk in page_ids.chunks(200) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT DISTINCT ap.post_id
+             FROM pawchive_attempt_posts ap
+             JOIN pawchive_attempts a ON a.attempt_id = ap.attempt_id
+             WHERE a.intent = 'manual' AND ap.post_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            row.get::<_, i64>(0)
+        })?;
+        for id in rows {
+            manual_attempt_posts.insert(id?);
+        }
+    }
+
+    let mut posts = Vec::with_capacity(page_rows.len());
+    for row in &page_rows {
+        let assessment = assessment_by_post.get(&row.id);
+        let manual_attempt = manual_attempt_posts.contains(&row.id);
         let ext_links: Vec<String> = row
             .external_links
             .as_deref()
@@ -647,7 +838,7 @@ pub fn list_artist_posts_page(
             .unwrap_or_default();
         let external_link_count = ext_links.len();
         let has_external_links = external_link_count > 0;
-        let direct_file_count = assessment.as_ref().map_or(0, |value| value.required_assets);
+        let direct_file_count = assessment.map_or(0, |value| value.required_assets);
         let has_direct_files = direct_file_count > 0;
         posts.push(StablePostRow {
             id: row.id,
@@ -660,10 +851,10 @@ pub fn list_artist_posts_page(
             source_url: build_post_url(&row.service, &row.user_id, &row.post_id),
             state: row.state.clone(),
             manifest_version: row.manifest_version,
-            required_assets: assessment.as_ref().map_or(0, |value| value.required_assets),
-            proven_assets: assessment.as_ref().map_or(0, |value| value.proven_assets),
-            missing_assets: assessment.as_ref().map_or(0, |value| value.missing_assets),
-            date_skipped: assessment.as_ref().is_some_and(|value| value.date_skipped),
+            required_assets: assessment.map_or(0, |value| value.required_assets),
+            proven_assets: assessment.map_or(0, |value| value.proven_assets),
+            missing_assets: assessment.map_or(0, |value| value.missing_assets),
+            date_skipped: assessment.is_some_and(|value| value.date_skipped),
             manual_attempt,
             has_external_links,
             has_direct_files,
@@ -671,6 +862,7 @@ pub fn list_artist_posts_page(
             direct_file_count,
         });
     }
+    savepoint.finish()?;
 
     Ok(StablePostPage {
         posts,
@@ -767,6 +959,17 @@ pub fn run_pawchive_reconcile(
     trigger: &str,
     only_subscription: Option<i64>,
 ) -> Result<serde_json::Value> {
+    let sync_guard = PawchiveSyncGuard::attach_if_running();
+    let result = run_pawchive_reconcile_inner(pool, trigger, only_subscription);
+    sync_guard.disarm();
+    result
+}
+
+fn run_pawchive_reconcile_inner(
+    pool: &Arc<DbPool>,
+    trigger: &str,
+    only_subscription: Option<i64>,
+) -> Result<serde_json::Value> {
     let run_id: i64 = {
         let conn = pool.get()?;
         conn.execute(
@@ -777,76 +980,93 @@ pub fn run_pawchive_reconcile(
         conn.last_insert_rowid()
     };
 
-    // A failed observation round reports itself rather than reading as "the
-    // library was checked and nothing was there".
-    let (observed, truncated, observation_failed) =
-        match observe_post_folders(pool, only_subscription) {
-            ObserveRound::Completed {
-                observed,
-                truncated,
-            } => (observed, truncated, false),
-            ObserveRound::Failed => (0, false, true),
+    let run_result: Result<serde_json::Value> = (|| {
+        // A failed observation round reports itself rather than reading as "the
+        // library was checked and nothing was there".
+        let (observed, truncated, observation_failed) =
+            match observe_post_folders(pool, only_subscription) {
+                ObserveRound::Completed {
+                    observed,
+                    truncated,
+                } => (observed, truncated, false),
+                ObserveRound::Failed => (0, false, true),
+            };
+
+        let (digest, recovered) = {
+            let conn = pool.get()?;
+            let recovered = reset_stale_download_claims(&conn, 60)?;
+            // A delivery that the library has since indexed is linked here, and a
+            // file the user moved keeps its identity instead of reading as lost.
+            let _ = link_evidence_to_items(&conn);
+            let digest = match only_subscription {
+                Some(subscription_id) => reassess_subscription_posts(&conn, subscription_id)?,
+                None => reassess_all_posts(&conn)?,
+            };
+            (digest, recovered)
         };
 
-    let (digest, recovered) = {
-        let conn = pool.get()?;
-        let recovered = reset_stale_download_claims(&conn, 60)?;
-        // A delivery that the library has since indexed is linked here, and a
-        // file the user moved keeps its identity instead of reading as lost.
-        let _ = link_evidence_to_items(&conn);
-        let digest = match only_subscription {
-            Some(subscription_id) => reassess_subscription_posts(&conn, subscription_id)?,
-            None => reassess_all_posts(&conn)?,
-        };
-        (digest, recovered)
-    };
+        let summary = serde_json::json!({
+            "run_id": run_id,
+            "trigger": trigger,
+            "observed_folders": observed,
+            "observation_truncated": truncated,
+            "observation_failed": observation_failed,
+            "recovered_claims": recovered,
+            "posts": digest.posts,
+            "verified": digest.verified,
+            "confirmed": digest.confirmed,
+            "partial": digest.partial,
+            "pending": digest.pending,
+            "unverified": digest.unverified,
+            "unavailable": digest.unavailable,
+            "external": digest.external,
+            "not_required": digest.not_required,
+            "claimable": digest.claimable(),
+        });
 
-    let summary = serde_json::json!({
-        "run_id": run_id,
-        "trigger": trigger,
-        "observed_folders": observed,
-        "observation_truncated": truncated,
-        "observation_failed": observation_failed,
-        "recovered_claims": recovered,
-        "posts": digest.posts,
-        "verified": digest.verified,
-        "confirmed": digest.confirmed,
-        "partial": digest.partial,
-        "pending": digest.pending,
-        "unverified": digest.unverified,
-        "unavailable": digest.unavailable,
-        "external": digest.external,
-        "not_required": digest.not_required,
-        "claimable": digest.claimable(),
-    });
+        {
+            let conn = pool.get()?;
+            conn.execute(
+                "UPDATE pawchive_reconcile_runs
+                 SET finished_at = ?1, status = 'finished', summary = ?2
+                 WHERE id = ?3",
+                params![Utc::now().to_rfc3339(), summary.to_string(), run_id],
+            )?;
+            record_pawchive_event(
+                &conn,
+                "info",
+                "reconcile",
+                None,
+                "",
+                &format!(
+                    "对账完成：{} 篇作品，{} 篇已核验、{} 篇已确认、{} 篇待核验、{} 篇可下载",
+                    digest.posts,
+                    digest.verified,
+                    digest.confirmed,
+                    digest.unverified,
+                    digest.claimable()
+                ),
+                trigger,
+            );
+        }
 
-    {
-        let conn = pool.get()?;
-        conn.execute(
-            "UPDATE pawchive_reconcile_runs
-             SET finished_at = ?1, status = 'finished', summary = ?2
-             WHERE id = ?3",
-            params![Utc::now().to_rfc3339(), summary.to_string(), run_id],
-        )?;
-        record_pawchive_event(
-            &conn,
-            "info",
-            "reconcile",
-            None,
-            "",
-            &format!(
-                "对账完成：{} 篇作品，{} 篇已核验、{} 篇已确认、{} 篇待核验、{} 篇可下载",
-                digest.posts,
-                digest.verified,
-                digest.confirmed,
-                digest.unverified,
-                digest.claimable()
-            ),
-            trigger,
-        );
+        Ok(summary)
+    })();
+    if let Err(ref err) = run_result {
+        if let Ok(conn) = pool.get() {
+            let _ = conn.execute(
+                "UPDATE pawchive_reconcile_runs
+                 SET finished_at = ?1, status = 'failed', summary = ?2
+                 WHERE id = ?3 AND status = 'running'",
+                params![
+                    Utc::now().to_rfc3339(),
+                    serde_json::json!({ "error": err.to_string() }).to_string(),
+                    run_id
+                ],
+            );
+        }
     }
-
-    Ok(summary)
+    run_result
 }
 
 /// One paced read from the Pawchive API.
@@ -1036,16 +1256,32 @@ pub(super) fn posts_awaiting_detail(
 /// on the artist the user asked about, exactly like the discovery and
 /// observation phases around it.
 ///
+/// Offload blocking SQLite work off Tokio's async worker threads so pool waits
+/// and `busy_timeout` contention never stall HTTP request handling.
+async fn with_pool_blocking<T, F>(pool: &Arc<DbPool>, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+{
+    let pool = Arc::clone(pool);
+    tokio::task::spawn_blocking(move || {
+        let conn = pool.get()?;
+        f(&conn)
+    })
+    .await
+    .map_err(|err| anyhow!("pawchive blocking task failed: {err}"))?
+}
+
 /// Returns `(read, failed)`.
 async fn fetch_pending_post_details(
     pool: &Arc<DbPool>,
     client: &reqwest::Client,
     only_subscription: Option<i64>,
 ) -> Result<(usize, usize)> {
-    let pending = {
-        let conn = pool.get()?;
-        posts_awaiting_detail(&conn, PAWCHIVE_DETAIL_MAX_POSTS, only_subscription)?
-    };
+    let pending = with_pool_blocking(pool, move |conn| {
+        posts_awaiting_detail(conn, PAWCHIVE_DETAIL_MAX_POSTS, only_subscription)
+    })
+    .await?;
     if pending.is_empty() {
         return Ok((0, 0));
     }
@@ -1068,13 +1304,16 @@ async fn fetch_pending_post_details(
         // read above, and the write below checks one out for its own scope.
         match fetch_post_detail(client, &service, &user_id, &post_id).await {
             Ok(post) => {
-                let conn = pool.get()?;
                 // The detail is recorded through the same discovery write as a
                 // summary page: it carries the resource fields (or honestly
                 // reports that it omitted them), so the observation either
                 // becomes the work's complete manifest or is stored beside the
                 // current one.
-                if record_discovered_posts(&conn, subscription_id, &[post], None).is_err() {
+                let recorded = with_pool_blocking(pool, move |conn| {
+                    Ok(record_discovered_posts(conn, subscription_id, &[post], None).is_ok())
+                })
+                .await?;
+                if !recorded {
                     failed += 1;
                     continue;
                 }
@@ -1088,65 +1327,69 @@ async fn fetch_pending_post_details(
                 // network error whose text happens to contain the digits 404
                 // cannot be misread as the source's own "not found".
                 if msg.contains("HTTP status 404") {
-                    if let Ok(conn) = pool.get() {
-                        // The post left the list: record the observation that
-                        // answers the resource question without answering it,
-                        // so the queue is freed for the works that still have
-                        // a detail to read.
-                        //
-                        // The dummy reports every resource field as *absent*
-                        // (`*_present = false`): a 404 has not said the post
-                        // has no attachments, no file and no links, so the
-                        // discovery write must keep what the ledger already
-                        // holds — files stay required, extracted external
-                        // links stay frozen, the manifest fingerprint stays.
-                        // With the presence flags true this write used to
-                        // retire every known file of the post, wipe its
-                        // external links and bump its manifest version — a
-                        // transient 404 (this source serves them inside its
-                        // 429/403 windows) permanently poisoned the work.
-                        // `has_full: Some(false)` still lands the observation
-                        // as `partial`, which the detail queue's filter
-                        // excludes, so the post does not come back either way.
-                        let dummy_post = PawchivePost {
-                            id: post_id.clone(),
-                            user: user_id.clone(),
-                            service: service.clone(),
-                            title: None,
-                            content: None,
-                            published: None,
-                            added: None,
-                            edited: None,
-                            file: None,
-                            attachments: Vec::new(),
-                            attachments_present: false,
-                            file_present: false,
-                            content_present: false,
-                            has_full: Some(false),
-                        };
-                        let _ =
-                            record_discovered_posts(&conn, subscription_id, &[dummy_post], None);
-                    }
+                    let dummy_post = PawchivePost {
+                        id: post_id.clone(),
+                        user: user_id.clone(),
+                        service: service.clone(),
+                        title: None,
+                        content: None,
+                        published: None,
+                        added: None,
+                        edited: None,
+                        file: None,
+                        attachments: Vec::new(),
+                        attachments_present: false,
+                        file_present: false,
+                        content_present: false,
+                        has_full: Some(false),
+                    };
+                    // The post left the list: record the observation that
+                    // answers the resource question without answering it,
+                    // so the queue is freed for the works that still have
+                    // a detail to read.
+                    //
+                    // The dummy reports every resource field as *absent*
+                    // (`*_present = false`): a 404 has not said the post
+                    // has no attachments, no file and no links, so the
+                    // discovery write must keep what the ledger already
+                    // holds — files stay required, extracted external
+                    // links stay frozen, the manifest fingerprint stays.
+                    // With the presence flags true this write used to
+                    // retire every known file of the post, wipe its
+                    // external links and bump its manifest version — a
+                    // transient 404 (this source serves them inside its
+                    // 429/403 windows) permanently poisoned the work.
+                    // `has_full: Some(false)` still lands the observation
+                    // as `partial`, which the detail queue's filter
+                    // excludes, so the post does not come back either way.
+                    let _ = with_pool_blocking(pool, move |conn| {
+                        let _ = record_discovered_posts(conn, subscription_id, &[dummy_post], None);
+                        Ok(())
+                    })
+                    .await;
                 }
                 failed += 1;
             }
         }
     }
     if read > 0 || failed > 0 {
-        let conn = pool.get()?;
-        record_pawchive_event(
-            &conn,
-            "info",
-            "detail",
-            None,
-            "",
-            &format!("核对 {read} 篇作品详情"),
-            &if failed > 0 {
-                format!("{failed} 篇详情未取到，留待下一轮")
-            } else {
-                String::new()
-            },
-        );
+        with_pool_blocking(pool, move |conn| {
+            record_pawchive_event(
+                conn,
+                "info",
+                "detail",
+                None,
+                "",
+                &format!("核对 {read} 篇作品详情"),
+                &if failed > 0 {
+                    format!("{failed} 篇详情未取到，留待下一轮")
+                } else {
+                    String::new()
+                },
+            );
+            Ok(())
+        })
+        .await?;
     }
     Ok((read, failed))
 }
@@ -1233,6 +1476,102 @@ pub async fn fetch_creator_posts_resumed(
     .await
 }
 
+/// Non-fatally query `{base}/{service}/user/{user_id}/announcements` and extract
+/// any candidate archive passwords posted by the creator.
+pub async fn fetch_creator_announcement_passwords_at(
+    client: &reqwest::Client,
+    base: &str,
+    service: &str,
+    user_id: &str,
+) -> Vec<String> {
+    fetch_creator_announcement_passwords_with_throttle(
+        client,
+        base,
+        service,
+        user_id,
+        crate::pawchive_throttle::pawchive_throttle(),
+    )
+    .await
+}
+
+async fn fetch_creator_announcement_passwords_with_throttle(
+    client: &reqwest::Client,
+    base: &str,
+    service: &str,
+    user_id: &str,
+    throttle: &crate::pawchive_throttle::PawchiveThrottle,
+) -> Vec<String> {
+    if throttle.rate_limited() {
+        return Vec::new();
+    }
+    throttle.wait().await;
+    if throttle.rate_limited() {
+        return Vec::new();
+    }
+    let url = format!(
+        "{}/{}/user/{}/announcements",
+        base.trim_end_matches('/'),
+        service.trim(),
+        user_id.trim()
+    );
+    let resp = match client
+        .get(&url)
+        .header(reqwest::header::USER_AGENT, PAWCHIVE_USER_AGENT)
+        .header("Accept", "text/css")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    if resp.status().is_success() {
+        throttle.note_success();
+    } else if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<i64>().ok());
+        throttle.note_rate_limit(retry_after);
+        return Vec::new();
+    } else if resp.status() == reqwest::StatusCode::FORBIDDEN
+        || resp.status() == reqwest::StatusCode::UNAUTHORIZED
+    {
+        throttle.note_access_denied();
+        return Vec::new();
+    } else {
+        return Vec::new();
+    }
+    let text = match resp.text().await {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        if let Some(content) = item.get("content").and_then(|v| v.as_str()) {
+            for pwd in extract_archive_passwords(content) {
+                if seen.insert(pwd.clone()) {
+                    found.push(pwd);
+                }
+            }
+        }
+    }
+    found
+}
+
+pub async fn fetch_creator_announcement_passwords(
+    client: &reqwest::Client,
+    service: &str,
+    user_id: &str,
+) -> Vec<String> {
+    fetch_creator_announcement_passwords_at(client, PAWCHIVE_API_BASE, service, user_id).await
+}
+
 pub(super) async fn fetch_creator_posts_resumed_at(
     client: &reqwest::Client,
     base: &str,
@@ -1242,6 +1581,34 @@ pub(super) async fn fetch_creator_posts_resumed_at(
     max_pages: usize,
     on_page: &mut (dyn FnMut(DiscoveryPage) -> Result<usize> + Send),
 ) -> Result<DiscoveryOutcome> {
+    fetch_creator_posts_resumed_core(
+        client,
+        base,
+        service,
+        user_id,
+        start_offset,
+        max_pages,
+        |page| {
+            let res = on_page(page);
+            async move { res }
+        },
+    )
+    .await
+}
+
+async fn fetch_creator_posts_resumed_core<F, Fut>(
+    client: &reqwest::Client,
+    base: &str,
+    service: &str,
+    user_id: &str,
+    start_offset: u64,
+    max_pages: usize,
+    mut on_page: F,
+) -> Result<DiscoveryOutcome>
+where
+    F: FnMut(DiscoveryPage) -> Fut,
+    Fut: std::future::Future<Output = Result<usize>>,
+{
     let start_page = (start_offset / PAWCHIVE_POSTS_PAGE_SIZE) as usize;
     let mut collected: Vec<PawchivePost> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -1290,7 +1657,8 @@ pub(super) async fn fetch_creator_posts_resumed_at(
                 posts: fresh,
                 cursor_after: None,
                 reached_tail: false,
-            })?;
+            })
+            .await?;
             let all_new =
                 received == PAWCHIVE_POSTS_PAGE_SIZE as usize && new_to_ledger >= received;
             if !all_new || swept >= PAWCHIVE_DISCOVERY_SWEEP_MAX_PAGES {
@@ -1326,7 +1694,8 @@ pub(super) async fn fetch_creator_posts_resumed_at(
                 posts: fresh,
                 cursor_after: None,
                 reached_tail: false,
-            })?;
+            })
+            .await?;
             let all_new =
                 received == PAWCHIVE_POSTS_PAGE_SIZE as usize && new_to_ledger >= received;
             if !all_new || swept >= PAWCHIVE_DISCOVERY_SWEEP_MAX_PAGES || page == 0 {
@@ -1361,7 +1730,8 @@ pub(super) async fn fetch_creator_posts_resumed_at(
             posts: fresh,
             cursor_after: Some(cursor_after),
             reached_tail,
-        })?;
+        })
+        .await?;
         if reached_tail {
             complete = true;
             break;
@@ -1616,24 +1986,39 @@ pub async fn run_pawchive_sync(
     trigger: SyncTrigger,
     only_subscription: Option<i64>,
 ) -> Result<serde_json::Value> {
-    let (settings, subscriptions) = {
-        let conn = pool.get()?;
-        (get_pawchive_settings(&conn)?, list_subscriptions(&conn)?)
-    };
+    let sync_guard = PawchiveSyncGuard::attach_if_running();
+    let result = run_pawchive_sync_inner(pool, roots, trigger, only_subscription).await;
+    sync_guard.disarm();
+    result
+}
+
+async fn run_pawchive_sync_inner(
+    pool: Arc<DbPool>,
+    roots: MediaRoots,
+    trigger: SyncTrigger,
+    only_subscription: Option<i64>,
+) -> Result<serde_json::Value> {
+    let (settings, subscriptions) = with_pool_blocking(&pool, |conn| {
+        Ok((get_pawchive_settings(conn)?, list_subscriptions(conn)?))
+    })
+    .await?;
     // The master switch stops new claims: with it off a sync creates no
     // discovery request, no download task and no ingest. Already-downloading
     // files are left to finish on their own.
     if !settings.enabled {
-        let conn = pool.get()?;
-        record_pawchive_event(
-            &conn,
-            "warn",
-            "round",
-            None,
-            "",
-            "未执行：订阅下载总开关未开启",
-            trigger.as_str(),
-        );
+        with_pool_blocking(&pool, move |conn| {
+            record_pawchive_event(
+                conn,
+                "warn",
+                "round",
+                None,
+                "",
+                "未执行：订阅下载总开关未开启",
+                trigger.as_str(),
+            );
+            Ok(())
+        })
+        .await?;
         return Ok(serde_json::json!({
             "enabled": false,
             "trigger": trigger.as_str(),
@@ -1645,8 +2030,7 @@ pub async fn run_pawchive_sync(
     }
     let netdisk_baseline =
         if settings.auto_netdisk && trigger.downloads() && only_subscription.is_none() {
-            let conn = pool.get()?;
-            Some(auto_netdisk_baseline(&conn)?)
+            Some(with_pool_blocking(&pool, auto_netdisk_baseline).await?)
         } else {
             None
         };
@@ -1689,156 +2073,193 @@ pub async fn run_pawchive_sync(
         let start_offset = sub.discovery_offset.max(0) as u64;
         let artist_name = sub.artist_name.clone().unwrap_or_default();
         let since_date = sub.since_date.clone();
-        let mut page_posts = 0usize;
-        let mut pages_saved = 0usize;
+        let sub_id = sub.id;
+        let page_posts_ctr = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pages_saved_ctr = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         // Each page is recorded, and the cursor moved, as soon as it arrives.
         // Collecting the whole walk first meant a failure on the last page
         // discarded every page already fetched and the next round started from
         // the old cursor again. The closure answers how many posts of the page
         // were new to the ledger, which is what the head and overlap sweeps
         // read to tell "the list shifted" from "a page a earlier round saw".
-        let mut on_page = |page: DiscoveryPage| -> Result<usize> {
-            let conn = pool.get()?;
-            let new_posts =
-                record_discovered_posts(&conn, sub.id, &page.posts, since_date.as_deref())?;
-            page_posts += new_posts;
-            if let Some(next) = page.cursor_after {
-                conn.execute(
-                    "UPDATE kemono_subscriptions
-                     SET discovery_offset = ?1, discovery_complete = ?2, updated_at = ?3
-                     WHERE id = ?4",
-                    params![
-                        next as i64,
-                        page.reached_tail as i64,
-                        Utc::now().to_rfc3339(),
-                        sub.id
-                    ],
-                )?;
-            }
-            pages_saved += 1;
-            Ok(new_posts)
-        };
-        let posts_res = fetch_creator_posts_resumed(
+        let page_pool = Arc::clone(&pool);
+        let page_posts_ref = Arc::clone(&page_posts_ctr);
+        let pages_saved_ref = Arc::clone(&pages_saved_ctr);
+        let posts_res = fetch_creator_posts_resumed_core(
             &client,
+            PAWCHIVE_API_BASE,
             &sub.service,
             &sub.user_id,
             start_offset,
             PAWCHIVE_DISCOVERY_MAX_PAGES,
-            &mut on_page,
+            move |page: DiscoveryPage| {
+                let page_pool = Arc::clone(&page_pool);
+                let since_date = since_date.clone();
+                let page_posts_ref = Arc::clone(&page_posts_ref);
+                let pages_saved_ref = Arc::clone(&pages_saved_ref);
+                async move {
+                    let new_posts = with_pool_blocking(&page_pool, move |conn| {
+                        let new_posts = record_discovered_posts(
+                            conn,
+                            sub_id,
+                            &page.posts,
+                            since_date.as_deref(),
+                        )?;
+                        if let Some(next) = page.cursor_after {
+                            conn.execute(
+                                "UPDATE kemono_subscriptions
+                                 SET discovery_offset = ?1, discovery_complete = ?2, updated_at = ?3
+                                 WHERE id = ?4",
+                                params![
+                                    next as i64,
+                                    page.reached_tail as i64,
+                                    Utc::now().to_rfc3339(),
+                                    sub_id
+                                ],
+                            )?;
+                        }
+                        Ok(new_posts)
+                    })
+                    .await?;
+                    page_posts_ref.fetch_add(new_posts, std::sync::atomic::Ordering::Relaxed);
+                    pages_saved_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(new_posts)
+                }
+            },
         )
         .await;
-        let conn = pool.get()?;
-        match posts_res {
-            Ok(outcome) => {
-                // The throttle stood the process down before this walk read a
-                // single page (a manual attempt shares it and can trip it
-                // between rounds of this loop). The subscription is exactly as
-                // the last round left it, so the terminal write below — which
-                // would flip `discovery_complete` back off and clear
-                // `last_error` on a walk that read nothing — must not run, and
-                // this is not one of the round's synced subscriptions either.
-                if pages_saved == 0
-                    && outcome.next_offset == start_offset
-                    && crate::pawchive_throttle::pawchive_throttle().rate_limited()
-                {
-                    discovery_incomplete |= !sub.discovery_complete;
-                    continue;
+        let page_posts = page_posts_ctr.load(std::sync::atomic::Ordering::Relaxed);
+        let pages_saved = pages_saved_ctr.load(std::sync::atomic::Ordering::Relaxed);
+        let announcement_pwds = if posts_res.is_ok()
+            && !crate::pawchive_throttle::pawchive_throttle().rate_limited()
+            && sub.artist_id.unwrap_or(0) > 0
+        {
+            fetch_creator_announcement_passwords(&client, &sub.service, &sub.user_id).await
+        } else {
+            Vec::new()
+        };
+        let sub_artist_id = sub.artist_id;
+        let sub_discovery_complete = sub.discovery_complete;
+        let settings_for_sub = settings.clone();
+        let posts_summary = posts_res.map(|outcome| (outcome.next_offset, outcome.complete));
+        let rate_limited_now = crate::pawchive_throttle::pawchive_throttle().rate_limited();
+        let (
+            sub_synced,
+            sub_discovered,
+            sub_missing_before,
+            sub_failed,
+            sub_incomplete,
+        ) = with_pool_blocking(&pool, move |conn| {
+            if let Some(aid) = sub_artist_id.filter(|&id| id > 0) {
+                for pwd in &announcement_pwds {
+                    crate::archive_ops::seed_artist_archive_password(conn, aid, pwd);
                 }
-                synced_subs += 1;
-                discovered_posts += page_posts;
-                let count = page_posts;
-                // Re-derive every post of the subscription: a round can add an
-                // attachment to a post that was already settled, and only the
-                // evaluator may decide what that means for its state.
-                let _ = reassess_subscription(&conn, sub.id, &settings);
-                // Coverage is recomputed from the ledger (not incremented): the
-                // same call also persists the durable per-day rows, so the next
-                // `list_subscriptions` already carries fresh diagnostics.
-                let _ = refresh_subscription_coverage(&conn, sub.id);
-                let now = Utc::now().to_rfc3339();
-                let _ = conn.execute(
-                    "UPDATE kemono_subscriptions
-                     SET discovery_offset = ?1, last_discovery_at = ?2,
-                         discovery_complete = ?3, last_error = NULL, updated_at = ?2
-                     WHERE id = ?4",
-                    params![
-                        outcome.next_offset as i64,
-                        now,
-                        outcome.complete as i64,
-                        sub.id
-                    ],
-                );
-                // The count comes from its own aggregate: `pending_coverage_days`
-                // is windowed at 90 days and would report exactly 90 for any
-                // larger backlog. The list is still used for which days to
-                // quote, where only the newest few matter.
-                let pending_count = pending_coverage_day_count(&conn, sub.id).unwrap_or(0);
-                missing_days_before += pending_count;
-                // A walk that stopped at the page budget has not seen the whole
-                // history, so "no gap" for this subscription only means "nothing
-                // found yet". The round says so instead of reporting it as done.
-                discovery_incomplete |= !outcome.complete;
-                let pending = pending_coverage_days(&conn, sub.id).unwrap_or_default();
-                record_pawchive_event(
-                    &conn,
-                    "info",
-                    "discover",
-                    Some(sub.id),
-                    &artist_name,
-                    &format!("发现 {} 个帖子，{} 天待补", count, pending_count),
-                    &coverage_gap_summary(&pending),
-                );
             }
-            Err(e) => {
-                let err_str = e.to_string();
-                discovery_failures += 1;
-                // The gap as this round found it counts for a failed
-                // subscription too: without it the round-end comparison reads
-                // days that were never measured as days the round "closed".
-                missing_days_before += pending_coverage_day_count(&conn, sub.id).unwrap_or(0);
-                // Pages that were read before the failure are already in the
-                // ledger and the cursor already moved past them, so the round
-                // reports them instead of pretending nothing happened.
-                discovered_posts += page_posts;
-                let now = Utc::now().to_rfc3339();
-                let _ = conn.execute(
-                    "UPDATE kemono_subscriptions SET last_error = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![err_str, now, sub.id],
-                );
-                record_pawchive_event(
-                    &conn,
-                    "error",
-                    "discover",
-                    Some(sub.id),
-                    &artist_name,
-                    "检查失败",
-                    &format!("{err_str}（已保存 {pages_saved} 页，{page_posts} 个帖子）"),
-                );
+            match posts_summary {
+                Ok((next_offset, complete)) => {
+                    // The throttle stood the process down before this walk read a
+                    // single page (a manual attempt shares it and can trip it
+                    // between rounds of this loop). The subscription is exactly as
+                    // the last round left it, so the terminal write below — which
+                    // would flip `discovery_complete` back off and clear
+                    // `last_error` on a walk that read nothing — must not run, and
+                    // this is not one of the round's synced subscriptions either.
+                    if pages_saved == 0 && next_offset == start_offset && rate_limited_now {
+                        return Ok((0, 0, 0, 0, !sub_discovery_complete));
+                    }
+                    let count = page_posts;
+                    // Re-derive every post of the subscription: a round can add an
+                    // attachment to a post that was already settled, and only the
+                    // evaluator may decide what that means for its state.
+                    let _ = reassess_subscription(conn, sub_id, &settings_for_sub);
+                    // Coverage is recomputed from the ledger (not incremented): the
+                    // same call also persists the durable per-day rows, so the next
+                    // `list_subscriptions` already carries fresh diagnostics.
+                    let _ = refresh_subscription_coverage(conn, sub_id);
+                    let now = Utc::now().to_rfc3339();
+                    let _ = conn.execute(
+                        "UPDATE kemono_subscriptions
+                         SET discovery_offset = ?1, last_discovery_at = ?2,
+                             discovery_complete = ?3, last_error = NULL, updated_at = ?2
+                         WHERE id = ?4",
+                        params![next_offset as i64, now, complete as i64, sub_id],
+                    );
+                    // The count comes from its own aggregate: `pending_coverage_days`
+                    // is windowed at 90 days and would report exactly 90 for any
+                    // larger backlog. The list is still used for which days to
+                    // quote, where only the newest few matter.
+                    let pending_count = pending_coverage_day_count(conn, sub_id).unwrap_or(0);
+                    let pending = pending_coverage_days(conn, sub_id).unwrap_or_default();
+                    record_pawchive_event(
+                        conn,
+                        "info",
+                        "discover",
+                        Some(sub_id),
+                        &artist_name,
+                        &format!("发现 {} 个帖子，{} 天待补", count, pending_count),
+                        &coverage_gap_summary(&pending),
+                    );
+                    Ok((1, page_posts, pending_count, 0, !complete))
+                }
+                Err(e) => {
+                    let err_str = e.to_string();
+                    // The gap as this round found it counts for a failed
+                    // subscription too: without it the round-end comparison reads
+                    // days that were never measured as days the round "closed".
+                    let pending_count = pending_coverage_day_count(conn, sub_id).unwrap_or(0);
+                    let now = Utc::now().to_rfc3339();
+                    let _ = conn.execute(
+                        "UPDATE kemono_subscriptions SET last_error = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![err_str, now, sub_id],
+                    );
+                    record_pawchive_event(
+                        conn,
+                        "error",
+                        "discover",
+                        Some(sub_id),
+                        &artist_name,
+                        "检查失败",
+                        &format!("{err_str}（已保存 {pages_saved} 页，{page_posts} 个帖子）"),
+                    );
+                    Ok((0, page_posts, pending_count, 1, false))
+                }
             }
-        }
+        })
+        .await?;
+        synced_subs += sub_synced;
+        discovered_posts += sub_discovered;
+        missing_days_before += sub_missing_before;
+        discovery_failures += sub_failed;
+        discovery_incomplete |= sub_incomplete;
     }
 
     // A round killed mid-file leaves rows written as `downloading` that no
     // later round would ever pick up again, because the queue only claims
     // `pending` and `failed`. Recover them before claiming anything.
     {
-        let conn = pool.get()?;
-        let recovered = reset_stale_download_claims(&conn, 60)?;
-        // A publish whose ledger write never landed is restored from the publish
-        // ledger instead of being fetched again.
-        let restored = reconcile_published_files(&conn, &roots).unwrap_or(0);
-        if recovered > 0 || restored > 0 {
-            let _ = reassess_all_posts(&conn);
-            record_pawchive_event(
-                &conn,
-                "warn",
-                "round",
-                None,
-                "",
-                &format!("{recovered} 个中断的下载已重新排队，{restored} 个已发布文件已按账本恢复"),
-                trigger.as_str(),
-            );
-        }
+        let roots_for_reconcile = roots.clone();
+        with_pool_blocking(&pool, move |conn| {
+            let recovered = reset_stale_download_claims(conn, 60)?;
+            // A publish whose ledger write never landed is restored from the publish
+            // ledger instead of being fetched again.
+            let restored = reconcile_published_files(conn, &roots_for_reconcile).unwrap_or(0);
+            if recovered > 0 || restored > 0 {
+                let _ = reassess_all_posts(conn);
+                record_pawchive_event(
+                    conn,
+                    "warn",
+                    "round",
+                    None,
+                    "",
+                    &format!(
+                        "{recovered} 个中断的下载已重新排队，{restored} 个已发布文件已按账本恢复"
+                    ),
+                    trigger.as_str(),
+                );
+            }
+            Ok(())
+        })
+        .await?;
     }
 
     // The summary pages answered "which posts exist"; they are allowed to omit
@@ -1849,65 +2270,81 @@ pub async fn run_pawchive_sync(
     // records its own event; a failure here is not fatal to the round, and the
     // works it could not read stay unproven instead of being read as empty.
     if let Err(error) = fetch_pending_post_details(&pool, &client, only_subscription).await {
-        let conn = pool.get()?;
-        record_pawchive_event(
-            &conn,
-            "warn",
-            "detail",
-            None,
-            "",
-            "作品详情核对未完成",
-            &error.to_string(),
-        );
+        let error_msg = error.to_string();
+        with_pool_blocking(&pool, move |conn| {
+            record_pawchive_event(
+                conn,
+                "warn",
+                "detail",
+                None,
+                "",
+                "作品详情核对未完成",
+                &error_msg,
+            );
+            Ok(())
+        })
+        .await?;
     }
 
     // Before any fetching: read the folders of the posts that still need
     // something. Runs for every trigger, so a check reports reality instead of
     // the queue. The finding is a candidate, not a verdict — the evaluator
     // turns it into 待核验 rather than into a download.
-    let (observed, observation_truncated) = match observe_post_folders(&pool, only_subscription) {
+    let observe_outcome = {
+        let observe_pool = Arc::clone(&pool);
+        tokio::task::spawn_blocking(move || observe_post_folders(&observe_pool, only_subscription))
+            .await
+            .map_err(|err| anyhow!("pawchive folder observation task failed: {err}"))?
+    };
+    let (observed, observation_truncated) = match observe_outcome {
         ObserveRound::Completed {
             observed,
             truncated,
         } => (observed, truncated),
         ObserveRound::Failed => {
-            let conn = pool.get()?;
-            record_pawchive_event(
-                &conn,
-                "warn",
-                "round",
-                None,
-                "",
-                "作品目录核对未完成",
-                "本轮未能读取本地目录，不据此判定缺失",
-            );
+            with_pool_blocking(&pool, |conn| {
+                record_pawchive_event(
+                    conn,
+                    "warn",
+                    "round",
+                    None,
+                    "",
+                    "作品目录核对未完成",
+                    "本轮未能读取本地目录，不据此判定缺失",
+                );
+                Ok(())
+            })
+            .await?;
             // Reporting zero here would say the folders were checked and empty.
             // They were not checked, and the queue must not read that as a gap.
             (0, false)
         }
     };
     if observed > 0 || observation_truncated {
-        let conn = pool.get()?;
-        record_pawchive_event(
-            &conn,
-            "info",
-            "round",
-            None,
-            "",
-            &format!("已核对 {observed} 篇作品的本地目录"),
-            trigger.as_str(),
-        );
-        if observation_truncated {
+        with_pool_blocking(&pool, move |conn| {
             record_pawchive_event(
-                &conn,
-                "warn",
+                conn,
+                "info",
                 "round",
                 None,
                 "",
-                &format!("本轮只核对了前 {PAWCHIVE_OBSERVE_MAX_POSTS} 篇，其余留待下一轮"),
+                &format!("已核对 {observed} 篇作品的本地目录"),
                 trigger.as_str(),
             );
-        }
+            if observation_truncated {
+                record_pawchive_event(
+                    conn,
+                    "warn",
+                    "round",
+                    None,
+                    "",
+                    &format!("本轮只核对了前 {PAWCHIVE_OBSERVE_MAX_POSTS} 篇，其余留待下一轮"),
+                    trigger.as_str(),
+                );
+            }
+            Ok(())
+        })
+        .await?;
     }
 
     // Drain every post the evaluator still considers claimable. This used to
@@ -1934,57 +2371,59 @@ pub async fn run_pawchive_sync(
     // subscription and gives the others their slot.
     // Read by the truncation warning below; stays zero for a check-only round,
     // which claims nothing and so cannot leave anything behind.
-    let mut outstanding_posts = 0usize;
-    let rows: Vec<(i64, String)> = if trigger.downloads() {
-        let conn = pool.get()?;
-        // A scheduled round only claims subscriptions in `auto` mode: `manual`
-        // means the user takes works from the list themselves, and the round
-        // must not decide for them. The two operator triggers still cover
-        // everything, because pressing 同步 or 检查 is the user asking for every
-        // subscription once — per plan section 6.11 the mode constrains
-        // automatic claiming, not the button the operator just pressed.
-        let auto_only = matches!(trigger, SyncTrigger::Scheduled);
-        // A per-artist round is a 检查缺失: it walks one subscription's history
-        // and recomputes coverage, and it must not start downloading on a
-        // button that says otherwise. Scoping the claim phase separately would
-        // also need a scoped admission count, which is the shape a check does
-        // not have.
-        let queue = if only_subscription.is_some() {
-            RoundQueue {
-                posts: Vec::new(),
-                outstanding: 0,
+    let (rows, outstanding_posts): (Vec<(i64, String)>, usize) = if trigger.downloads() {
+        with_pool_blocking(&pool, move |conn| {
+            // A scheduled round only claims subscriptions in `auto` mode: `manual`
+            // means the user takes works from the list themselves, and the round
+            // must not decide for them. The two operator triggers still cover
+            // everything, because pressing 同步 or 检查 is the user asking for every
+            // subscription once — per plan section 6.11 the mode constrains
+            // automatic claiming, not the button the operator just pressed.
+            let auto_only = matches!(trigger, SyncTrigger::Scheduled);
+            // A per-artist round is a 检查缺失: it walks one subscription's history
+            // and recomputes coverage, and it must not start downloading on a
+            // button that says otherwise. Scoping the claim phase separately would
+            // also need a scoped admission count, which is the shape a check does
+            // not have.
+            let queue = if only_subscription.is_some() {
+                RoundQueue {
+                    posts: Vec::new(),
+                    outstanding: 0,
+                }
+            } else {
+                schedule_round_order(conn, auto_only)?
+            };
+            let outstanding = queue.outstanding;
+            // The target directory is the subscription's own column; taking it from
+            // the same rows the scheduler returned would mean a second copy of the
+            // admission predicate that could drift from the first.
+            let mut directories: std::collections::HashMap<i64, String> =
+                std::collections::HashMap::new();
+            let mut stmt = conn.prepare("SELECT id, target_dir FROM kemono_subscriptions")?;
+            let pairs = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+            for (id, target) in pairs {
+                directories.insert(id, target);
             }
-        } else {
-            schedule_round_order(&conn, auto_only)?
-        };
-        outstanding_posts = queue.outstanding;
-        // The target directory is the subscription's own column; taking it from
-        // the same rows the scheduler returned would mean a second copy of the
-        // admission predicate that could drift from the first.
-        let mut directories: std::collections::HashMap<i64, String> =
-            std::collections::HashMap::new();
-        let mut stmt = conn.prepare("SELECT id, target_dir FROM kemono_subscriptions")?;
-        let pairs = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
-        for (id, target) in pairs {
-            directories.insert(id, target);
-        }
-        queue
-            .posts
-            .into_iter()
-            .map(|scheduled| {
-                let target = directories
-                    .get(&scheduled.subscription_id)
-                    .cloned()
-                    .unwrap_or_default();
-                (scheduled.post_id, target)
-            })
-            .collect()
+            let rows = queue
+                .posts
+                .into_iter()
+                .map(|scheduled| {
+                    let target = directories
+                        .get(&scheduled.subscription_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    (scheduled.post_id, target)
+                })
+                .collect();
+            Ok((rows, outstanding))
+        })
+        .await?
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
 
     // A queue that was cut is reported, not silently short. Without this the
@@ -1992,19 +2431,22 @@ pub async fn run_pawchive_sync(
     // learn that two hundred thousand are still waiting behind the
     // per-subscription cap — the backlog would look like it had been cleared.
     if outstanding_posts > rows.len() {
-        let conn = pool.get()?;
-        record_pawchive_event(
-            &conn,
-            "warn",
-            "round",
-            None,
-            "",
-            &format!(
-                "本轮队列取了 {} / {outstanding_posts} 篇待办（每位画师每轮上限 {PAWCHIVE_ROUND_MAX_POSTS_PER_SUBSCRIPTION} 篇），其余留待下一轮",
-                rows.len()
-            ),
-            trigger.as_str(),
-        );
+        let rows_len = rows.len();
+        with_pool_blocking(&pool, move |conn| {
+            record_pawchive_event(
+                conn,
+                "warn",
+                "round",
+                None,
+                "",
+                &format!(
+                    "本轮队列取了 {rows_len} / {outstanding_posts} 篇待办（每位画师每轮上限 {PAWCHIVE_ROUND_MAX_POSTS_PER_SUBSCRIPTION} 篇），其余留待下一轮"
+                ),
+                trigger.as_str(),
+            );
+            Ok(())
+        })
+        .await?;
     }
 
     for (post_id, target_dir) in rows {
@@ -2029,17 +2471,20 @@ pub async fn run_pawchive_sync(
         {
             Ok(cnt) => downloaded_files += cnt,
             Err(error) => {
-                if let Ok(conn) = pool.get() {
+                let err_detail = format!("{post_id}: {error}");
+                let _ = with_pool_blocking(&pool, move |conn| {
                     record_pawchive_event(
-                        &conn,
+                        conn,
                         "warn",
                         "download",
                         None,
                         "",
                         "作品下载未开始",
-                        &format!("{post_id}: {error}"),
+                        &err_detail,
                     );
-                }
+                    Ok(())
+                })
+                .await;
             }
         }
     }
@@ -2047,9 +2492,9 @@ pub async fn run_pawchive_sync(
     // the panel has to be able to tell "nothing left to do" from "the source
     // told us to wait". The queue is untouched and resumes next round.
     if let Some(wait) = crate::pawchive_throttle::pawchive_throttle().seconds_until_allowed() {
-        if let Ok(conn) = pool.get() {
+        let _ = with_pool_blocking(&pool, move |conn| {
             record_pawchive_event(
-                &conn,
+                conn,
                 "warn",
                 "round",
                 None,
@@ -2057,11 +2502,16 @@ pub async fn run_pawchive_sync(
                 &format!("源站限流，本轮提前结束（等待 {wait} 秒）"),
                 trigger.as_str(),
             );
-        }
+            Ok(())
+        })
+        .await;
     }
     let netdisk_jobs = if let Some(baseline) = netdisk_baseline {
-        let conn = pool.get()?;
-        dispatch_subscription_netdisk(&conn, &roots, baseline)?
+        let roots_for_netdisk = roots.clone();
+        with_pool_blocking(&pool, move |conn| {
+            dispatch_subscription_netdisk(conn, &roots_for_netdisk, baseline)
+        })
+        .await?
     } else {
         0
     };
@@ -2069,22 +2519,22 @@ pub async fn run_pawchive_sync(
     // The gap is recomputed here, from the final state, and never reused from
     // the discovery loop: that figure was taken before the downloads ran, so the
     // panel reported a backlog the round had already cleared.
-    let (final_missing_days, covered_subscriptions) = {
-        let conn = pool.get()?;
+    let in_round_sub_ids: Vec<i64> = subscriptions
+        .iter()
+        .filter(in_round)
+        .map(|sub| sub.id)
+        .collect();
+    let total_subscriptions = subscriptions.len();
+    let (final_missing_days, covered_subscriptions) = with_pool_blocking(&pool, move |conn| {
         // Link what the library has indexed since, so a delivered file resolves
         // to its media item before the day counts are read.
-        let _ = link_evidence_to_items(&conn);
+        let _ = link_evidence_to_items(conn);
         let mut total = 0usize;
         let mut covered = 0usize;
-        for sub in subscriptions.iter().filter(in_round) {
-            total += pending_coverage_day_count(&conn, sub.id).unwrap_or(0);
+        for sub_id in in_round_sub_ids {
+            total += pending_coverage_day_count(conn, sub_id).unwrap_or(0);
             covered += 1;
         }
-        (total, covered)
-    };
-
-    {
-        let conn = pool.get()?;
         let discovery_note = if discovery_failures > 0 {
             format!("，{discovery_failures} 个订阅发现失败")
         } else if discovery_incomplete {
@@ -2093,30 +2543,32 @@ pub async fn run_pawchive_sync(
             String::new()
         };
         record_pawchive_event(
-            &conn,
+            conn,
             "info",
             "round",
             None,
             "",
             &if trigger.downloads() {
                 format!(
-                    "同步完成：{synced_subs}/{covered_subscriptions} 个订阅，新增 {discovered_posts} 个帖子，下载 {downloaded_files} 个文件，{final_missing_days} 天待补{discovery_note}"
+                    "同步完成：{synced_subs}/{covered} 个订阅，新增 {discovered_posts} 个帖子，下载 {downloaded_files} 个文件，{total} 天待补{discovery_note}"
                 )
             } else {
                 format!(
-                    "检查完成：{synced_subs}/{covered_subscriptions} 个订阅，新增 {discovered_posts} 个帖子，{final_missing_days} 天待补{discovery_note}"
+                    "检查完成：{synced_subs}/{covered} 个订阅，新增 {discovered_posts} 个帖子，{total} 天待补{discovery_note}"
                 )
             },
             trigger.as_str(),
         );
-    }
+        Ok((total, covered))
+    })
+    .await?;
 
     Ok(serde_json::json!({
         "enabled": true,
         "trigger": trigger.as_str(),
         "synced_subscriptions": synced_subs,
         "covered_subscriptions": covered_subscriptions,
-        "total_subscriptions": subscriptions.len(),
+        "total_subscriptions": total_subscriptions,
         "discovery_failures": discovery_failures,
         "discovery_incomplete": discovery_incomplete,
         "discovered_posts": discovered_posts,
@@ -2205,6 +2657,44 @@ pub fn try_begin_pawchive_sync(trigger: SyncTrigger) -> bool {
         Err(poisoned) => *poisoned.into_inner() = Some(std::time::Instant::now()),
     }
     true
+}
+
+/// RAII guard that releases `PAWCHIVE_SYNC_STATUS.running` if a sync or
+/// reconcile task panics or is cancelled before calling `finish_pawchive_sync`.
+pub(super) struct PawchiveSyncGuard {
+    active: bool,
+}
+
+impl PawchiveSyncGuard {
+
+    fn attach_if_running() -> Self {
+        let active = match pawchive_sync_state().lock() {
+            Ok(guard) => guard.running,
+            Err(poisoned) => poisoned.into_inner().running,
+        };
+        Self { active }
+    }
+
+    fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PawchiveSyncGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut guard = match pawchive_sync_state().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.running {
+            guard.running = false;
+            guard.finished_at = Some(Utc::now().to_rfc3339());
+            guard.last_error = Some("sync task aborted or panicked".to_string());
+        }
+    }
 }
 
 /// Record the outcome of a finished sync and release the slot.

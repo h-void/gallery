@@ -38,10 +38,7 @@ start.sh
 **/target/
 output/
 node_modules/
-.codegraph/
 .pytest_cache/
 .test-cache/
-.playwright-cli/
-.workbuddy/
-fnnas-docs/
-.git-damaged-*/
+tmp/
+.cargo/

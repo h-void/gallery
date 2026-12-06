@@ -1550,6 +1550,9 @@ pub fn normalize_configured_media_paths(conn: &Connection, roots: &MediaRoots) -
     }
 
     set_migration_signature(conn, &signature)?;
+    if updated > 0 || merged_artists > 0 || merged_items > 0 {
+        crate::artists::invalidate_artists_cache();
+    }
     if merged_link_documents > 0 {
         log_info!(
             "media path migration: dropped {merged_link_documents} stale virtual-path link document(s)"

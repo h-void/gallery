@@ -10,6 +10,8 @@
   try{
     var m=localStorage.getItem('gallery.theme');
     var d=m==='dark'||(m==='auto'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme:dark)').matches);
+    var cs=document.querySelector('meta[name="color-scheme"]');
+    if(cs)cs.setAttribute('content',m==='auto'?'light dark':(d?'dark':'light'));
     if(d){
       document.documentElement.setAttribute('data-theme','dark');
       var meta=document.querySelector('meta[name="theme-color"]');
@@ -26,10 +28,10 @@
 </script>
 <title>画廊</title>
 <link rel="icon" href='data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="%23F4ECDD"/><circle cx="24" cy="24" r="7" fill="%23C04B3A"/><path d="M12 48l14-18 10 12 6-7 10 13z" fill="%23C04B3A"/></svg>'>
-<link rel="stylesheet" href="/static/styles/tokens.css?v=1.1.10">
-<link rel="stylesheet" href="/static/styles/base.css?v=1.1.10">
-<link rel="stylesheet" href="/static/styles/layout.css?v=1.1.10">
-<link rel="stylesheet" href="/static/styles/views.css?v=1.1.10">
+<link rel="stylesheet" href="/static/styles/tokens.css?v=1.1.11">
+<link rel="stylesheet" href="/static/styles/base.css?v=1.1.11">
+<link rel="stylesheet" href="/static/styles/layout.css?v=1.1.11">
+<link rel="stylesheet" href="/static/styles/views.css?v=1.1.11">
 <!-- Boot module graph, preloaded without ?v= so the hrefs match the import
      specifiers exactly (./store.js from main.js resolves to /static/js/store.js).
      Without these the browser discovers each module depth-by-depth from the
@@ -41,9 +43,12 @@
 <link rel="modulepreload" href="/static/js/store.js">
 <link rel="modulepreload" href="/static/js/utils.js">
 <link rel="modulepreload" href="/static/js/logging.js">
+<link rel="modulepreload" href="/static/js/combobox.js">
+<link rel="modulepreload" href="/static/js/overlays.js">
 <link rel="modulepreload" href="/static/js/router.js">
 <link rel="modulepreload" href="/static/js/justified.js">
 <link rel="modulepreload" href="/static/js/events.js">
+<link rel="modulepreload" href="/static/js/events_editbar.js">
 <link rel="modulepreload" href="/static/js/i18n.js">
 <link rel="modulepreload" href="/static/js/views/theme.js">
 <link rel="modulepreload" href="/static/js/views/sidebar.js">
@@ -62,14 +67,14 @@
     <span id="progressTitle">扫描中</span>
     <span id="progressCount"></span>
   </div>
-  <div class="scan-progress-track"><div class="fill" id="progressFill" style="width:0%"></div></div>
-  <div class="scan-progress-path" id="progressPath"></div>
+  <div class="scan-progress-track"><div class="fill" id="progressFill"></div></div>
+  <div class="scan-progress-path" id="progressPath" data-i18n-skip data-i18n-skip-subtree></div>
 </div>
 
 <header id="appHeader" class="mobile-tools-collapsed">
   <h1>画廊</h1>
   <div class="artist-picker" id="artistPicker">
-    <input type="text" id="artistSearch" role="combobox" aria-expanded="false" aria-controls="artistDropdown" aria-autocomplete="list" placeholder="搜索画师或拼音" autocomplete="off" maxlength="256">
+    <input type="text" id="artistSearch" role="combobox" aria-expanded="false" aria-controls="artistDropdown" aria-autocomplete="list" aria-label="搜索画师或拼音" placeholder="搜索画师或拼音" autocomplete="off" maxlength="256">
     <div class="artist-dropdown" id="artistDropdown" role="listbox" aria-label="画师候选"></div>
   </div>
   <button id="mobileHeaderToggle" class="btn btn-ghost mobile-header-toggle" type="button" aria-expanded="false" aria-label="展开搜索和扫描" title="展开搜索和扫描">搜索</button>
@@ -80,7 +85,7 @@
         <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
       </svg>
     </span>
-    <input type="text" id="searchInput" placeholder="搜索角色或文件名" maxlength="256">
+    <input type="text" id="searchInput" aria-label="搜索角色或文件名" placeholder="搜索角色或文件名" maxlength="256">
     <kbd class="search-shortcut-hint" aria-hidden="true">Ctrl K</kbd>
     <button id="clearSearchBtn" class="btn btn-ghost btn-icon search-clear-btn" type="button" aria-label="清空搜索" title="清空搜索" hidden>
       <span class="btn-glyph" aria-hidden="true">
@@ -311,7 +316,7 @@
         </div>
         <div class="edit-bar-group" data-group="tag" role="group" aria-label="角色编辑">
           <div class="tag-picker" id="editTagPicker">
-            <input type="text" id="editTagSearch" placeholder="选择或搜索角色" autocomplete="off" maxlength="256">
+            <input type="text" id="editTagSearch" aria-label="选择或搜索角色" placeholder="选择或搜索角色" autocomplete="off" maxlength="256">
             <div class="tag-picker-panel" id="editTagPickerPanel"></div>
           </div>
           <span class="tag-picker-summary" id="editTagPickerSummary">未选角色</span>
@@ -339,6 +344,7 @@
         <div class="edit-bar-group" data-group="action" role="group" aria-label="退出与删除">
           <button class="btn btn-soft-primary" id="editArchiveFolderBtn" type="button" hidden>整理归档</button>
           <button class="btn btn-ghost" id="editExtractArchivesBtn" type="button" hidden>解压所选</button>
+          <button class="btn btn-ghost" id="editCompressSourcesBtn" type="button" hidden>压缩源文件</button>
           <button class="btn btn-ghost" id="editBundleItemsBtn" type="button" hidden>打包文件夹</button>
           <button class="btn btn-ghost" id="editCancelBtn" type="button">取消</button>
           <button class="btn btn-danger edit-delete-selected" id="editDeleteSelectedBtn" type="button">删除所选</button>
@@ -550,6 +556,9 @@
             </div>
           </div>
           <div class="move-group-list" id="moveCandidateGroupList"></div>
+          <div class="move-groups-fold-wrap" id="moveCandidateGroupsFoldWrap" hidden>
+            <button class="btn btn-ghost btn-sm" id="moveCandidateGroupsFoldBtn" type="button"></button>
+          </div>
           <div class="move-list" id="moveCandidateList"></div>
         </section>
 
@@ -574,9 +583,13 @@
             <div class="organize-scope-title">当前画师<span class="organize-scope-artist" id="organizeScopeArtist">未选择画师</span></div>
             <div class="organize-artist-switcher">
               <button id="organizeArtistPrevBtn" class="btn btn-ghost btn-icon" type="button" title="上一个画师" aria-label="上一个画师"><span class="btn-glyph" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M15 18l-6-6 6-6"/></svg></span></button>
-              <select id="organizeArtistSelect" class="organize-artist-select" aria-label="切换画师">
-                <option value="">选择画师...</option>
-              </select>
+              <div class="download-artist-combo organize-artist-combo" id="organizeArtistCombo">
+                <input id="organizeArtistInput" type="text" maxlength="200" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="organizeArtistListbox" aria-label="切换画师" placeholder="搜索或切换画师">
+                <select id="organizeArtistSelect" class="organize-artist-select" aria-label="切换画师" hidden>
+                  <option value="">选择画师...</option>
+                </select>
+                <ul class="download-artist-listbox" id="organizeArtistListbox" role="listbox" aria-label="切换画师" hidden></ul>
+              </div>
               <button id="organizeArtistNextBtn" class="btn btn-ghost btn-icon" type="button" title="下一个画师" aria-label="下一个画师"><span class="btn-glyph" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 18l6-6-6-6"/></svg></span></button>
             </div>
           </div>
@@ -608,6 +621,15 @@
             </div>
           </div>
           <div class="archive-preview-summary" id="archivePreviewSummary" aria-live="polite"></div>
+          <div class="archive-plan-tools" id="archivePlanTools" hidden>
+            <div class="segment-group" id="archivePlanFilterTags" role="group" aria-label="整理项筛选">
+              <button class="btn btn-segment active" type="button" data-archive-plan-filter="all" aria-pressed="true">全部<span id="archivePlanCountAll" class="filter-count"></span></button>
+              <button class="btn btn-segment" type="button" data-archive-plan-filter="ready" aria-pressed="false">待确认<span id="archivePlanCountReady" class="filter-count"></span></button>
+              <button class="btn btn-segment" type="button" data-archive-plan-filter="attention" aria-pressed="false">需处理<span id="archivePlanCountAttention" class="filter-count"></span></button>
+              <button class="btn btn-segment" type="button" data-archive-plan-filter="confirmed" aria-pressed="false">已确认<span id="archivePlanCountConfirmed" class="filter-count"></span></button>
+            </div>
+            <input id="archivePlanSearch" type="search" placeholder="筛选待整理文件夹" autocomplete="off" aria-label="筛选待整理文件夹">
+          </div>
           <div class="archive-plan-list" id="archivePlanList"></div>
           <div class="archive-plans-fold-wrap" id="archivePlansFoldWrap" hidden>
             <button class="btn btn-ghost btn-sm" id="archivePlansFoldBtn" type="button"></button>
@@ -693,6 +715,7 @@
               <input id="characterLibrarySearchInput" type="search" placeholder="搜索角色" autocomplete="off" aria-label="搜索角色库">
               <button id="characterLibrarySearchClearBtn" class="btn btn-ghost btn-icon" type="button" aria-label="清空搜索" title="清空搜索" hidden><span class="btn-glyph" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12"></path><path d="M18 6 6 18"></path></svg></span></button>
             </div>
+            <select id="characterLibrarySeriesFilter" aria-label="所属作品筛选"><option value="">全部作品</option></select>
           </div>
           <div class="character-library-views" id="characterLibraryViews" role="tablist" aria-label="角色库视图">
             <button class="btn btn-segment active" type="button" data-character-library-view="characters" role="tab" aria-selected="true">已建角色</button>
@@ -709,6 +732,7 @@
               </div>
               <div class="character-create-box" id="characterCreateBox" hidden>
                 <input id="characterCreateInput" type="text" placeholder="输入角色名称" maxlength="100" autocomplete="off" aria-label="新建角色名称">
+                <input id="characterCreateSeriesInput" type="text" placeholder="所属作品（可选）" maxlength="120" autocomplete="off" aria-label="新建角色所属作品">
                 <button id="characterCreateConfirmBtn" class="btn btn-ops" type="button">确定</button>
                 <button id="characterCreateCancelBtn" class="btn btn-ghost" type="button">取消</button>
               </div>
@@ -721,14 +745,47 @@
                   <div class="character-card-created" id="characterLibrarySelectedMeta"></div>
                 </div>
                 <div class="character-library-column-head-actions">
+                  <button class="btn btn-ghost" id="characterEditBtn" type="button" title="修改角色名称或所属作品">编辑信息</button>
                   <button class="btn btn-ghost" id="characterDiscoverCandidatesBtn" type="button" title="从该角色的作品与相似未标图中发现候选参考图">发现候选图</button>
                   <button class="btn btn-ghost" id="characterReferenceUploadBtn" type="button" title="从本机选一张照片作为该角色的参考图">添加照片</button>
                   <button class="btn btn-ghost character-library-back" id="characterLibraryBackBtn" type="button">返回角色</button>
                 </div>
               </div>
+              <div class="character-create-box character-edit-box" id="characterEditBox" hidden>
+                <input id="characterEditNameInput" type="text" placeholder="角色名称" maxlength="100" autocomplete="off" aria-label="编辑角色名称">
+                <input id="characterEditSeriesInput" type="text" placeholder="所属作品（可选）" maxlength="120" autocomplete="off" aria-label="编辑所属作品">
+                <button id="characterEditSaveBtn" class="btn btn-ops" type="button">保存</button>
+                <button id="characterEditCancelBtn" class="btn btn-ghost" type="button">取消</button>
+              </div>
               <input type="file" id="characterReferenceUploadInput" accept="image/*" hidden>
               <div class="character-reference-list" id="characterReferenceList"></div>
             </div>
+          </div>
+        </details>
+
+        <details class="maintenance-section character-cluster-panel maintenance-advanced-detail" id="characterClusterPanel" open>
+          <summary>角色聚类发现</summary>
+          <div class="maintenance-section-head">
+            <div>
+              <div class="move-section-title">未整理作品聚类复核</div>
+              <div class="health-subtitle">按视觉特征归拢未打标角色并批量入库</div>
+            </div>
+            <div class="maintenance-section-actions">
+              <div class="download-artist-combo character-cluster-artist-combo" id="characterClusterArtistCombo">
+                <input id="characterClusterArtistInput" type="text" maxlength="200" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="characterClusterArtistListbox" aria-label="聚类画师" placeholder="搜索或选择画师">
+                <select id="characterClusterArtistSelect" aria-label="聚类画师" hidden><option value="">选择画师</option></select>
+                <ul class="download-artist-listbox" id="characterClusterArtistListbox" role="listbox" aria-label="聚类画师" hidden></ul>
+              </div>
+              <button id="characterClusterDiscoverBtn" class="btn btn-ops" type="button">发现角色簇</button>
+              <button id="characterClusterNextBatchBtn" class="btn btn-ghost" type="button" hidden>下一批</button>
+              <button id="characterClusterCommitAllBtn" class="btn btn-primary" type="button" hidden>提交已填簇</button>
+            </div>
+          </div>
+          <div class="character-cluster-summary" id="characterClusterSummary">选择画师后点击「发现角色簇」开始分析</div>
+          <div class="character-cluster-prefilter" id="characterClusterPrefilter" hidden></div>
+          <div class="character-cluster-list" id="characterClusterList"></div>
+          <div class="character-clusters-fold-wrap" id="characterClustersFoldWrap" hidden>
+            <button class="btn btn-ghost btn-sm" id="characterClustersFoldBtn" type="button"></button>
           </div>
         </details>
         </div>
@@ -769,7 +826,7 @@
                 <ul class="download-artist-listbox" id="downloadSubscriptionArtistListbox" role="listbox" aria-labelledby="downloadSubscriptionArtistLabel" hidden></ul>
               </div>
             </div>
-            <div class="archive-field download-subscription-folder"><span id="downloadSubscriptionFolderLabel">新建位置</span>
+            <div class="archive-field download-subscription-folder" id="downloadSubscriptionFolderField"><span id="downloadSubscriptionFolderLabel">新建位置</span>
               <div class="download-subscription-folder-row">
                 <select id="downloadSubscriptionRoot" aria-label="媒体根目录"></select>
                 <button class="btn btn-ghost" id="downloadSubscriptionFolderBrowseBtn" type="button">选择目录</button>
@@ -783,9 +840,21 @@
             </div>
           </form>
           <div class="download-subscription-head" id="downloadSubscriptionHead">
-            <input id="downloadSubscriptionSearch" type="search" placeholder="搜索已订阅画师或作者 ID" autocomplete="off" aria-label="搜索已订阅画师">
+            <div class="download-subscription-tags segment-group" id="downloadSubscriptionTags" role="group" aria-label="订阅状态">
+              <button class="btn btn-segment active" type="button" data-download-subscription-filter="all" aria-pressed="true">全部<span id="downloadSubscriptionCountAll" class="filter-count"></span></button>
+              <button class="btn btn-segment" type="button" data-download-subscription-filter="missing" aria-pressed="false">有缺失<span id="downloadSubscriptionCountMissing" class="filter-count"></span></button>
+              <button class="btn btn-segment" type="button" data-download-subscription-filter="complete" aria-pressed="false">已下齐<span id="downloadSubscriptionCountComplete" class="filter-count"></span></button>
+              <button class="btn btn-segment" type="button" data-download-subscription-filter="disabled" aria-pressed="false">已停用<span id="downloadSubscriptionCountDisabled" class="filter-count"></span></button>
+            </div>
+            <div class="download-subscription-head-tools">
+              <input id="downloadSubscriptionSearch" type="search" placeholder="搜索已订阅画师或作者 ID" autocomplete="off" aria-label="搜索已订阅画师">
+              <button id="downloadSubscriptionCalendarsBtn" class="btn btn-ghost btn-sm" type="button" aria-expanded="false" hidden>展开日历</button>
+            </div>
           </div>
           <div class="download-subscription-list" id="downloadSubscriptionList"></div>
+          <div class="download-subscriptions-fold-wrap" id="downloadSubscriptionsFoldWrap" hidden>
+            <button class="btn btn-ghost btn-sm" id="downloadSubscriptionsFoldBtn" type="button"></button>
+          </div>
         </details>
 
         <details class="maintenance-section download-works-panel maintenance-advanced-detail" id="downloadWorksPanel" open>
@@ -944,6 +1013,25 @@
               <button id="netdiskDispatchResolveBtn" class="btn btn-ghost" type="button">解析作品</button>
               <button id="netdiskDispatchSubmitBtn" class="btn btn-primary" type="button" disabled>投递到下载器</button>
             </div>
+            <div class="netdisk-dispatch-adhoc" id="netdiskDispatchAdhocFields" hidden>
+              <div class="archive-field netdisk-dispatch-artist-wrap"><span id="netdiskDispatchArtistLabel">归属画师</span>
+                <div class="download-artist-combo" id="netdiskDispatchArtistCombo">
+                  <input id="netdiskDispatchArtistInput" type="text" maxlength="200" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="netdiskDispatchArtistListbox" aria-labelledby="netdiskDispatchArtistLabel" placeholder="自动匹配作品（输入搜索画师）">
+                  <select id="netdiskDispatchArtistSelect" hidden>
+                    <option value="">自动匹配作品</option>
+                  </select>
+                  <ul class="download-artist-listbox" id="netdiskDispatchArtistListbox" role="listbox" aria-labelledby="netdiskDispatchArtistLabel" hidden></ul>
+                </div>
+              </div>
+              <label class="archive-field netdisk-dispatch-pwd-wrap">
+                <span>提取码</span>
+                <input id="netdiskDispatchPasswordInput" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="可选">
+              </label>
+              <label class="archive-field netdisk-dispatch-title-wrap">
+                <span>入库目录名</span>
+                <input id="netdiskDispatchTitleInput" type="text" maxlength="200" autocomplete="off" placeholder="可选">
+              </label>
+            </div>
             <div class="netdisk-dispatch-preview" id="netdiskDispatchPreview" hidden></div>
           </div>
           <div class="netdisk-job-head" id="netdiskJobHead">
@@ -952,7 +1040,10 @@
               <button class="btn btn-segment" type="button" data-netdisk-filter="pending">未完成<span id="netdiskJobCountPending" class="filter-count"></span></button>
               <button class="btn btn-segment" type="button" data-netdisk-filter="completed">已完成<span id="netdiskJobCountCompleted" class="filter-count"></span></button>
             </div>
-            <span id="netdiskJobCount" class="health-subtitle"></span>
+            <div class="netdisk-job-head-tools">
+              <input id="netdiskJobSearch" type="search" placeholder="搜索网盘任务" autocomplete="off" aria-label="搜索网盘任务">
+              <span id="netdiskJobCount" class="health-subtitle"></span>
+            </div>
           </div>
           <div class="netdisk-job-list" id="netdiskJobList"></div>
           <div class="netdisk-jobs-fold-wrap" id="netdiskJobsFoldWrap" hidden>
@@ -1071,7 +1162,13 @@
               <button id="recycleBatchCancelBtn" class="btn btn-ghost" type="button">取消选择</button>
             </div>
           </div>
-          <div class="recycle-bin-summary" id="recycleBinSummary">回收站读取中</div><div class="recycle-bin-list" id="recycleBinList"></div><div class="recycle-bin-more" id="recycleBinMore"></div>
+          <div class="recycle-bin-head-bar">
+            <div class="recycle-bin-summary" id="recycleBinSummary">回收站读取中</div>
+            <div class="recycle-search-wrap" id="recycleSearchWrap" hidden>
+              <input id="recycleSearchInput" type="search" placeholder="筛选已删除文件名或原路径" autocomplete="off" aria-label="筛选已删除文件">
+            </div>
+          </div>
+          <div class="recycle-bin-list" id="recycleBinList"></div><div class="recycle-bin-more" id="recycleBinMore"></div>
         </details>
 
         <details class="maintenance-section operation-log-panel maintenance-advanced-detail" id="operationHistoryPanel">
@@ -1115,6 +1212,9 @@
           </div>
           <div class="operation-log-summary" id="operationRuntimeLogSummary">日志读取中</div>
           <div class="operation-error-list" id="operationErrorList"></div>
+          <div class="operation-log-fold-wrap" id="operationErrorsFoldWrap" hidden>
+            <button class="btn btn-ghost btn-sm" id="operationErrorsFoldBtn" type="button"></button>
+          </div>
         </details>
         </div>
       </div>
@@ -1154,7 +1254,7 @@
   </div>
   <div class="artist-folder-picker-body">
     <div class="artist-folder-picker-search-bar">
-      <input type="search" id="artistFolderMoveDirectorySearch" class="artist-folder-picker-search" placeholder="快速过滤目录" autocomplete="off">
+      <input type="search" id="artistFolderMoveDirectorySearch" class="artist-folder-picker-search" aria-label="快速过滤目录" placeholder="快速过滤目录" autocomplete="off">
     </div>
     <div class="artist-folder-picker-nav">
       <div class="artist-folder-picker-path" id="artistFolderMoveDirectoryPath"></div>
@@ -1174,7 +1274,7 @@
   </div>
   <div class="artist-folder-picker-body">
     <div class="artist-folder-picker-search-bar">
-      <input type="search" id="itemMoveFolderSearch" class="artist-folder-picker-search" placeholder="搜索或输入新文件夹名称" autocomplete="off">
+      <input type="search" id="itemMoveFolderSearch" class="artist-folder-picker-search" aria-label="搜索或输入新文件夹名称" placeholder="搜索或输入新文件夹名称" autocomplete="off">
     </div>
     <div class="item-move-recent-bar" id="itemMoveRecentBar" hidden>
       <span class="item-move-recent-title">最近使用</span>
@@ -1212,6 +1312,16 @@
     </form>
     <div class="artist-links-status" id="artistProfileLinksStatus"></div>
     <div class="artist-profile-links-list" id="artistProfileLinksList"></div>
+    <div class="artist-archive-passwords-section" id="artistArchivePasswordsSection">
+      <div class="artist-archive-passwords-head">
+        <h3>常用解压密码</h3>
+        <div class="artist-archive-passwords-add">
+          <input id="artistArchivePasswordInput" type="text" placeholder="添加常用密码" maxlength="128" autocomplete="off" aria-label="添加常用密码">
+          <button class="btn btn-ghost btn-sm" id="artistArchivePasswordAddBtn" type="button">保存密码</button>
+        </div>
+      </div>
+      <div class="artist-archive-passwords-list" id="artistArchivePasswordsList"></div>
+    </div>
   </div>
 </dialog>
 
@@ -1229,7 +1339,7 @@
   </div>
   <div class="artist-links-dialog-body">
     <div class="artist-links-controls">
-      <input id="artistLinksSearch" type="search" placeholder="搜索链接或提取码" maxlength="256">
+      <input id="artistLinksSearch" type="search" aria-label="搜索链接或提取码" placeholder="搜索链接或提取码" maxlength="256">
       <select id="artistLinksCategory" aria-label="链接分类"><option value="all">全部链接</option></select>
       <select id="artistLinksProvider" aria-label="网盘或域名"><option value="all">全部服务</option></select>
       <select id="artistLinksAvailability" aria-label="链接状态"><option value="all">全部状态</option><option value="unverified">未校验</option></select>
@@ -1257,7 +1367,9 @@
     <div class="archive-password-row" id="archivePasswordRow" style="display:none">
       <input type="password" id="archivePasswordInput" placeholder="输入解压密码" autocomplete="off" aria-label="解压密码">
       <button class="btn btn-ghost" type="button" id="archivePasswordRetryBtn">解锁预览</button>
+      <button class="btn btn-ghost btn-sm" type="button" id="archivePasswordSaveBtn">存入密码库</button>
     </div>
+    <div class="archive-saved-passwords" id="archiveSavedPasswords" hidden></div>
     <div class="archive-entries-tree" id="archiveEntriesTree"></div>
     <div class="archive-options-section">
       <div class="archive-target-modes">
@@ -1328,6 +1440,7 @@
       <div class="batch-archive-password-wrap">
         <label for="batchArchivePasswordInput"><span>通用解压密码（可选，遇密码错误自动跳过）：</span></label>
         <input type="password" id="batchArchivePasswordInput" class="input input-sm" placeholder="输入密码，留空则尝试无密码解压" autocomplete="off" aria-label="通用解压密码">
+        <div class="archive-saved-passwords" id="batchArchiveSavedPasswords" hidden></div>
       </div>
       <label class="archive-checkbox-label">
         <input type="checkbox" id="batchArchiveRecycleSource" checked>
@@ -1364,7 +1477,7 @@
   </div>
 </dialog>
 
-<dialog class="artist-links-dialog maintenance-guide-dialog" id="maintenanceGuideDialog" aria-labelledby="maintenanceGuideDialogTitle">
+<dialog class="artist-links-dialog maintenance-guide-dialog" id="maintenanceGuideDialog" closedby="any" aria-labelledby="maintenanceGuideDialogTitle">
   <div class="artist-links-dialog-head">
     <h2 id="maintenanceGuideDialogTitle">快速指南</h2>
     <button class="btn btn-ghost btn-icon" id="maintenanceGuideCloseBtn" type="button" aria-label="关闭快速指南" title="关闭快速指南">
@@ -1587,7 +1700,7 @@
   </div>
 </div>
 
-<script type="module" src="/static/js/main.js?v=1.1.10"></script>
+<script type="module" src="/static/js/main.js?v=1.1.11"></script>
 
 </body>
 </html>

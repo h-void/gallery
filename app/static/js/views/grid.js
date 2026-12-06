@@ -4,7 +4,7 @@
 import { API } from '../api.js';
 import { state, isActionBusy, setActionBusy } from '../store.js';
 import {
-  $, $$, escHtml, buttonIcon, downloadFileName, renderTagNamesHtml,
+  $, $$, escHtml, buttonIcon, downloadFileName, renderTagNamesHtml, fileExtensionLabel,
 } from '../utils.js';
 import { computeJustifiedRows, justifiedRowHeight } from '../justified.js';
 import { toast, logUiAction, collectSelectionLayoutLogContext } from '../logging.js';
@@ -19,9 +19,12 @@ import { selectArtist } from '../router.js';
 
 const SELECTION_MARQUEE_THRESHOLD_PX = 10;
 const CARD_DRAG_MARQUEE_THRESHOLD_PX = 20;
-const MAX_IMAGE_LOADS = 2;
+const MAX_IMAGE_LOADS_DESKTOP = 6;
+const MAX_IMAGE_LOADS_MOBILE = 4;
+const MAX_IMAGE_LOADS = MAX_IMAGE_LOADS_DESKTOP;
 const IMAGE_OBSERVER_ROOT_MARGIN = '480px';
 const IMAGE_LOAD_TIMEOUT_MS = 12000;
+const MAX_GIF_ASPECT_PROBES = 3;
 const MAX_VIDEO_PREVIEW_LOADS = 1;
 const VIDEO_PREVIEW_HOVER_DELAY_MS = 250;
 const VIDEO_PREVIEW_LOAD_TIMEOUT_MS = 8000;
@@ -32,6 +35,13 @@ let videoPreviewObserver = null;
 let activeImageLoads = 0;
 const pendingImageLoads = [];
 let imageObserver = null;
+let intersectingImages = new WeakSet();
+
+function currentMaxImageLoads() {
+  return (typeof window !== 'undefined' && window.innerWidth <= 768)
+    ? MAX_IMAGE_LOADS_MOBILE
+    : MAX_IMAGE_LOADS_DESKTOP;
+}
 
 // Id -> item lookup memoized on the state.allItems array reference. The hot
 // paths below (thumbnail aspect backfill, marquee hit-testing) ran a linear
@@ -39,16 +49,31 @@ let imageObserver = null;
 // pointermove storm. allItems is only ever replaced, never mutated in place,
 // so a map built from one array reference stays valid until that reference
 // changes; mutated item fields are shared through the same object references.
-let itemByIdMemo = {source: null, map: null};
+let itemByIdMemo = {source: null, len: 0, map: null};
 
 export function itemsByIdMap() {
-  const items = state.allItems;
-  if (itemByIdMemo.source !== items || !itemByIdMemo.map) {
-    itemByIdMemo = {
-      source: items,
-      map: new Map((items || []).map(item => [Number(item.id), item])),
-    };
+  const items = state.allItems || [];
+  if (itemByIdMemo.source === items && itemByIdMemo.map) {
+    if (items.length > itemByIdMemo.len) {
+      for (let i = itemByIdMemo.len; i < items.length; i += 1) {
+        const item = items[i];
+        if (item && item.id != null) itemByIdMemo.map.set(Number(item.id), item);
+      }
+      itemByIdMemo.len = items.length;
+    } else if (items.length < itemByIdMemo.len) {
+      itemByIdMemo = {
+        source: items,
+        len: items.length,
+        map: new Map(items.map(item => [Number(item.id), item])),
+      };
+    }
+    return itemByIdMemo.map;
   }
+  itemByIdMemo = {
+    source: items,
+    len: items.length,
+    map: new Map(items.map(item => [Number(item.id), item])),
+  };
   return itemByIdMemo.map;
 }
 
@@ -60,19 +85,70 @@ function bumpGridContentRevision() {
   gridContentRevision += 1;
 }
 
-export function syncSelectedCards(root = $('#grid')) {
-  const scope = root || document;
-  if (!scope.querySelectorAll) return;
-  scope.querySelectorAll('.card[data-id]').forEach(card => {
-    const cid = Number(card.dataset.id);
-    const selected = state.selectedIds.has(cid);
+export function syncSelectedCards(root = $('#grid'), cards = null, changedIds = null) {
+  const applyCardSelectedState = (card, selected) => {
     card.classList.toggle('selected', selected);
     const first = card.firstElementChild;
-    const chk = first && first.classList && first.classList.contains('check') ? first : card.querySelector('.check');
+    const chk = first && first.classList && first.classList.contains('check')
+      ? first
+      : (typeof card.querySelector === 'function' ? card.querySelector('.check') : null);
     if (chk) {
       chk.classList.toggle('visible', selected);
       chk.classList.toggle('checked', selected);
+      chk.setAttribute?.('aria-checked', selected ? 'true' : 'false');
     }
+  };
+  if (Array.isArray(cards)) {
+    if (cards.length === 0) return;
+    if (state.selectedIds.size === 0) {
+      let hasAnySelected = false;
+      for (let i = 0; i < cards.length; i += 1) {
+        const card = cards[i];
+        if (!card) continue;
+        if (card.classList && card.classList.contains('selected')) {
+          hasAnySelected = true;
+          break;
+        }
+        const first = card.firstElementChild;
+        if (first && first.classList && (first.classList.contains('visible') || first.classList.contains('checked'))) {
+          hasAnySelected = true;
+          break;
+        }
+      }
+      if (!hasAnySelected) return;
+    }
+    for (let i = 0; i < cards.length; i += 1) {
+      const card = cards[i];
+      if (!card || !card.dataset || card.dataset.id == null) continue;
+      const cid = Number(card.dataset.id);
+      applyCardSelectedState(card, state.selectedIds.has(cid));
+    }
+    return;
+  }
+  const scope = root || document;
+  if (!scope.querySelectorAll) return;
+  if (Array.isArray(changedIds)) {
+    if (changedIds.length === 0) return;
+    if (typeof scope.querySelector === 'function' && changedIds.length <= 200) {
+      let allMatched = true;
+      for (let i = 0; i < changedIds.length; i += 1) {
+        const cid = Number(changedIds[i]);
+        const card = scope.querySelector(`.card[data-id="${cid}"]`);
+        if (!card) {
+          allMatched = false;
+          break;
+        }
+        applyCardSelectedState(card, state.selectedIds.has(cid));
+      }
+      if (allMatched) return;
+    }
+  }
+  if (state.selectedIds.size === 0 && typeof scope.querySelector === 'function' && !scope.querySelector('.card.selected, .check.visible, .check.checked')) {
+    return;
+  }
+  scope.querySelectorAll('.card[data-id]').forEach(card => {
+    const cid = Number(card.dataset.id);
+    applyCardSelectedState(card, state.selectedIds.has(cid));
   });
 }
 
@@ -156,48 +232,123 @@ function applyJustifiedRows(grid, items, resolveNode, gridWidth, mode) {
     });
     fragment.appendChild(rowDiv);
   });
+  const rowNodes = Array.from(fragment.children || []);
   if (mode === 'append') grid.appendChild(fragment);
   else grid.replaceChildren(fragment);
+  return rowNodes;
+}
+
+function parseCardNodesBatch(entries, targetMap) {
+  if (!entries.length) return;
+  const template = document.createElement('template');
+  template.innerHTML = entries.map(entry => entry.html).join('');
+  const children = template.content?.children;
+  if (children && children.length === entries.length) {
+    const parsed = Array.from(children);
+    for (let i = 0; i < parsed.length; i += 1) {
+      targetMap.set(String(entries[i].item.id), parsed[i]);
+    }
+    return;
+  }
+  // Fallback for minimal test stubs where template.content only exposes firstElementChild.
+  for (let i = 0; i < entries.length; i += 1) {
+    template.innerHTML = entries[i].html;
+    const node = template.content.firstElementChild;
+    if (node) targetMap.set(String(entries[i].item.id), node);
+  }
 }
 
 // Silent-refresh path for the justified grid: unchanged cards keep their live
 // DOM, everything lands in freshly computed rows.
 function justifyReplace(grid, entries, previousById) {
-  const template = document.createElement('template');
   const nodesById = new Map();
-  entries.forEach(entry => {
-    const previous = previousById ? previousById.get(String(entry.item.id)) : null;
+  const freshEntries = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    const id = String(entry.item.id);
+    const previous = previousById ? previousById.get(id) : null;
     if (previous && previous.dataset.rk === entry.key) {
       previous.dataset.idx = String(entry.idx);
-      nodesById.set(String(entry.item.id), previous);
-      return;
+      nodesById.set(id, previous);
+    } else {
+      freshEntries.push(entry);
     }
-    template.innerHTML = entry.html;
-    const node = template.content.firstElementChild;
-    if (node) nodesById.set(String(entry.item.id), node);
-  });
-  applyJustifiedRows(grid, entries.map(entry => entry.item), id => nodesById.get(id), 0, 'replace');
+  }
+  parseCardNodesBatch(freshEntries, nodesById);
+  return applyJustifiedRows(grid, entries.map(entry => entry.item), id => nodesById.get(id), 0, 'replace');
 }
 
 // Infinite-scroll append: the previous trailing row merges into the new page's
 // layout so rows stay seamless; its cards are reused, thumbs included.
 function justifyAppend(grid, entries, reuse) {
-  const template = document.createElement('template');
-  const entriesById = new Map(entries.map(entry => [String(entry.item.id), entry]));
-  applyJustifiedRows(
+  const nodesById = new Map(reuse);
+  const freshEntries = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (!nodesById.has(String(entry.item.id))) freshEntries.push(entry);
+  }
+  parseCardNodesBatch(freshEntries, nodesById);
+  return applyJustifiedRows(
     grid,
     entries.map(entry => entry.item),
-    (id, cell) => {
-      const node = reuse.get(id);
-      if (node) return node;
-      const entry = entriesById.get(id);
-      if (!entry) return null;
-      template.innerHTML = entry.html;
-      return template.content.firstElementChild;
-    },
+    id => nodesById.get(id) || null,
     0,
     'append',
   );
+}
+
+function collectCardsFromNodes(nodes) {
+  if (!Array.isArray(nodes) || nodes.length === 0) return [];
+  const cards = [];
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i];
+    if (!node) continue;
+    if (node.classList && node.classList.contains('jrow') && node.children) {
+      for (let j = 0; j < node.children.length; j += 1) {
+        const child = node.children[j];
+        if (child && child.dataset && child.dataset.id != null) cards.push(child);
+      }
+    } else if (node.dataset && node.dataset.id != null) {
+      cards.push(node);
+    }
+  }
+  return cards;
+}
+
+// Surgically patch a single grid card's tag/date metadata in place without
+// rebuilding justified `.jrow` containers or re-running full grid reconcile.
+export function patchGridCard(itemId) {
+  const numericId = Number(itemId);
+  if (!Number.isFinite(numericId)) return false;
+  const item = itemsByIdMap().get(numericId)
+    || (state.allItems || []).find(row => row && Number(row.id) === numericId);
+  if (!item) return false;
+  const card = $(`#grid .card[data-id="${item.id}"]`);
+  if (!card || typeof card.querySelector !== 'function') return false;
+  const info = card.querySelector('.info');
+  if (!info) return false;
+  const recognizedDateHtml = renderRecognizedDatePreview(item);
+  const cardMetaFields = [renderTagNamesHtml(item.tags), recognizedDateHtml].filter(part => part);
+  let metaRow = typeof info.querySelector === 'function' ? info.querySelector('.card-meta') : null;
+  if (cardMetaFields.length > 0) {
+    if (!metaRow) {
+      metaRow = document.createElement('div');
+      metaRow.className = 'date card-meta';
+      const titleRow = typeof info.querySelector === 'function' ? info.querySelector('.card-title-row') : null;
+      if (titleRow && typeof titleRow.after === 'function') {
+        titleRow.after(metaRow);
+      } else {
+        info.appendChild(metaRow);
+      }
+    }
+    metaRow.innerHTML = cardMetaFields.join('');
+  } else if (metaRow) {
+    metaRow.remove();
+  }
+  const idx = Number(card.dataset && card.dataset.idx);
+  const plain = buildItemCardHtml(item, Number.isFinite(idx) ? idx : 0);
+  if (card.dataset) card.dataset.rk = itemCardRenderKey(plain);
+  return true;
 }
 
 // Window resizes re-partition rows once per settle; card nodes are reused as-is.
@@ -226,7 +377,7 @@ export function renderGrid() {
   if (!state.currentArtist && !globalSearch) {
     releaseAllImageLoads();
     releaseAllVideoPreviews();
-    grid.innerHTML = '';
+    grid.replaceChildren();
     renderLibraryEmptyState();
     return;
   }
@@ -286,29 +437,52 @@ export function appendItemsToGrid(items, startIndex) {
     let tail = items;
     let tailStart = startIndex;
     if (lastTrailing) {
-      Array.from(lastTrailing.children).forEach(card => reuse.set(card.dataset.id, card));
-      const carriedIds = new Set(reuse.keys());
-      const carried = state.allItems.slice(0, startIndex).filter(row => carriedIds.has(String(row.id)));
+      const itemMap = itemsByIdMap();
+      const carried = [];
+      Array.from(lastTrailing.children).forEach(card => {
+        const idStr = card.dataset.id;
+        reuse.set(idStr, card);
+        const row = itemMap.get(Number(idStr));
+        if (row) carried.push(row);
+      });
       lastTrailing.remove();
       tail = [...carried, ...tail];
       tailStart = startIndex - carried.length;
     }
-    justifyAppend(grid, tail.map((item, offset) => cardEntry(item, tailStart + offset)), reuse);
-    syncSelectedCards(grid);
+    const appendedRows = justifyAppend(grid, tail.map((item, offset) => cardEntry(item, tailStart + offset)), reuse);
+    const appendedCards = collectCardsFromNodes(appendedRows);
+    syncSelectedCards(grid, appendedCards);
     bindGridEvents();
-    observeImages();
+    observeImages(appendedCards);
     bindGifPreviewEvents();
     bindVideoPreviewEvents();
-    observeVideoPreviews();
+    observeVideoPreviews(appendedCards);
     return;
   }
+  const prevLastChild = grid.lastElementChild || null;
+  const prevChildCount = grid.children ? grid.children.length : 0;
   grid.insertAdjacentHTML('beforeend', renderItemCards(items, startIndex));
-  syncSelectedCards(grid);
+  const appendedCards = [];
+  if (prevLastChild && prevLastChild.nextElementSibling) {
+    for (let node = prevLastChild.nextElementSibling; node; node = node.nextElementSibling) {
+      if (node.dataset && node.dataset.id != null) appendedCards.push(node);
+    }
+  } else if (!prevLastChild && grid.firstElementChild) {
+    for (let node = grid.firstElementChild; node; node = node.nextElementSibling) {
+      if (node.dataset && node.dataset.id != null) appendedCards.push(node);
+    }
+  } else if (grid.children && grid.children.length > prevChildCount) {
+    for (let i = prevChildCount; i < grid.children.length; i += 1) {
+      const node = grid.children[i];
+      if (node && node.dataset && node.dataset.id != null) appendedCards.push(node);
+    }
+  }
+  syncSelectedCards(grid, appendedCards);
   bindGridEvents();
-  observeImages();
+  observeImages(appendedCards);
   bindGifPreviewEvents();
   bindVideoPreviewEvents();
-  observeVideoPreviews();
+  observeVideoPreviews(appendedCards);
 }
 
 // Leaving the justified engine: card nodes reused from a justified partition
@@ -426,7 +600,8 @@ function renderItemCards(items, startIndex = 0) {
 }
 
 function mediaFilePlaceholder(label, icon = 'file') {
-  return `<div class="media-file-icon">${buttonIcon(icon)}<span class="media-file-label">${label}</span></div>`;
+  const skipAttr = icon === 'file' ? ' data-i18n-skip' : '';
+  return `<div class="media-file-icon">${buttonIcon(icon)}<span class="media-file-label"${skipAttr}>${escHtml(label)}</span></div>`;
 }
 
 function buildItemCardHtml(item, idx) {
@@ -461,11 +636,16 @@ function buildItemCardHtml(item, idx) {
       ? `<button class="btn btn-ghost artist-jump" type="button" data-artist-jump="${item.artist_id}" title="${t('转到 {name}', {name: escHtml(item.artist_name || '画师')})}">转到画师</button>`
       : '';
 
+    const cardAria = escHtml(item.file_name || '');
+    const checkAria = escHtml(t('选择 {name}', {name: item.file_name || ''}));
+    const checkBoxHtml = `<div class="check${checkVisible}${chk}" data-check="${item.id}" role="checkbox" tabindex="0" aria-checked="${selected ? 'true' : 'false'}" aria-label="${checkAria}"></div>`;
+
     if (isArchive) {
-      return `<div class="card archive-card${sel}" data-id="${item.id}" data-idx="${idx}" role="button" tabindex="0">
-        <div class="check${checkVisible}${chk}" data-check="${item.id}"></div>
+      const archiveExt = fileExtensionLabel(item.file_name || item.file_path, 'ZIP');
+      return `<div class="card archive-card${sel}" data-id="${item.id}" data-idx="${idx}" role="group" tabindex="0" aria-label="${cardAria}">
+        ${checkBoxHtml}
         ${cardActions}
-        ${mediaFilePlaceholder('ZIP')}
+        ${mediaFilePlaceholder(archiveExt)}
         <div class="info">
           ${titleRow}
           ${cardMetaRow}
@@ -475,11 +655,11 @@ function buildItemCardHtml(item, idx) {
     }
     if (mediaType === 'video') {
       const previewUrl = escHtml(videoPreviewUrl(item));
-      return `<div class="card video-card${sel}" data-id="${item.id}" data-idx="${idx}" role="button" tabindex="0">
-        <div class="check${checkVisible}${chk}" data-check="${item.id}"></div>
+      return `<div class="card video-card${sel}" data-id="${item.id}" data-idx="${idx}" role="group" tabindex="0" aria-label="${cardAria}">
+        ${checkBoxHtml}
         ${cardActions}
         <div class="video-preview">
-          <img class="video-thumb loading" data-preview-src="${previewUrl}" alt="" decoding="async" draggable="false">
+          <img class="video-thumb" data-preview-src="${previewUrl}" alt="" decoding="async" draggable="false">
           ${mediaFilePlaceholder(t('播放'), 'play')}
         </div>
         <div class="info">
@@ -490,10 +670,19 @@ function buildItemCardHtml(item, idx) {
       </div>`;
     }
     if (mediaType === 'source') {
-      return `<div class="card source-card${sel}" data-id="${item.id}" data-idx="${idx}" role="button" tabindex="0">
-        <div class="check${checkVisible}${chk}" data-check="${item.id}"></div>
+      const sourceExt = fileExtensionLabel(item.file_name || item.file_path, 'SRC');
+      const canPreviewSource = /\.(psd|psb|clip)$/i.test(item.file_name || item.file_path || '');
+      const sourceBody = canPreviewSource
+        ? `<div class="source-preview">
+          <img class="thumb source-thumb" data-src="${previewFileUrl}" alt="" decoding="async" fetchpriority="${imagePriority}" draggable="false">
+          ${mediaFilePlaceholder(sourceExt)}
+          <span class="source-corner-badge" data-i18n-skip>${escHtml(sourceExt)}</span>
+        </div>`
+        : mediaFilePlaceholder(sourceExt);
+      return `<div class="card source-card${sel}" data-id="${item.id}" data-idx="${idx}" role="group" tabindex="0" aria-label="${cardAria}">
+        ${checkBoxHtml}
         ${cardActions}
-        ${mediaFilePlaceholder('SRC')}
+        ${sourceBody}
         <div class="info">
           ${titleRow}
           ${cardMetaRow}
@@ -502,10 +691,11 @@ function buildItemCardHtml(item, idx) {
       </div>`;
     }
     if (mediaType === 'text') {
-      return `<div class="card text-card${sel}" data-id="${item.id}" data-idx="${idx}" role="button" tabindex="0">
-        <div class="check${checkVisible}${chk}" data-check="${item.id}"></div>
+      const textExt = fileExtensionLabel(item.file_name || item.file_path, 'TXT');
+      return `<div class="card text-card${sel}" data-id="${item.id}" data-idx="${idx}" role="group" tabindex="0" aria-label="${cardAria}">
+        ${checkBoxHtml}
         ${cardActions}
-        ${mediaFilePlaceholder('TXT')}
+        ${mediaFilePlaceholder(textExt)}
         <div class="info">
           ${titleRow}
           ${cardMetaRow}
@@ -514,8 +704,8 @@ function buildItemCardHtml(item, idx) {
       </div>`;
     }
     if (isGifItem(item)) {
-      return `<div class="card gif-card${sel}" data-id="${item.id}" data-idx="${idx}" role="button" tabindex="0">
-        <div class="check${checkVisible}${chk}" data-check="${item.id}"></div>
+      return `<div class="card gif-card${sel}" data-id="${item.id}" data-idx="${idx}" role="group" tabindex="0" aria-label="${cardAria}">
+        ${checkBoxHtml}
         ${cardActions}
         <div class="gif-preview">
           <img class="thumb gif-thumb" data-gif-src="${fileUrl}" loading="lazy" decoding="async" alt="" draggable="false">
@@ -530,11 +720,11 @@ function buildItemCardHtml(item, idx) {
     }
     const isLongImage = Number(item.width) > 0 && Number(item.height) > 0 && (Number(item.width) / Number(item.height)) < 0.52;
     const longImageBadge = isLongImage ? `<span class="long-image-badge">${t('长图')}</span>` : '';
-    return `<div class="card${sel}" data-id="${item.id}" data-idx="${idx}"${isLongImage ? ' data-long-image="1"' : ''} role="button" tabindex="0">
-        <div class="check${checkVisible}${chk}" data-check="${item.id}"></div>
+    return `<div class="card${sel}" data-id="${item.id}" data-idx="${idx}"${isLongImage ? ' data-long-image="1"' : ''} role="group" tabindex="0" aria-label="${cardAria}">
+        ${checkBoxHtml}
         ${cardActions}
         ${longImageBadge}
-        <img class="thumb" data-src="${previewFileUrl}" decoding="async" fetchpriority="${imagePriority}" draggable="false">
+        <img class="thumb" data-src="${previewFileUrl}" alt="" decoding="async" fetchpriority="${imagePriority}" draggable="false">
         <div class="info">
           ${titleRow}
           ${cardMetaRow}
@@ -622,6 +812,18 @@ export function bindGridEvents() {
   grid.addEventListener('keydown', e => {
     const target = e.target instanceof Element ? e.target : null;
     if (!target) return;
+    const chkTarget = target.closest('.check');
+    if (chkTarget && grid.contains(chkTarget)) {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleSelect(parseInt(chkTarget.dataset.check), {
+          reason: e.shiftKey ? 'shift_check' : (selectionModifierActive(e) ? 'ctrl_check' : 'check'),
+          shift: Boolean(e.shiftKey),
+        });
+      }
+      return;
+    }
     // Only proxy when the card itself is focused. A focused favorite button or
     // download link keeps its native Enter/Space behavior (one favorite toggle,
     // a real download) and must never open the lightbox or toggle selection.
@@ -745,6 +947,7 @@ function startSelectionMarquee(e) {
   if (e.pointerType === 'mouse' && e.button !== 0) return;
   if (selectionMarqueeBlockedTarget(e.target)) return;
   if (!container.contains(e.target instanceof Node ? e.target : null)) return;
+  if (state.selectionMarquee) cleanupSelectionMarquee();
   state.suppressNextGridClick = false;
   const targetCard = e.target instanceof Element ? e.target.closest('.card') : null;
   const cardId = targetCard ? Number(targetCard.dataset.id) : 0;
@@ -844,11 +1047,11 @@ function cardRectIntersectsMarquee(cardRect, box) {
 // layout passes per move on large grids. A drag only needs the boxes, and
 // they stay valid until the grid content, the container geometry, or its
 // scroll position changes; the snapshot fingerprint records all three.
-function marqueeCardLayout(selection) {
+function marqueeCardLayout(selection, precomputedContainerRect = null) {
   const grid = $('#grid');
   const container = $('#gridContainer');
   if (!grid || !container) return [];
-  const containerRect = container.getBoundingClientRect();
+  const containerRect = precomputedContainerRect || container.getBoundingClientRect();
   const cached = selection && selection.layoutCache;
   if (
     cached
@@ -978,7 +1181,7 @@ function updateSelectionMarquee() {
   const selection = state.selectionMarquee;
   const container = $('#gridContainer');
   const containerRect = container.getBoundingClientRect();
-  const dropTarget = resolveSidebarDropTarget(selection.currentX, selection.currentY);
+  const dropTarget = state.readOnlyMode ? null : resolveSidebarDropTarget(selection.currentX, selection.currentY);
   clearSidebarDragOverHighlights();
   if (dropTarget) {
     const dragIds = resolveDragItemIds(selection);
@@ -996,6 +1199,8 @@ function updateSelectionMarquee() {
   selection.dragIds = null;
   syncDragGhostBadge(selection, null, 0);
   const box = marqueeRect(selection, containerRect);
+  // Read card layout before mutating overlay styles to prevent forced layout thrash.
+  const layoutCards = marqueeCardLayout(state.selectionMarquee, containerRect);
   const overlay = selection.overlay;
   if (overlay) {
     overlay.style.opacity = '';
@@ -1005,11 +1210,12 @@ function updateSelectionMarquee() {
     overlay.style.height = `${box.height}px`;
   }
   const boxedIds = [];
-  marqueeCardLayout(state.selectionMarquee).forEach(card => {
+  for (let i = 0; i < layoutCards.length; i += 1) {
+    const card = layoutCards[i];
     const item = card.item;
-    if (!item || !isTaggableItem(item)) return;
+    if (!item || !isTaggableItem(item)) continue;
     if (cardRectIntersectsMarquee(card.rect, box)) boxedIds.push(card.id);
-  });
+  }
   const nextIds = selectionIdsForMarquee(boxedIds, state.selectionMarquee.baseSelectedIds, state.selectionMarquee.modifier);
   state.selectionMarquee.boxedCount = boxedIds.length;
   state.selectionMarquee.boxedIds = boxedIds;
@@ -1038,7 +1244,7 @@ function finishSelectionMarquee(e) {
     setTimeout(() => { state.suppressNextGridClick = false; }, 250);
     const dropTarget = selection.dropTarget;
     const dragIds = selection.dragIds;
-    if (dropTarget && dragIds && dragIds.size > 0 && (dropTarget.type === 'folder' || dropTarget.type === 'tag')) {
+    if (!state.readOnlyMode && dropTarget && dragIds && dragIds.size > 0 && (dropTarget.type === 'folder' || dropTarget.type === 'tag')) {
       applySelectionChange(dragIds, {reason: 'drag_drop', schedule: false});
       cleanupSelectionMarquee(e);
       if (dropTarget.type === 'folder' && dropTarget.path) {
@@ -1124,27 +1330,35 @@ export function syncFavoriteButtons(item) {
 export async function toggleItemFavorite(item) {
   if (!item || isActionBusy('item-favorite', item.id)) return;
   const previous = Boolean(item.favorite);
+  const artistId = state.currentArtist ? Number(state.currentArtist.id) : null;
+  const itemArtistId = item.artist_id != null ? Number(item.artist_id) : null;
+  const artistLoadSeq = Number(state.artistLoadSeq || 0);
   const isFavoritesView = state.activeMedia === '__favorites__' || state.activeRole === '__favorites__';
   const anchor = isFavoritesView ? captureGridScrollAnchor() : null;
   setActionBusy('item-favorite', item.id, true);
   syncFavoriteButtons(item);
   try {
     const result = await API.putJson(`/api/items/${item.id}/favorite`, {favorite: !previous});
-    item.favorite = Boolean(result.favorite);
+    const nextFavorite = Boolean(result.favorite);
+    item.favorite = nextFavorite;
     const loaded = itemsByIdMap().get(item.id) || null;
-    if (loaded) loaded.favorite = item.favorite;
-    if (state.stats) {
-      state.stats.favorites = Math.max(0, Number(state.stats.favorites || 0) + (item.favorite ? 1 : -1));
-      renderSidebar();
+    if (loaded) loaded.favorite = nextFavorite;
+    const sameArtistContext = isCurrentRequestSeq('artistLoadSeq', artistLoadSeq)
+      && (state.currentArtist ? Number(state.currentArtist.id) : null) === artistId
+      && (artistId == null || itemArtistId == null || itemArtistId === artistId);
+    if (sameArtistContext && state.stats && nextFavorite !== previous) {
+      state.stats.favorites = Math.max(0, Number(state.stats.favorites || 0) + (nextFavorite ? 1 : -1));
       renderMediaFilter();
     }
-    if (isFavoritesView && !item.favorite) {
+    const stillFavoritesView = sameArtistContext
+      && (state.activeMedia === '__favorites__' || state.activeRole === '__favorites__');
+    if (stillFavoritesView && !nextFavorite) {
       await loadItemsPreservingDepth();
       restoreGridScrollAnchor(anchor);
     } else {
       syncFavoriteButtons(item);
     }
-    toast(item.favorite ? '已收藏' : '已取消收藏', 'success');
+    toast(nextFavorite ? '已收藏' : '已取消收藏', 'success');
   } catch (e) {
     toast('更新收藏失败', 'error');
   } finally {
@@ -1182,18 +1396,34 @@ export function isGifItem(item) {
   return name.endsWith('.gif');
 }
 
-export function observeImages() {
+function queryElementsInScope(scopeCards, selector) {
+  const out = [];
+  for (let i = 0; i < scopeCards.length; i += 1) {
+    const card = scopeCards[i];
+    if (!card || typeof card.querySelectorAll !== 'function') continue;
+    const found = card.querySelectorAll(selector);
+    for (let j = 0; j < found.length; j += 1) out.push(found[j]);
+  }
+  return out;
+}
+
+export function observeImages(scopeCards = null) {
   if (!imageObserver) {
     const container = $('#gridContainer');
     imageObserver = new IntersectionObserver((entries) => {
       let queuedAny = false;
       entries.forEach(entry => {
+        const img = entry.target;
         if (entry.isIntersecting) {
-          const img = entry.target;
+          intersectingImages.add(img);
           if (img.dataset.src) {
-            if (imageObserver) imageObserver.unobserve(img);
-            delete img.dataset.imageObserved;
             if (queueImageLoad(img, true)) queuedAny = true;
+          }
+        } else {
+          intersectingImages.delete(img);
+          if (img.dataset.imageQueued === '1') {
+            delete img.dataset.imageQueued;
+            img.classList.remove('loading');
           }
         }
       });
@@ -1201,7 +1431,10 @@ export function observeImages() {
     }, { root: container || null, rootMargin: IMAGE_OBSERVER_ROOT_MARGIN });
   }
 
-  $$('#grid .thumb[data-src]').forEach(img => {
+  const pendingThumbs = Array.isArray(scopeCards)
+    ? queryElementsInScope(scopeCards, '.thumb[data-src]')
+    : $$('#grid .thumb[data-src]');
+  pendingThumbs.forEach(img => {
     if (img.dataset.imageObserved === '1' || img.dataset.imageQueued === '1' || img.dataset.imageLoading === '1' || img.dataset.imageLoaded === '1') return;
     img.dataset.imageObserved = '1';
     imageObserver.observe(img);
@@ -1209,29 +1442,43 @@ export function observeImages() {
 
   // Cached previews can already be decoded when the load handler is rebound.
   // Apply their intrinsic ratio so a mode switch cannot leave fallback rows.
-  $$('#grid .thumb, #grid .video-thumb').forEach(img => {
+  const mediaThumbs = Array.isArray(scopeCards)
+    ? queryElementsInScope(scopeCards, '.thumb, .video-thumb')
+    : $$('#grid .thumb, #grid .video-thumb');
+  mediaThumbs.forEach(img => {
     if (img.complete && img.naturalWidth > 0) updateItemAspectFromMedia(img);
   });
-  observeGifAspectProbes();
+  observeGifAspectProbes(scopeCards);
 }
 
+let gifAspectObserver = null;
+const pendingGifAspectProbes = [];
 const activeGifAspectProbes = new Map();
+let activeGifAspectProbeCount = 0;
 
-function observeGifAspectProbes() {
+function pumpGifAspectProbeQueue() {
   if (typeof Image !== 'function') return;
   const itemMap = itemsByIdMap();
-  $$('#grid .gif-card[data-id]').forEach(card => {
+  while (activeGifAspectProbeCount < MAX_GIF_ASPECT_PROBES && pendingGifAspectProbes.length) {
+    const card = pendingGifAspectProbes.shift();
+    if (!card || !card.dataset) continue;
+    delete card.dataset.gifAspectQueued;
+    if (card.isConnected === false) continue;
+    if (card.dataset.gifAspectProbed === '1' || card.dataset.gifAspectProbing === '1') continue;
     const id = Number(card.dataset.id);
     const item = itemMap.get(id);
-    if (!item || (Number(item.width) > 0 && Number(item.height) > 0)) return;
-    if (card.dataset.gifAspectProbed === '1' || card.dataset.gifAspectProbing === '1') return;
+    if (!item || (Number(item.width) > 0 && Number(item.height) > 0)) continue;
     card.dataset.gifAspectProbing = '1';
+    activeGifAspectProbeCount += 1;
     const probe = new Image();
     probe.decoding = 'async';
+    probe.fetchPriority = 'low';
     activeGifAspectProbes.set(probe, card);
     const previewSrc = API.previewUrl(item.file_path, fileVersionParam(item), IMAGE_PREVIEW_MAX_EDGE);
     probe.onload = () => {
-      activeGifAspectProbes.delete(probe);
+      if (activeGifAspectProbes.delete(probe)) {
+        activeGifAspectProbeCount = Math.max(0, activeGifAspectProbeCount - 1);
+      }
       delete card.dataset.gifAspectProbing;
       card.dataset.gifAspectProbed = '1';
       updateItemAspectFromMedia({
@@ -1239,12 +1486,58 @@ function observeGifAspectProbes() {
         naturalHeight: probe.naturalHeight,
         closest: () => card,
       });
+      pumpGifAspectProbeQueue();
     };
     probe.onerror = () => {
-      activeGifAspectProbes.delete(probe);
+      if (activeGifAspectProbes.delete(probe)) {
+        activeGifAspectProbeCount = Math.max(0, activeGifAspectProbeCount - 1);
+      }
       delete card.dataset.gifAspectProbing;
+      pumpGifAspectProbeQueue();
     };
     probe.src = previewSrc;
+  }
+}
+
+function queueGifAspectProbe(card) {
+  if (!card || !card.dataset) return;
+  if (card.dataset.gifAspectProbed === '1' || card.dataset.gifAspectProbing === '1' || card.dataset.gifAspectQueued === '1') return;
+  card.dataset.gifAspectQueued = '1';
+  if (!pendingGifAspectProbes.includes(card)) pendingGifAspectProbes.push(card);
+  pumpGifAspectProbeQueue();
+}
+
+function observeGifAspectProbes(scopeCards = null) {
+  if (typeof Image !== 'function') return;
+  const itemMap = itemsByIdMap();
+  const gifCards = Array.isArray(scopeCards)
+    ? scopeCards.filter(card => card && card.classList && card.classList.contains('gif-card') && card.dataset && card.dataset.id != null)
+    : $$('#grid .gif-card[data-id]');
+  if (!gifCards.length) return;
+  const useObserver = typeof IntersectionObserver === 'function';
+  if (useObserver && !gifAspectObserver) {
+    const container = $('#gridContainer');
+    gifAspectObserver = new IntersectionObserver((entries) => {
+      entries.forEach(entry => {
+        if (!entry.isIntersecting) return;
+        const card = entry.target;
+        if (gifAspectObserver) gifAspectObserver.unobserve(card);
+        if (card && card.dataset) delete card.dataset.gifAspectObserved;
+        queueGifAspectProbe(card);
+      });
+    }, { root: container || null, rootMargin: IMAGE_OBSERVER_ROOT_MARGIN });
+  }
+  gifCards.forEach(card => {
+    const id = Number(card.dataset.id);
+    const item = itemMap.get(id);
+    if (!item || (Number(item.width) > 0 && Number(item.height) > 0)) return;
+    if (card.dataset.gifAspectProbed === '1' || card.dataset.gifAspectProbing === '1' || card.dataset.gifAspectQueued === '1' || card.dataset.gifAspectObserved === '1') return;
+    if (gifAspectObserver) {
+      card.dataset.gifAspectObserved = '1';
+      gifAspectObserver.observe(card);
+    } else {
+      queueGifAspectProbe(card);
+    }
   });
 }
 
@@ -1270,9 +1563,12 @@ function reobserveImage(img) {
 
 function queueImageLoad(img, fromObserver = false) {
   if (!img.dataset.src || img.dataset.imageQueued === '1' || img.dataset.imageLoading === '1' || img.dataset.imageLoaded === '1') return false;
-  if (!fromObserver && !isImageNearLoadWindow(img)) {
-    reobserveImage(img);
-    return false;
+  if (!fromObserver) {
+    if (!isImageNearLoadWindow(img)) {
+      reobserveImage(img);
+      return false;
+    }
+    intersectingImages.add(img);
   }
   img.dataset.imageQueued = '1';
   // The pulse placeholder marks queued-or-loading thumbs only. Attaching it in
@@ -1286,19 +1582,22 @@ function queueImageLoad(img, fromObserver = false) {
 }
 
 function pumpImageLoadQueue() {
-  const container = $('#gridContainer');
-  const cachedViewport = container ? container.getBoundingClientRect() : null;
-  while (activeImageLoads < MAX_IMAGE_LOADS && pendingImageLoads.length) {
+  const limit = currentMaxImageLoads();
+  while (activeImageLoads < limit && pendingImageLoads.length) {
     const img = pendingImageLoads.shift();
+    const wasQueued = img.dataset.imageQueued === '1';
     delete img.dataset.imageQueued;
-    if (!img.isConnected || !img.dataset.src || img.dataset.imageLoading === '1' || img.dataset.imageLoaded === '1') continue;
-    if (!isImageNearLoadWindow(img, cachedViewport)) {
+    if (!wasQueued || !img.isConnected || !img.dataset.src || img.dataset.imageLoading === '1' || img.dataset.imageLoaded === '1') continue;
+    if (!intersectingImages.has(img)) {
       // Leaving the queue without a load: drop the pulse placeholder so only
       // queued-or-loading thumbs animate (it returns when the thumb re-queues).
       img.classList.remove('loading');
       reobserveImage(img);
       continue;
     }
+    if (imageObserver) imageObserver.unobserve(img);
+    delete img.dataset.imageObserved;
+    intersectingImages.delete(img);
     activeImageLoads += 1;
     img.dataset.imageLoading = '1';
     img.classList.remove('failed');
@@ -1367,6 +1666,7 @@ export function releaseAllImageLoads() {
     imageObserver.disconnect();
     imageObserver = null;
   }
+  intersectingImages = new WeakSet();
   const images = new Set([
     ...pendingImageLoads,
     ...$$('#grid .thumb[data-image-loading="1"], #grid .thumb[data-image-queued="1"], #grid .thumb[data-image-observed="1"]'),
@@ -1385,27 +1685,66 @@ export function releaseAllImageLoads() {
     delete img.dataset.imageQueued;
     img.removeAttribute('src');
   });
+  if (gifAspectObserver) {
+    gifAspectObserver.disconnect();
+    gifAspectObserver = null;
+  }
+  pendingGifAspectProbes.forEach(card => {
+    if (card && card.dataset) {
+      delete card.dataset.gifAspectQueued;
+      delete card.dataset.gifAspectObserved;
+    }
+  });
+  pendingGifAspectProbes.splice(0);
+  activeGifAspectProbeCount = 0;
   activeGifAspectProbes.forEach((card, probe) => {
     probe.onload = null;
     probe.onerror = null;
     probe.src = '';
-    if (card && card.dataset) delete card.dataset.gifAspectProbing;
+    if (card && card.dataset) {
+      delete card.dataset.gifAspectProbing;
+      delete card.dataset.gifAspectObserved;
+    }
   });
   activeGifAspectProbes.clear();
+  $$('#grid .gif-card[data-gif-aspect-observed="1"]').forEach(card => {
+    if (card && card.dataset) delete card.dataset.gifAspectObserved;
+  });
 }
 
 function videoPreviewUrl(item) {
   return API.videoFrameUrl(item.file_path, fileVersionParam(item));
 }
 
+function isRelatedTargetInside(container, relatedTarget) {
+  if (!relatedTarget || typeof container.contains !== 'function') return false;
+  if (typeof Node === 'function' && !(relatedTarget instanceof Node)) return false;
+  try {
+    return container.contains(relatedTarget);
+  } catch (_) {
+    return false;
+  }
+}
+
 function bindGifPreviewEvents() {
-  $$('#grid .gif-card').forEach(card => {
-    if (card.dataset.gifBound === '1') return;
-    card.dataset.gifBound = '1';
+  const grid = $('#grid');
+  if (!grid || grid.dataset.gifDelegated === '1') return;
+  grid.dataset.gifDelegated = '1';
+  grid.addEventListener('pointerover', e => {
+    const target = e.target instanceof Element ? e.target : null;
+    const card = target ? target.closest('.gif-card') : null;
+    if (!card || !grid.contains(card)) return;
+    if (isRelatedTargetInside(card, e.relatedTarget)) return;
     const img = card.querySelector('.gif-thumb[data-gif-src]');
-    if (!img) return;
-    card.addEventListener('pointerenter', () => playGifPreview(img));
-    card.addEventListener('pointerleave', () => stopGifPreview(img));
+    if (img) playGifPreview(img);
+  });
+  grid.addEventListener('pointerout', e => {
+    const target = e.target instanceof Element ? e.target : null;
+    const card = target ? target.closest('.gif-card') : null;
+    if (!card || !grid.contains(card)) return;
+    if (isRelatedTargetInside(card, e.relatedTarget)) return;
+    const img = card.querySelector('.gif-thumb[data-gif-src]');
+    if (img) stopGifPreview(img);
   });
 }
 
@@ -1424,21 +1763,32 @@ function stopGifPreview(img) {
 }
 
 function bindVideoPreviewEvents() {
-  $$('#grid .video-card').forEach(card => {
-    if (card.dataset.videoBound === '1') return;
-    card.dataset.videoBound = '1';
+  const grid = $('#grid');
+  if (!grid || grid.dataset.videoDelegated === '1') return;
+  grid.dataset.videoDelegated = '1';
+  grid.addEventListener('pointerover', e => {
+    const target = e.target instanceof Element ? e.target : null;
+    const card = target ? target.closest('.video-card') : null;
+    if (!card || !grid.contains(card)) return;
+    if (isRelatedTargetInside(card, e.relatedTarget)) return;
     const video = card.querySelector('.video-thumb[data-preview-src]');
-    if (!video) return;
-    card.addEventListener('pointerenter', () => scheduleVideoPreview(video));
-    card.addEventListener('pointerleave', () => clearVideoPreviewTimer(video));
+    if (video) scheduleVideoPreview(video);
+  });
+  grid.addEventListener('pointerout', e => {
+    const target = e.target instanceof Element ? e.target : null;
+    const card = target ? target.closest('.video-card') : null;
+    if (!card || !grid.contains(card)) return;
+    if (isRelatedTargetInside(card, e.relatedTarget)) return;
+    const video = card.querySelector('.video-thumb[data-preview-src]');
+    if (video) clearVideoPreviewTimer(video);
   });
 }
 
-function isVideoPreviewNearLoadWindow(video) {
+function isVideoPreviewNearLoadWindow(video, cachedViewport = null) {
   const container = $('#gridContainer');
-  if (!container) return true;
+  if (!container && !cachedViewport) return true;
   const margin = 200;
-  const viewport = container.getBoundingClientRect();
+  const viewport = cachedViewport || container.getBoundingClientRect();
   const rect = video.getBoundingClientRect();
   return rect.bottom >= viewport.top - margin
     && rect.top <= viewport.bottom + margin
@@ -1451,20 +1801,28 @@ function reobserveVideoPreview(video) {
   videoPreviewObserver.observe(video);
 }
 
-function observeVideoPreviews() {
+let intersectingVideoPreviews = new WeakSet();
+
+function observeVideoPreviews(scopeCards = null) {
   if (!videoPreviewObserver) {
     const container = $('#gridContainer');
     videoPreviewObserver = new IntersectionObserver((entries) => {
       entries.forEach(entry => {
         if (entry.isIntersecting) {
+          intersectingVideoPreviews.add(entry.target);
           queueVideoPreview(entry.target);
           if (videoPreviewObserver) videoPreviewObserver.unobserve(entry.target);
+        } else {
+          intersectingVideoPreviews.delete(entry.target);
         }
       });
     }, { root: container || null, rootMargin: '200px' });
   }
 
-  $$('#grid .video-thumb[data-preview-src]').forEach(video => {
+  const videos = Array.isArray(scopeCards)
+    ? queryElementsInScope(scopeCards, '.video-thumb[data-preview-src]')
+    : $$('#grid .video-thumb[data-preview-src]');
+  videos.forEach(video => {
     if (video.dataset.previewObserved === '1' || video.dataset.loading === '1' || video.dataset.loaded === '1') return;
     video.dataset.previewObserved = '1';
     videoPreviewObserver.observe(video);
@@ -1476,6 +1834,7 @@ function scheduleVideoPreview(video) {
   clearVideoPreviewTimer(video);
   video.dataset.previewTimer = String(setTimeout(() => {
     delete video.dataset.previewTimer;
+    intersectingVideoPreviews.add(video);
     queueVideoPreview(video);
   }, VIDEO_PREVIEW_HOVER_DELAY_MS));
 }
@@ -1499,15 +1858,26 @@ function queueVideoPreview(video) {
 }
 
 function pumpVideoPreviewQueue() {
+  let cachedViewport = null;
+  let viewportRead = false;
   while (activeVideoPreviewLoads < MAX_VIDEO_PREVIEW_LOADS && pendingVideoPreviews.length) {
     const video = pendingVideoPreviews.shift();
     if (!video.isConnected || !video.dataset.previewSrc || video.dataset.loading === '1' || video.dataset.loaded === '1') continue;
-    if (!isVideoPreviewNearLoadWindow(video)) {
-      reobserveVideoPreview(video);
-      continue;
+    if (!intersectingVideoPreviews.has(video)) {
+      if (!viewportRead) {
+        const container = $('#gridContainer');
+        cachedViewport = container ? container.getBoundingClientRect() : null;
+        viewportRead = true;
+      }
+      if (!isVideoPreviewNearLoadWindow(video, cachedViewport)) {
+        reobserveVideoPreview(video);
+        continue;
+      }
     }
+    intersectingVideoPreviews.delete(video);
     activeVideoPreviewLoads += 1;
     video.dataset.loading = '1';
+    video.classList.add('loading');
     video.onload = () => finishVideoPreview(video, true);
     video.onerror = () => finishVideoPreview(video, false, true);
     video.dataset.previewLoadTimer = String(setTimeout(() => {
@@ -1542,6 +1912,7 @@ export function releaseAllVideoPreviewLoads(includeLoaded = false) {
     videoPreviewObserver.disconnect();
     videoPreviewObserver = null;
   }
+  intersectingVideoPreviews = new WeakSet();
   const selector = includeLoaded ? '#grid .video-thumb' : '#grid .video-thumb:not([data-loaded="1"])';
   const videos = new Set([
     ...pendingVideoPreviews,
@@ -1559,7 +1930,7 @@ export function releaseAllVideoPreviewLoads(includeLoaded = false) {
     delete video.dataset.previewObserved;
     delete video.dataset.loaded;
     video.classList.remove('ready');
-    video.classList.add('loading');
+    video.classList.remove('loading');
     video.removeAttribute('src');
   });
 }
@@ -1578,22 +1949,55 @@ export function captureGridScrollAnchor() {
   const cards = [...$$('#grid .card[data-id]')];
   let fullyVisible = null;
   let fullyVisibleRect = null;
+  let fullyVisibleIndex = -1;
   let partiallyVisible = null;
   let partiallyVisibleRect = null;
-  for (let i = 0; i < cards.length; i += 1) {
-    const card = cards[i];
-    const rect = card.getBoundingClientRect();
-    if (rect.top >= containerRect.top && rect.bottom <= containerRect.bottom) {
-      fullyVisible = card;
-      fullyVisibleRect = rect;
-      break;
+  let partiallyVisibleIndex = -1;
+  if (cards.length > 0) {
+    // O(log N) binary search for the first card whose bottom enters the viewport.
+    let lo = 0;
+    let hi = cards.length - 1;
+    let firstCandidate = cards.length;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const rect = cards[mid].getBoundingClientRect();
+      if (rect.bottom > containerRect.top) {
+        firstCandidate = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
     }
-    if (!partiallyVisible && rect.bottom > containerRect.top && rect.top < containerRect.bottom) {
-      partiallyVisible = card;
-      partiallyVisibleRect = rect;
-    }
-    if (rect.top >= containerRect.bottom && partiallyVisible) {
-      break;
+    if (firstCandidate < cards.length) {
+      const candidateRect = cards[firstCandidate].getBoundingClientRect();
+      let start = firstCandidate;
+      let steps = 0;
+      // Step back across cards on the same visual row so an uneven row height
+      // cannot hide an earlier visible sibling to the left of firstCandidate.
+      while (start > 0 && steps < 16) {
+        const prevRect = cards[start - 1].getBoundingClientRect();
+        if (prevRect.bottom <= containerRect.top && prevRect.top < candidateRect.top - 4) break;
+        start -= 1;
+        steps += 1;
+      }
+      for (let i = start; i < cards.length; i += 1) {
+        const card = cards[i];
+        const rect = card.getBoundingClientRect();
+        if (rect.top >= containerRect.top && rect.bottom <= containerRect.bottom) {
+          fullyVisible = card;
+          fullyVisibleRect = rect;
+          fullyVisibleIndex = i;
+          break;
+        }
+        if (!partiallyVisible && rect.bottom > containerRect.top && rect.top < containerRect.bottom) {
+          partiallyVisible = card;
+          partiallyVisibleRect = rect;
+          partiallyVisibleIndex = i;
+        }
+        if (rect.top >= containerRect.bottom && partiallyVisible) {
+          break;
+        }
+      }
     }
   }
   const firstVisible = fullyVisible || partiallyVisible || cards[0] || null;
@@ -1616,7 +2020,7 @@ export function captureGridScrollAnchor() {
       actualScrollSource,
     };
   }
-  const visibleIndex = cards.indexOf(firstVisible);
+  const visibleIndex = fullyVisible ? fullyVisibleIndex : (partiallyVisible ? partiallyVisibleIndex : 0);
   const firstVisibleRect = fullyVisibleRect || partiallyVisibleRect || firstVisible.getBoundingClientRect();
   return {
     id: firstVisible.dataset.id,
@@ -1636,7 +2040,7 @@ export function restoreGridScrollAnchor(anchor) {
   if (!anchor || !container) return {restored: false, missing_anchor: true};
   const cards = [...$$('#grid .card[data-id]')];
   const cardsById = new Map(cards.map(card => [String(card.dataset.id), card]));
-  let target = anchor.id ? cards.find(card => String(card.dataset.id) === String(anchor.id)) : null;
+  let target = anchor.id ? (cardsById.get(String(anchor.id)) || null) : null;
   if (!target) {
     const oldIds = (anchor.orderedIds || []).map(id => String(id));
     const originalIndex = Math.max(0, Number.isFinite(anchor.visibleIndex) ? anchor.visibleIndex : oldIds.indexOf(String(anchor.id)));

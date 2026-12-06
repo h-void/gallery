@@ -1,12 +1,79 @@
 // API client and URL builders (the former core.js API object).
 
 const API_TIMEOUT_MS = 15000;
+const KEEPALIVE_MAX_BYTES = 60000;
+let utf8Encoder = null;
+
+function utf8ByteLength(text) {
+  if (typeof TextEncoder === 'function') {
+    if (!utf8Encoder) utf8Encoder = new TextEncoder();
+    return utf8Encoder.encode(text).byteLength;
+  }
+  if (typeof Blob === 'function') {
+    return new Blob([text]).size;
+  }
+  return text.length * 3;
+}
+
+let pageUnloading = false;
+let unloadResetTimer = null;
+
+function clearUnloadResetTimer() {
+  if (unloadResetTimer !== null) {
+    clearTimeout(unloadResetTimer);
+    unloadResetTimer = null;
+  }
+}
+
+export function setPageUnloading(value) {
+  clearUnloadResetTimer();
+  pageUnloading = Boolean(value);
+}
+
+export function installPageUnloadTracking() {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  const resetPageUnloading = () => {
+    clearUnloadResetTimer();
+    pageUnloading = false;
+  };
+  // `<a download>` and canceled unload prompts fire `beforeunload` without ever
+  // firing `pagehide`/`pageshow`; auto-reset after a short window and on focus /
+  // visibility restoration so real network errors are not masked indefinitely.
+  window.addEventListener('beforeunload', () => {
+    pageUnloading = true;
+    clearUnloadResetTimer();
+    unloadResetTimer = setTimeout(() => {
+      unloadResetTimer = null;
+      pageUnloading = false;
+    }, 1500);
+  });
+  window.addEventListener('pagehide', () => {
+    clearUnloadResetTimer();
+    pageUnloading = true;
+  });
+  window.addEventListener('pageshow', resetPageUnloading);
+  window.addEventListener('focus', resetPageUnloading);
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) resetPageUnloading();
+    });
+  }
+}
 
 function requestOptionsWithTimeout(options = {}) {
-  if (options.signal || typeof AbortSignal === 'undefined' || !AbortSignal.timeout) return options;
-  const {timeoutMs, ...rest} = options;
+  const {timeoutMs, ...rest} = options || {};
+  if (typeof AbortSignal === 'undefined' || typeof AbortSignal.timeout !== 'function') {
+    return rest;
+  }
   const timeout = (Number.isFinite(timeoutMs) && timeoutMs > 0) ? timeoutMs : API_TIMEOUT_MS;
-  return {...rest, signal: AbortSignal.timeout(timeout)};
+  const timeoutSignal = AbortSignal.timeout(timeout);
+  if (rest.signal) {
+    if (typeof AbortSignal.any === 'function' && rest.signal instanceof AbortSignal) {
+      return {...rest, signal: AbortSignal.any([rest.signal, timeoutSignal])};
+    }
+    return rest;
+  }
+  return {...rest, signal: timeoutSignal};
 }
 
 // fetch 拒绝时抛的是浏览器英文 DOMException（AbortSignal.timeout 的
@@ -18,25 +85,26 @@ function normalizedFetchError(error) {
   if (!error || typeof error !== 'object') return error;
   const name = String(error.name || '');
   const message = String(error.message || error);
-  const canceled = name === 'AbortError' || Number(error.code) === 20;
-  const timedOut = name === 'TimeoutError'
-    || (!canceled && /timed?\s*out|timeout/i.test(message));
   const offline = error instanceof TypeError
     || /networkerror|failed to fetch|load failed|network request failed/i.test(message);
+  const canceled = name === 'AbortError'
+    || Number(error.code) === 20
+    || (pageUnloading && offline);
+  const timedOut = name === 'TimeoutError'
+    || (!canceled && /timed?\s*out|timeout/i.test(message));
   let normalized = null;
   if (timedOut) {
-    normalized = new Error('请求超时');
+    normalized = new Error('请求超时', {cause: error});
     normalized.name = 'TimeoutError';
   } else if (canceled) {
-    normalized = new Error('请求已中断');
+    normalized = new Error('请求已中断', {cause: error});
     normalized.name = 'AbortError';
     normalized.code = 20;
   } else if (offline) {
-    normalized = new Error('网络连接失败');
+    normalized = new Error('网络连接失败', {cause: error});
     normalized.name = 'NetworkError';
   }
   if (!normalized) return error;
-  normalized.cause = error;
   return normalized;
 }
 
@@ -138,13 +206,17 @@ export const API = {
   },
   async postJson(path, data, options = {}) {
     const body = JSON.stringify(data || {});
-    const r = await requestWithInitializingRetry(path, {
+    const {keepalive, ...rest} = options || {};
+    const init = {
       method:'POST',
       headers:{'Content-Type':'application/json'},
       body,
-      keepalive: body.length < 32768,
-      ...options
-    });
+      ...rest
+    };
+    if (keepalive === true && utf8ByteLength(body) <= KEEPALIVE_MAX_BYTES) {
+      init.keepalive = true;
+    }
+    const r = await requestWithInitializingRetry(path, init);
     return this.parseResponse(r);
   },
   // Raw-body upload: the File is the request body, so there is no JSON encoding

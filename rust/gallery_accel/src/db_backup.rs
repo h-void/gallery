@@ -10,6 +10,14 @@ use serde_json::json;
 use crate::folder_archive::rename_dir_no_overwrite;
 use crate::fs_util::safe_canonicalize;
 
+/// Pages copied per online backup step (~2 MiB at 4 KiB pages) so multi-GB
+/// libraries finish in hundreds of steps instead of tens of thousands of lock
+/// cycles.
+const BACKUP_PAGES_PER_STEP: i32 = 500;
+/// Brief yield between backup steps so concurrent writers can commit without
+/// stalling behind a continuous backup loop.
+const BACKUP_STEP_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
+
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -109,7 +117,7 @@ fn create_db_backup_in(conn: &Connection, subdir: &Path) -> Result<String> {
         let dest = temp_dir.join("gallery.db");
         let mut dst = Connection::open(&dest)?;
         let backup = rusqlite::backup::Backup::new(conn, &mut dst)?;
-        backup.run_to_completion(5, std::time::Duration::from_millis(0), None)?;
+        backup.run_to_completion(BACKUP_PAGES_PER_STEP, BACKUP_STEP_PAUSE, None)?;
         drop(backup);
         dst.close().map_err(|(_, error)| error)?;
         std::fs::write(

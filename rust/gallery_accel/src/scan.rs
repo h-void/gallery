@@ -181,6 +181,30 @@ impl ScanControl {
             Err(_) => false,
         }
     }
+
+    /// Atomically claim the scan slot and return an RAII guard tied to the
+    /// borrowed `ScanControl`. Used by `run_scan` and `run_full_library_scan`
+    /// so they release only the ticket they claimed.
+    fn try_start_guard(&self) -> Option<RunningGuard<'_>> {
+        if self.is_shutting_down() {
+            return None;
+        }
+        let ticket = self.next_ticket.fetch_add(1, Ordering::SeqCst);
+        match self
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => {
+                self.stop.store(false, Ordering::SeqCst);
+                self.active_ticket.store(ticket, Ordering::SeqCst);
+                Some(RunningGuard {
+                    control: self,
+                    ticket,
+                })
+            }
+            Err(_) => None,
+        }
+    }
 }
 
 /// RAII: clear running on drop (normal return, `?`, panic unwind).
@@ -404,14 +428,11 @@ impl ScanErrors {
     }
 }
 
-
 fn path_read_dir(path: &Path) -> std::io::Result<std::fs::ReadDir> {
-
     std::fs::read_dir(path)
 }
 
 fn path_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
-
     std::fs::metadata(path)
 }
 
@@ -673,10 +694,6 @@ pub fn run_scan_claimed(
     artist_id: Option<i64>,
     folder: Option<&str>,
 ) -> Result<Value> {
-    let _guard = RunningGuard {
-        control,
-        ticket: control.active_ticket.load(Ordering::SeqCst),
-    };
     run_scan_inner(conn, roots, control, artist_id, folder)
 }
 
@@ -689,9 +706,9 @@ pub fn run_scan(
     artist_id: Option<i64>,
     folder: Option<&str>,
 ) -> Result<Value> {
-    if !control.try_start() {
+    let Some(_guard) = control.try_start_guard() else {
         return Ok(json!({"ok": false, "message": "Already scanning"}));
-    }
+    };
     run_scan_claimed(conn, roots, control, artist_id, folder)
 }
 
@@ -749,6 +766,7 @@ pub fn ensure_artist_for_folder(
         "INSERT INTO artists (name, path) VALUES (?1, ?2)",
         params![name, &path],
     );
+    crate::artists::invalidate_artists_cache();
     let id: i64 = conn.query_row(
         "SELECT id FROM artists WHERE path = ?1",
         params![&path],
@@ -991,7 +1009,10 @@ pub(crate) fn run_scan_inner(
     };
 
     match result {
-        Ok(v) => Ok(v),
+        Ok(v) => {
+            crate::artists::invalidate_artists_cache();
+            Ok(v)
+        }
         Err(err) => {
             let msg = err.to_string();
             let _ = update_scan_state(
@@ -1011,16 +1032,13 @@ pub(crate) fn run_scan_inner(
 }
 
 /// Full-library scans are the only scans allowed to trigger automatic folder
-/// archive work. Runs on a slot the caller already claimed.
+/// archive work. Runs on a slot the caller already claimed; the caller retains
+/// ownership of the slot.
 pub fn run_full_library_scan_claimed(
     conn: &Connection,
     roots: &MediaRoots,
     control: &ScanControl,
 ) -> Result<Value> {
-    let _guard = RunningGuard {
-        control,
-        ticket: control.active_ticket.load(Ordering::SeqCst),
-    };
     let scan = run_scan_inner(conn, roots, control, None, None)?;
     crate::artists::invalidate_artists_cache();
     let scanned = scan.get("scanned").and_then(Value::as_i64).unwrap_or(0);
@@ -1041,9 +1059,9 @@ pub fn run_full_library_scan(
     roots: &MediaRoots,
     control: &ScanControl,
 ) -> Result<Value> {
-    if !control.try_start() {
+    let Some(_guard) = control.try_start_guard() else {
         return Ok(json!({"ok": false, "message": "Already scanning"}));
-    }
+    };
     run_full_library_scan_claimed(conn, roots, control)
 }
 
@@ -1812,7 +1830,10 @@ fn process_discovered_batch(
     updated: &mut i64,
     new_candidates: &mut i64,
 ) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     {
         let mut stmt_find_item = tx.prepare_cached(
             "SELECT id, file_size, file_mtime, content_hash, hash_status, hash_updated_at,
@@ -2048,6 +2069,70 @@ fn process_discovered_batch(
     Ok(())
 }
 
+struct PreloadedArtistItem {
+    file_size: i64,
+    file_mtime: f64,
+    has_done_hash: bool,
+    missing: i64,
+    st_dev: Option<i64>,
+    st_ino: Option<i64>,
+    file_name: String,
+    folder_name: String,
+    detected_date: String,
+    date: String,
+    has_manual_date: bool,
+    is_archive: i64,
+    media_type: String,
+}
+
+const PRELOAD_ARTIST_ITEMS_CAP: i64 = 50_000;
+
+fn preload_artist_items(
+    conn: &Connection,
+    artist_id: i64,
+    expected_rows: i64,
+) -> Result<Option<std::collections::HashMap<String, PreloadedArtistItem>>> {
+    if expected_rows <= 0 || expected_rows > PRELOAD_ARTIST_ITEMS_CAP {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT file_path, file_size, file_mtime, content_hash, hash_status,
+                missing, st_dev, st_ino, file_name, folder_name, detected_date,
+                date, manual_date, is_archive, media_type
+         FROM items WHERE artist_id=?",
+    )?;
+    let mut map = std::collections::HashMap::with_capacity(expected_rows as usize);
+    let rows = stmt.query_map(params![artist_id], |r| {
+        let file_path: String = r.get(0)?;
+        let content_hash: String = r.get(3)?;
+        let hash_status: String = r.get(4)?;
+        let manual_date: Option<String> = r.get(12)?;
+        Ok((
+            file_path,
+            PreloadedArtistItem {
+                file_size: r.get(1)?,
+                file_mtime: r.get(2)?,
+                has_done_hash: hash_status == "done" && !content_hash.is_empty(),
+                missing: r.get(5)?,
+                st_dev: r.get(6)?,
+                st_ino: r.get(7)?,
+                file_name: r.get(8)?,
+                folder_name: r.get(9)?,
+                detected_date: r.get(10)?,
+                date: r.get(11)?,
+                has_manual_date: manual_date.is_some(),
+                is_archive: r.get(13)?,
+                media_type: r.get(14)?,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (path, item) = row?;
+        map.insert(path, item);
+    }
+    Ok(Some(map))
+}
+
 fn walk_artist(
     conn: &Connection,
     artist_id: i64,
@@ -2081,6 +2166,9 @@ fn walk_artist(
         )
         .context("count artist items")?;
 
+    let preloaded_items = preload_artist_items(conn, artist_id, db_active + db_missing)
+        .context("preload artist items for scan")?;
+
     let mut new_candidates = 0i64;
     let mut updated = 0i64;
     let mut matched_active = 0i64;
@@ -2090,12 +2178,22 @@ fn walk_artist(
     let mut walk_errors: Vec<String> = Vec::new();
     const MAX_RECORDED_ERRORS_PER_ARTIST: usize = 10;
 
-    // Ensure clean baseline for this artist via bounded chunked delete
-    delete_scan_seen_chunked(conn, None, Some(artist_id))
-        .context("clean baseline scan_seen for artist")?;
+    // Ensure clean baseline for this artist via bounded chunked delete only if
+    // any stale scan_seen rows exist (avoids an empty write tx per artist on
+    // clean rescans).
+    let has_stale_scan_seen = conn
+        .prepare_cached("SELECT 1 FROM scan_seen WHERE artist_id=? LIMIT 1")?
+        .query_row(params![artist_id], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if has_stale_scan_seen {
+        delete_scan_seen_chunked(conn, None, Some(artist_id))
+            .context("clean baseline scan_seen for artist")?;
+    }
 
+    type CachedParentMeta = (PathBuf, Arc<str>, Arc<str>, Arc<str>);
     let artist_prefix = format!("{artist_norm}/");
-    let mut cached_parent: Option<(PathBuf, String, String, String)> = None;
+    let mut cached_parent: Option<CachedParentMeta> = None;
 
     // Depth 0 is the scan root itself. `filter_entry` runs for the root too,
     // so filtering it out when its own name starts with a dot skipped every
@@ -2125,12 +2223,12 @@ fn walk_artist(
         if !entry.file_type().is_file() {
             continue;
         }
-        let fname = entry.file_name().to_string_lossy().to_string();
-        let Some(media_type) = media_type_for_file(&fname) else {
+        let fname_cow = entry.file_name().to_string_lossy();
+        let Some(media_type) = media_type_for_file(&fname_cow) else {
             continue;
         };
         let full = normalize_slashes(&entry.path().to_string_lossy());
-        let meta = match std::fs::metadata(entry.path()) {
+        let meta = match entry.metadata() {
             Ok(m) => m,
             Err(err) => {
                 if walk_errors.len() < MAX_RECORDED_ERRORS_PER_ARTIST {
@@ -2155,7 +2253,7 @@ fn walk_artist(
         let parent_path = entry.path().parent().unwrap_or_else(|| Path::new(""));
         let (folder_name, date_str, detected_raw) = match &cached_parent {
             Some((last_path, fname_c, d_str, d_raw)) if last_path.as_path() == parent_path => {
-                (fname_c.clone(), d_str.clone(), d_raw.clone())
+                (Arc::clone(fname_c), Arc::clone(d_str), Arc::clone(d_raw))
             }
             _ => {
                 let parent = normalize_slashes(&parent_path.to_string_lossy());
@@ -2174,29 +2272,61 @@ fn walk_artist(
                     Some(v) => (v.canonical, v.raw),
                     None => (String::new(), String::new()),
                 };
+                let folder_arc: Arc<str> = Arc::from(folder_name);
+                let date_arc: Arc<str> = Arc::from(date_str);
+                let raw_arc: Arc<str> = Arc::from(detected_raw);
                 cached_parent = Some((
                     parent_path.to_path_buf(),
-                    folder_name.clone(),
-                    date_str.clone(),
-                    detected_raw.clone(),
+                    Arc::clone(&folder_arc),
+                    Arc::clone(&date_arc),
+                    Arc::clone(&raw_arc),
                 ));
-                (folder_name, date_str, detected_raw)
+                (folder_arc, date_arc, raw_arc)
             }
         };
         let is_archive = if media_type == "archive" { 1 } else { 0 };
 
+        // Fast path: unchanged active rows preloaded for this artist need no
+        // per-file SQLite point lookup or empty transaction.
+        if let Some(existing) = preloaded_items.as_ref().and_then(|map| map.get(&full)) {
+            let same_size = existing.file_size == file_size;
+            let same_mtime = (existing.file_mtime - file_mtime).abs() < MTIME_REUSE_EPSILON;
+            let identity_synced = match (st_dev, st_ino, existing.st_dev, existing.st_ino) {
+                (Some(d1), Some(i1), Some(d2), Some(i2)) => d1 == d2 && i1 == i2,
+                (None, None, None, None) => true,
+                _ => false,
+            };
+            let metadata_matches = existing.file_name == fname_cow.as_ref()
+                && existing.folder_name == folder_name.as_ref()
+                && existing.detected_date == detected_raw.as_ref()
+                && (existing.has_manual_date || existing.date == date_str.as_ref())
+                && existing.is_archive == is_archive
+                && existing.media_type == media_type;
+            if same_size
+                && same_mtime
+                && identity_synced
+                && metadata_matches
+                && existing.has_done_hash
+                && existing.missing == 0
+            {
+                matched_active += 1;
+                presence.push(full)?;
+                continue;
+            }
+        }
+
         presence.push(full.clone())?;
         pending_batch.push(DiscoveredFile {
             full,
-            fname,
+            fname: fname_cow.into_owned(),
             media_type,
             file_size,
             file_mtime,
             st_dev,
             st_ino,
-            folder_name,
-            date_str,
-            detected_raw,
+            folder_name: folder_name.to_string(),
+            date_str: date_str.to_string(),
+            detected_raw: detected_raw.to_string(),
             is_archive,
         });
 

@@ -1,7 +1,10 @@
 #!/bin/sh
 set -eu
 
-export PATH=/var/apps/__FNPACK_RUNTIME_DEPENDENCY__/target/bin:$PATH
+RUNTIME_DEPENDENCY="__FNPACK_RUNTIME_DEPENDENCY__"
+if [ -n "$RUNTIME_DEPENDENCY" ]; then
+    export PATH="/var/apps/${RUNTIME_DEPENDENCY}/target/bin:$PATH"
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PACKAGE_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -268,7 +271,7 @@ check_data_dir() {
 
 is_running() {
     pid_file_running "$PID_FILE" || pid_file_running "$RUST_ACCEL_PID_FILE" || \
-        gallery_processes_exist || port_listeners_exist
+        gallery_processes_exist || gallery_port_listeners_exist
 }
 
 pid_file_running() {
@@ -357,6 +360,20 @@ port_listener_pids() {
 
 port_listeners_exist() {
     pids=$(port_listener_pids)
+    [ -n "$pids" ]
+}
+
+gallery_port_listener_pids() {
+    for pid in $(port_listener_pids); do
+        [ -n "$pid" ] || continue
+        if pid_is_gallery "$pid"; then
+            printf '%s\n' "$pid"
+        fi
+    done
+}
+
+gallery_port_listeners_exist() {
+    pids=$(gallery_port_listener_pids)
     [ -n "$pids" ]
 }
 
@@ -527,7 +544,7 @@ start_app() {
     if [ -z "${PICTURES_ROOT:-}" ]; then
         log "No authorized media path found. Gallery will start with its default media-root discovery."
     fi
-    if is_running; then
+    if is_running || port_listeners_exist; then
         # Prefer healthy already-running instance (fnOS checkport would also pass).
         if pid_file_running "$PID_FILE"; then
             log "Gallery is already running with pid $(cat "$PID_FILE")."
@@ -537,8 +554,14 @@ start_app() {
             log "Gallery is already running with pid $(cat "$RUST_ACCEL_PID_FILE")."
             exit 0
         fi
-        # Port held by orphan (common after sg-render PID mismatch) → free then start.
+        # Orphan gallery-accel (e.g. hidden from ss/fuser under sg render) or
+        # port holder without a tracked pid file → stop package processes first,
+        # then reclaim the port without touching foreign processes.
         log "Gallery port $PORT is in use without a tracked pid file; reclaiming before start."
+        if ! stop_gallery_processes; then
+            log "Gallery startup aborted: unable to stop untracked gallery-accel process."
+            exit 1
+        fi
         if ! free_service_port; then
             log "Gallery startup aborted: port $PORT is held by a non-gallery process."
             exit 1
@@ -570,8 +593,9 @@ start_app() {
         free_service_port || true
         exit 1
     fi
-    # Prefer recording the real listener pid (not only the sg/nohup wrapper).
-    listener=$(port_listener_pids | head -n 1 || true)
+    # Prefer recording the real gallery listener pid (not only the sg/nohup wrapper,
+    # and never a foreign process on the port).
+    listener=$(gallery_port_listener_pids | head -n 1 || true)
     if [ -z "$listener" ]; then
         listener=$(gallery_process_pids | head -n 1 || true)
     fi

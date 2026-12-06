@@ -61,7 +61,6 @@ impl PawchiveThrottle {
         }
     }
 
-
     pub fn interval(&self) -> Duration {
         self.interval
     }
@@ -172,15 +171,12 @@ impl PawchiveThrottle {
             }
         })
     }
-
 }
 
 /// The throttle every Pawchive request goes through.
 pub fn pawchive_throttle() -> &'static PawchiveThrottle {
     static THROTTLE: std::sync::OnceLock<PawchiveThrottle> = std::sync::OnceLock::new();
     THROTTLE.get_or_init(|| {
-
-        #[cfg(not(test))]
         {
             PawchiveThrottle::new(PAWCHIVE_MIN_REQUEST_INTERVAL)
         }

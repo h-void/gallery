@@ -43,7 +43,7 @@ pub fn hash_status_response(conn: &Connection) -> Result<Value> {
             "thread_alive": interval_secs.is_some(),
             "note": "in-process hash batches via POST /api/hash/run",
         },
-        "items": hash_status_counts(conn, "items", "missing=0", false)?,
+        "items": active_items_hash_status_counts(conn)?,
         "scan_candidates": hash_status_counts(
             conn,
             "scan_candidates",
@@ -59,6 +59,54 @@ pub fn hash_status_response(conn: &Connection) -> Result<Value> {
             true,
         )?,
     }))
+}
+
+/// Fast covering-index hash breakdown for active `items` (`missing=0`).
+///
+/// Queries the tiny non-`'done'` statuses via partial index
+/// `idx_items_hash_queue` and the active total via covering index `COUNT(*)`,
+/// deriving `done = total - non_done` instead of scanning the entire 755k-row
+/// `items` table heap and sorting into a temp B-tree on every poll.
+fn active_items_hash_status_counts(conn: &Connection) -> Result<HashMap<String, i64>> {
+    let mut counts = HashMap::from([
+        ("pending".to_string(), 0i64),
+        ("processing".to_string(), 0i64),
+        ("done".to_string(), 0i64),
+        ("error".to_string(), 0i64),
+    ]);
+    let mut non_done_total = 0i64;
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT hash_status, COUNT(*) AS count
+             FROM items
+             WHERE missing = 0
+               AND (hash_status = 'pending' OR hash_status = '' OR hash_status = 'error' OR hash_status = 'processing')
+             GROUP BY hash_status",
+        )?;
+        for row in stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?
+                    .unwrap_or_else(|| "pending".to_string()),
+                row.get::<_, i64>(1)?,
+            ))
+        })? {
+            let (status, count) = row?;
+            non_done_total += count;
+            *counts.entry(status).or_insert(0) += count;
+        }
+    }
+    let total: i64 = conn
+        .prepare_cached("SELECT COUNT(*) FROM items WHERE missing = 0")?
+        .query_row([], |row| row.get(0))?;
+    let done = (total - non_done_total).max(0);
+    counts.insert("done".to_string(), done);
+    let remaining = counts.get("pending").unwrap_or(&0)
+        + counts.get("processing").unwrap_or(&0)
+        + counts.get("error").unwrap_or(&0);
+    counts.insert("total".to_string(), total);
+    counts.insert("done_unresolved".to_string(), 0);
+    counts.insert("remaining".to_string(), remaining);
+    Ok(counts)
 }
 
 fn hash_status_counts(

@@ -22,16 +22,38 @@ struct DimensionRow {
 ///
 /// `after_id` makes a batch resumable without storing job state in SQLite;
 /// failed rows remain eligible for a later pass.
+pub(crate) fn count_missing_item_dimensions(conn: &Connection) -> Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM items
+         WHERE missing=0
+           AND media_type IN ('image', 'video')
+           AND (width <= 0 OR height <= 0)",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
 pub fn backfill_item_dimensions(
     conn: &Connection,
     roots: &MediaRoots,
     after_id: i64,
     requested_limit: i64,
 ) -> Result<Value> {
+    backfill_item_dimensions_with_count(conn, roots, after_id, requested_limit, true)
+}
+
+pub(crate) fn backfill_item_dimensions_with_count(
+    conn: &Connection,
+    roots: &MediaRoots,
+    after_id: i64,
+    requested_limit: i64,
+    exact_remaining: bool,
+) -> Result<Value> {
     let limit = requested_limit.clamp(1, MAX_BATCH_SIZE);
     let after_id = after_id.max(0);
     let rows = {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, file_path, media_type
              FROM items
              WHERE id > ?
@@ -69,30 +91,28 @@ pub fn backfill_item_dimensions(
         }
     }
 
-    let transaction = conn.unchecked_transaction()?;
-    let mut updated = 0;
-    for (id, width, height) in updates {
-        updated += transaction.execute(
-            "UPDATE items
-             SET width=?, height=?
-             WHERE id=? AND missing=0 AND (width <= 0 OR height <= 0)",
-            params![width, height, id],
-        )?;
+    let mut updated = 0usize;
+    if !updates.is_empty() {
+        let transaction = conn.unchecked_transaction()?;
+        {
+            let mut update_stmt = transaction.prepare_cached(
+                "UPDATE items
+                 SET width=?, height=?
+                 WHERE id=? AND missing=0 AND (width <= 0 OR height <= 0)",
+            )?;
+            for (id, width, height) in updates {
+                updated += update_stmt.execute(params![width, height, id])?;
+            }
+        }
+        transaction.commit()?;
     }
-    transaction.commit()?;
 
-    // Exact on every batch: the route publishes it as progress and only the
-    // final batch may conclude `complete`. (Skipping it on intermediate batches
-    // would be cheaper — there is no index over media_type/width/height — but
-    // the reported number is part of the response contract.)
-    let remaining: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM items
-         WHERE missing=0
-           AND media_type IN ('image', 'video')
-           AND (width <= 0 OR height <= 0)",
-        [],
-        |row| row.get(0),
-    )?;
+    let cursor_done = rows.len() < limit as usize;
+    let remaining = if exact_remaining || cursor_done {
+        Some(count_missing_item_dimensions(conn)?)
+    } else {
+        None
+    };
     let next_after_id = rows.last().map(|row| row.id);
     Ok(json!({
         "ok": true,
@@ -101,8 +121,8 @@ pub fn backfill_item_dimensions(
         "failed": failed,
         "remaining": remaining,
         "next_after_id": next_after_id,
-        "cursor_done": rows.len() < limit as usize,
-        "complete": remaining == 0,
+        "cursor_done": cursor_done,
+        "complete": remaining == Some(0),
     }))
 }
 
@@ -167,9 +187,11 @@ fn fast_jpeg_sof_dimensions(file: &mut File) -> Option<(u32, u32)> {
     }
     let mut scanned = 2u64;
     let mut byte = [0u8; 1];
+    let mut sof_dims: Option<(u32, u32)> = None;
+    let mut orientation: Option<u8> = None;
     while scanned < IMAGE_DIMENSION_READ_LIMIT {
         if reader.read_exact(&mut byte).is_err() {
-            return None;
+            break;
         }
         scanned += 1;
         if byte[0] != 0xFF {
@@ -177,7 +199,13 @@ fn fast_jpeg_sof_dimensions(file: &mut File) -> Option<(u32, u32)> {
         }
         let marker = loop {
             if reader.read_exact(&mut byte).is_err() {
-                return None;
+                return sof_dims.map(|(w, h)| {
+                    if matches!(orientation, Some(5..=8)) {
+                        (h, w)
+                    } else {
+                        (w, h)
+                    }
+                });
             }
             scanned += 1;
             if byte[0] != 0xFF {
@@ -188,21 +216,40 @@ fn fast_jpeg_sof_dimensions(file: &mut File) -> Option<(u32, u32)> {
             continue;
         }
         if marker == 0xD9 || marker == 0xDA {
-            return None;
+            break;
         }
         let mut len_bytes = [0u8; 2];
         if reader.read_exact(&mut len_bytes).is_err() {
-            return None;
+            break;
         }
         scanned += 2;
         let seg_len = u16::from_be_bytes(len_bytes) as u64;
         if seg_len < 2 {
-            return None;
+            break;
         }
-        if matches!(
-            marker,
-            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
-        ) {
+        let payload_len = seg_len - 2;
+        if marker == 0xE1 && orientation.is_none() && payload_len >= 6 {
+            let mut app1 = vec![0u8; payload_len as usize];
+            if reader.read_exact(&mut app1).is_err() {
+                break;
+            }
+            scanned = scanned.saturating_add(payload_len);
+            if app1.starts_with(b"Exif\0\0") {
+                if let Some(val) = crate::image_preview::parse_tiff_orientation(&app1[6..]) {
+                    orientation = Some(val);
+                    if sof_dims.is_some() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if sof_dims.is_none()
+            && matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            )
+        {
             if seg_len < 7 {
                 return None;
             }
@@ -210,23 +257,40 @@ fn fast_jpeg_sof_dimensions(file: &mut File) -> Option<(u32, u32)> {
             if reader.read_exact(&mut sof).is_err() {
                 return None;
             }
+            scanned += 5;
             let height = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
             let width = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
-            if width > 0 && height > 0 {
-                return Some((width, height));
+            if width == 0 || height == 0 {
+                return None;
             }
-            return None;
+            sof_dims = Some((width, height));
+            if orientation.is_some() {
+                break;
+            }
+            let rem = seg_len - 7;
+            if rem > 0 {
+                if reader.seek(std::io::SeekFrom::Current(rem as i64)).is_err() {
+                    break;
+                }
+                scanned = scanned.saturating_add(rem);
+            }
+            continue;
         }
-        let skip = seg_len - 2;
         if reader
-            .seek(std::io::SeekFrom::Current(skip as i64))
+            .seek(std::io::SeekFrom::Current(payload_len as i64))
             .is_err()
         {
-            return None;
+            break;
         }
-        scanned = scanned.saturating_add(skip);
+        scanned = scanned.saturating_add(payload_len);
     }
-    None
+    sof_dims.map(|(w, h)| {
+        if matches!(orientation, Some(5..=8)) {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    })
 }
 
 fn image_dimensions(path: &Path) -> Result<(u32, u32)> {
@@ -254,17 +318,27 @@ fn image_dimensions(path: &Path) -> Result<(u32, u32)> {
             file.seek(std::io::SeekFrom::Start(0))
                 .with_context(|| format!("rewind image dimensions: {}", path.display()))?;
         }
+        let apply_exif = |(width, height): (u32, u32)| -> (u32, u32) {
+            if is_jpeg_magic && matches!(crate::image_preview::jpeg_exif_orientation(path), 5..=8) {
+                (height, width)
+            } else {
+                (width, height)
+            }
+        };
         let prefix = read_prefix(file, IMAGE_DIMENSION_READ_LIMIT)
             .with_context(|| format!("read image dimensions: {}", path.display()))?;
         if let Ok(dimensions) = image_dimensions_from_reader(Cursor::new(prefix)) {
-            return Ok(dimensions);
+            return Ok(apply_exif(dimensions));
         }
         let file = File::open(path)
             .with_context(|| format!("open image dimensions: {}", path.display()))?;
         let reader = image::ImageReader::new(BufReader::new(file))
             .with_guessed_format()
             .context("identify image format")?;
-        return reader.into_dimensions().context("read image dimensions");
+        return reader
+            .into_dimensions()
+            .map(apply_exif)
+            .context("read image dimensions");
     }
     let reader = image::ImageReader::new(BufReader::new(file))
         .with_guessed_format()
@@ -307,6 +381,7 @@ fn video_dimensions(path: &Path) -> Result<(u32, u32)> {
     // and kill the child past the deadline. Pipes are drained on threads so a
     // chatty probe can never fill them and deadlock the wait.
     const FFPROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    let _ffmpeg_slot = crate::media_serve::FfmpegSlotGuard::acquire_blocking()?;
     let mut child = Command::new("ffprobe")
         .args([
             "-v",

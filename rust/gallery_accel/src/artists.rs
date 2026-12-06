@@ -1,8 +1,10 @@
 use anyhow::Result;
+use bytes::Bytes;
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::natural_sort::natural_compare;
@@ -34,43 +36,121 @@ struct ArtistDetailRow {
 /// Historical FastAPI contract: bare JSON **array** of artists (not `{artists:[]}`).
 /// Static UI does `state.artists = asArray(await API.get('/api/artists'))`.
 struct CachedArtists {
-    response: Value,
+    response: Arc<Value>,
+    serialized: Bytes,
     cached_at: Instant,
+    epoch: u64,
 }
 
-static ARTISTS_CACHE: OnceLock<Mutex<Option<CachedArtists>>> = OnceLock::new();
-const ARTISTS_CACHE_TTL: Duration = Duration::from_secs(10);
+struct ArtistsCache {
+    slot: Mutex<Option<CachedArtists>>,
+    loading: Mutex<()>,
+    epoch: AtomicU64,
+}
 
-pub fn invalidate_artists_cache() {
-    if let Some(mutex) = ARTISTS_CACHE.get() {
-        if let Ok(mut guard) = mutex.lock() {
+impl ArtistsCache {
+    const fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            loading: Mutex::new(()),
+            epoch: AtomicU64::new(1),
+        }
+    }
+
+    fn invalidate(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.slot.lock() {
             *guard = None;
         }
     }
-}
 
-pub fn artists_response_cached(conn: &Connection) -> Result<Value> {
-    let mutex = ARTISTS_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = mutex.lock() {
-        if let Some(cached) = &*guard {
-            if cached.cached_at.elapsed() < ARTISTS_CACHE_TTL {
-                return Ok(cached.response.clone());
+    fn get_or_load_entry(&self, conn: &Connection) -> Result<(Arc<Value>, Bytes)> {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        if let Ok(guard) = self.slot.lock() {
+            if let Some(cached) = &*guard {
+                if cached.epoch == epoch && cached.cached_at.elapsed() < ARTISTS_CACHE_TTL {
+                    return Ok((Arc::clone(&cached.response), cached.serialized.clone()));
+                }
             }
         }
+        // Single-flight rebuild guard: prevents thundering-herd 755k-row scans
+        // right after cache invalidation or TTL expiry.
+        let _load_guard = self.loading.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = self.epoch.load(Ordering::Acquire);
+        if let Ok(guard) = self.slot.lock() {
+            if let Some(cached) = &*guard {
+                if cached.epoch == epoch && cached.cached_at.elapsed() < ARTISTS_CACHE_TTL {
+                    return Ok((Arc::clone(&cached.response), cached.serialized.clone()));
+                }
+            }
+        }
+        let rows = list_artists(conn)?;
+        let serialized = Bytes::from(serde_json::to_vec(&rows)?);
+        let res = Arc::new(json!(rows));
+        if let Ok(mut guard) = self.slot.lock() {
+            if self.epoch.load(Ordering::Acquire) == epoch {
+                *guard = Some(CachedArtists {
+                    response: Arc::clone(&res),
+                    serialized: serialized.clone(),
+                    cached_at: Instant::now(),
+                    epoch,
+                });
+            }
+        }
+        Ok((res, serialized))
     }
-    let res = json!(list_artists(conn)?);
-    if let Ok(mut guard) = mutex.lock() {
-        *guard = Some(CachedArtists {
-            response: res.clone(),
-            cached_at: Instant::now(),
-        });
+
+    fn get_or_load(&self, conn: &Connection) -> Result<Arc<Value>> {
+        self.get_or_load_entry(conn).map(|(value, _)| value)
     }
-    Ok(res)
+
+    fn get_or_load_bytes(&self, conn: &Connection) -> Result<Bytes> {
+        self.get_or_load_entry(conn).map(|(_, bytes)| bytes)
+    }
 }
 
-pub fn artists_response(conn: &Connection) -> Result<Value> {
+static ARTISTS_CACHE: ArtistsCache = ArtistsCache::new();
+static ARTIST_SEARCH_TEXT_CACHE: OnceLock<Mutex<std::collections::HashMap<String, String>>> =
+    OnceLock::new();
+const ARTISTS_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_ARTIST_SEARCH_TEXT_CACHE: usize = 4096;
 
-    #[cfg(not(test))]
+fn cached_artist_search_text(name: &str) -> String {
+    let mutex =
+        ARTIST_SEARCH_TEXT_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = mutex.lock() {
+        if let Some(cached) = guard.get(name) {
+            return cached.clone();
+        }
+    }
+    let computed = search_text_for_values(&[name]);
+    if let Ok(mut guard) = mutex.lock() {
+        if guard.len() >= MAX_ARTIST_SEARCH_TEXT_CACHE {
+            guard.clear();
+        }
+        guard.insert(name.to_string(), computed.clone());
+    }
+    computed
+}
+
+pub fn invalidate_artists_cache() {
+    crate::db::bump_db_write_generation();
+    ARTISTS_CACHE.invalidate();
+}
+
+pub fn artists_response_cached(conn: &Connection) -> Result<Arc<Value>> {
+    {
+        ARTISTS_CACHE.get_or_load(conn)
+    }
+}
+
+pub(crate) fn artists_response_bytes(conn: &Connection) -> Result<Bytes> {
+    {
+        ARTISTS_CACHE.get_or_load_bytes(conn)
+    }
+}
+
+pub fn artists_response(conn: &Connection) -> Result<Arc<Value>> {
     {
         artists_response_cached(conn)
     }
@@ -96,7 +176,7 @@ fn list_artists(conn: &Connection) -> Result<Vec<ArtistRow>> {
     let mut artists = stmt
         .query_map([], |row| {
             let name: String = row.get(1)?;
-            let search_text = search_text_for_values(&[&name]);
+            let search_text = cached_artist_search_text(&name);
             Ok(ArtistRow {
                 id: row.get(0)?,
                 name,

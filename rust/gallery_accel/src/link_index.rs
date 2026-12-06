@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use anyhow::{anyhow, Context, Result};
 use encoding_rs::{Encoding, GB18030, UTF_16BE, UTF_16LE, UTF_8};
 use regex::Regex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection};
 use serde::Serialize;
 use serde_json::{json, Value};
 use url::Url;
@@ -42,6 +42,12 @@ struct ExistingDocument {
     file_size: i64,
     file_mtime: f64,
     parse_status: String,
+}
+
+#[derive(Clone, Debug)]
+struct SourceItemWithDoc {
+    item: SourceItem,
+    existing: Option<ExistingDocument>,
 }
 
 #[derive(Clone, Debug)]
@@ -178,7 +184,7 @@ pub fn reindex_scanned_artist_links(
     let mut artist_errors = Vec::new();
 
     for artist_id in ids {
-        match reindex_artist_links_inner(conn, roots, artist_id, None) {
+        match reindex_artist_links_inner(conn, roots, artist_id, None, true) {
             Ok(result) => {
                 indexed_documents += result["indexed_documents"].as_i64().unwrap_or(0);
                 skipped_documents += result["skipped_documents"].as_i64().unwrap_or(0);
@@ -209,7 +215,7 @@ pub fn reindex_artist_links(
     artist_id: i64,
 ) -> Result<Value> {
     ensure_link_schema(conn)?;
-    reindex_artist_links_inner(conn, roots, artist_id, None)
+    reindex_artist_links_inner(conn, roots, artist_id, None, false)
 }
 
 /// Reindex only the given items, grouped by artist.
@@ -235,7 +241,7 @@ pub fn reindex_scanned_items_links(
         if *artist_id <= 0 || item_ids.is_empty() {
             continue;
         }
-        match reindex_artist_links_inner(conn, roots, *artist_id, Some(item_ids)) {
+        match reindex_artist_links_inner(conn, roots, *artist_id, Some(item_ids), false) {
             Ok(result) => {
                 indexed_documents += result["indexed_documents"].as_i64().unwrap_or(0);
                 skipped_documents += result["skipped_documents"].as_i64().unwrap_or(0);
@@ -310,26 +316,39 @@ fn reindex_artist_links_inner(
     roots: &MediaRoots,
     artist_id: i64,
     scope: Option<&BTreeSet<i64>>,
+    trust_scanned_item_metadata: bool,
 ) -> Result<Value> {
-    let items = list_source_items(conn, artist_id)?;
+    let items = list_source_items_with_docs(conn, artist_id, scope)?;
     let mut indexed_documents = 0i64;
     let mut skipped_documents = 0i64;
     let mut links = 0i64;
     let mut errors = 0i64;
     let mut failures = Vec::new();
 
-    for mut item in items {
-        // §9.2: a scoped run only touches the items the caller just changed.
-        // Everything else for this artist was already indexed and has not been
-        // modified since -- content changes and renames reach this code through
-        // the full reindex that runs after a *complete* scan, which is how
-        // changed files are discovered in the first place. Without the scope,
-        // indexing one new text re-stat'ed and re-queried every text the artist
-        // already had: measured linear in that count, 485ms of a 490ms call at
-        // N=2000, and the useful part is one document.
-        if let Some(scope) = scope {
-            if !scope.contains(&item.id) {
-                continue;
+    for SourceItemWithDoc { mut item, existing } in items {
+        // Post-full-scan reindex runs right after the scanner stat'ed every file
+        // and updated `items.file_size` / `items.file_mtime`. When the joined
+        // `artist_link_documents` row is already `ready` with matching size and
+        // mtime, skip per-document realpath + fs::metadata I/O completely and
+        // only sync display metadata if path/name/folder drifted.
+        // Manual single-artist refreshes (`trust_scanned_item_metadata = false`)
+        // still stat the file on disk to pick up out-of-band edits.
+        if trust_scanned_item_metadata {
+            if let Some(ref document) = existing {
+                let mtime_matches = (document.file_mtime - item.file_mtime).abs() <= 0.0001;
+                if document.file_size == item.file_size
+                    && mtime_matches
+                    && document.parse_status == "ready"
+                {
+                    let metadata_changed = document.file_path != item.file_path
+                        || document.file_name != item.file_name
+                        || document.folder_name != item.folder_name;
+                    if metadata_changed {
+                        update_document_metadata(conn, &item)?;
+                    }
+                    skipped_documents += 1;
+                    continue;
+                }
             }
         }
         let real_path = match roots.map_to_real(&item.file_path) {
@@ -364,7 +383,6 @@ fn reindex_artist_links_inner(
             .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|duration| duration.as_secs_f64())
             .unwrap_or(0.0);
-        let existing = existing_document(conn, item.id)?;
         if let Some(ref document) = existing {
             let mtime_matches = (document.file_mtime - item.file_mtime).abs() <= 0.0001;
             if document.file_size == item.file_size
@@ -573,48 +591,86 @@ fn empty_artist_links_response(artist_id: i64) -> Value {
     })
 }
 
-fn list_source_items(conn: &Connection, artist_id: i64) -> Result<Vec<SourceItem>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, file_path, file_name, file_size, file_mtime, folder_name
-         FROM items
-         WHERE artist_id=? AND missing=0 AND media_type='text'
-         ORDER BY file_path",
-    )?;
-    let rows = stmt
-        .query_map(params![artist_id], |row| {
-            Ok(SourceItem {
-                id: row.get(0)?,
-                file_path: row.get(1)?,
-                file_name: row.get(2)?,
-                file_size: row.get(3)?,
-                file_mtime: row.get(4)?,
-                folder_name: row.get(5)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|item| source_kind(&item.file_name).is_some())
-        .collect())
+const SOURCE_ITEM_SCOPE_CHUNK: usize = 500;
+
+fn decode_source_item_with_doc(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceItemWithDoc> {
+    let item = SourceItem {
+        id: row.get(0)?,
+        file_path: row.get(1)?,
+        file_name: row.get(2)?,
+        file_size: row.get(3)?,
+        file_mtime: row.get(4)?,
+        folder_name: row.get(5)?,
+    };
+    let existing = match row.get::<_, Option<String>>(11)? {
+        Some(parse_status) => Some(ExistingDocument {
+            file_path: row.get(6)?,
+            file_name: row.get(7)?,
+            folder_name: row.get(8)?,
+            file_size: row.get(9)?,
+            file_mtime: row.get(10)?,
+            parse_status,
+        }),
+        None => None,
+    };
+    Ok(SourceItemWithDoc { item, existing })
 }
 
-fn existing_document(conn: &Connection, item_id: i64) -> Result<Option<ExistingDocument>> {
-    conn.query_row(
-        "SELECT file_path, file_name, folder_name, file_size, file_mtime, parse_status FROM artist_link_documents WHERE item_id=?",
-        params![item_id],
-        |row| {
-            Ok(ExistingDocument {
-                file_path: row.get(0)?,
-                file_name: row.get(1)?,
-                folder_name: row.get(2)?,
-                file_size: row.get(3)?,
-                file_mtime: row.get(4)?,
-                parse_status: row.get(5)?,
-            })
-        },
-    )
-    .optional()
-    .map_err(Into::into)
+fn list_source_items_with_docs(
+    conn: &Connection,
+    artist_id: i64,
+    scope: Option<&BTreeSet<i64>>,
+) -> Result<Vec<SourceItemWithDoc>> {
+    let mut rows = Vec::new();
+    match scope {
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT i.id, i.file_path, i.file_name, i.file_size, i.file_mtime, i.folder_name,
+                        d.file_path, d.file_name, d.folder_name, d.file_size, d.file_mtime, d.parse_status
+                 FROM items i
+                 LEFT JOIN artist_link_documents d ON d.item_id = i.id
+                 WHERE i.artist_id = ? AND i.missing = 0 AND i.media_type = 'text'
+                 ORDER BY i.file_path",
+            )?;
+            rows.extend(
+                stmt.query_map(params![artist_id], decode_source_item_with_doc)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            );
+        }
+        Some(ids) => {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let id_vec: Vec<i64> = ids.iter().copied().collect();
+            for chunk in id_vec.chunks(SOURCE_ITEM_SCOPE_CHUNK) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT i.id, i.file_path, i.file_name, i.file_size, i.file_mtime, i.folder_name,
+                            d.file_path, d.file_name, d.folder_name, d.file_size, d.file_mtime, d.parse_status
+                     FROM items i
+                     LEFT JOIN artist_link_documents d ON d.item_id = i.id
+                     WHERE i.artist_id = ? AND i.missing = 0 AND i.media_type = 'text'
+                       AND i.id IN ({placeholders})
+                     ORDER BY i.file_path"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let mut bind = Vec::with_capacity(chunk.len() + 1);
+                bind.push(artist_id);
+                bind.extend_from_slice(chunk);
+                rows.extend(
+                    stmt.query_map(params_from_iter(bind.iter()), decode_source_item_with_doc)?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                );
+            }
+            rows.sort_by(|left, right| left.item.file_path.cmp(&right.item.file_path));
+        }
+    }
+    Ok(rows
+        .into_iter()
+        .filter(|entry| source_kind(&entry.item.file_name).is_some())
+        .collect())
 }
 
 fn update_document_metadata(conn: &Connection, item: &SourceItem) -> Result<()> {

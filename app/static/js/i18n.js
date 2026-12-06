@@ -40,6 +40,8 @@ export function ensureTranslations() {
       reverseMap = null;
       templateMatchersEn = null;
       templateMatchersZh = null;
+      enLookupCache.clear();
+      zhLookupCache.clear();
       return TRANSLATIONS;
     }).catch(error => {
       // 一次网络抖动不应让整个会话的英文界面永久停在中文：失败的动态导入
@@ -100,6 +102,8 @@ export function registerTranslations(map) {
   reverseMap = null;
   templateMatchersEn = null;
   templateMatchersZh = null;
+  enLookupCache.clear();
+  zhLookupCache.clear();
 }
 
 export function normalizeLanguage(value) {
@@ -323,13 +327,29 @@ function matchTemplateZh(enText, depth) {
   return null;
 }
 
+const enLookupCache = new Map();
+const zhLookupCache = new Map();
+const MAX_I18N_LOOKUP_CACHE = 2000;
+
+function cacheLookup(cache, key, value) {
+  if (cache.size >= MAX_I18N_LOOKUP_CACHE) cache.clear();
+  cache.set(key, value);
+  return value;
+}
+
 function lookupEn(zhText, depth = 0) {
   if (!zhText || typeof zhText !== 'string') return null;
   const direct = resolveEntry(zhText, undefined);
   if (direct !== null) return direct;
-  if (depth > 3 || !/[\u4e00-\u9fa5]/.test(zhText)) return null;
+  if (depth === 0 && enLookupCache.has(zhText)) return enLookupCache.get(zhText);
+  if (depth > 3 || !/[\u4e00-\u9fa5]/.test(zhText)) {
+    return depth === 0 ? cacheLookup(enLookupCache, zhText, null) : null;
+  }
   const matchFailed = zhText.match(/^执行失败\s+(\d+)$/);
-  if (matchFailed) return `Execution failed: ${matchFailed[1]}`;
+  if (matchFailed) {
+    const out = `Execution failed: ${matchFailed[1]}`;
+    return depth === 0 ? cacheLookup(enLookupCache, zhText, out) : out;
+  }
 
   // Colon-prefix keys: e.g. '备份失败：' + detail
   const colonIdx = zhText.indexOf('：');
@@ -339,12 +359,13 @@ function lookupEn(zhText, depth = 0) {
     const enPrefix = resolveEntry(prefix, undefined);
     if (enPrefix !== null && !/\{\w+\}/.test(enPrefix)) {
       const enRest = lookupEn(rest, depth + 1) ?? rest;
-      return `${enPrefix.trimEnd()} ${enRest}`;
+      const out = `${enPrefix.trimEnd()} ${enRest}`;
+      return depth === 0 ? cacheLookup(enLookupCache, zhText, out) : out;
     }
   }
 
   const tplMatch = matchTemplateEn(zhText, depth);
-  if (tplMatch !== null) return tplMatch;
+  if (tplMatch !== null) return depth === 0 ? cacheLookup(enLookupCache, zhText, tplMatch) : tplMatch;
 
   for (const [sep, enSep] of [[' \u00b7 ', ' \u00b7 '], ['，', ', '], ['、', ', ']]) {
     if (zhText.includes(sep)) {
@@ -372,11 +393,12 @@ function lookupEn(zhText, depth = 0) {
         }
       }
       if (allValid && anyTranslated) {
-        return translatedParts.join(enSep);
+        const out = translatedParts.join(enSep);
+        return depth === 0 ? cacheLookup(enLookupCache, zhText, out) : out;
       }
     }
   }
-  return null;
+  return depth === 0 ? cacheLookup(enLookupCache, zhText, null) : null;
 }
 
 // Reverse lookup for text that was rendered through t() while en was active:
@@ -408,9 +430,15 @@ function lookupZh(enText, depth = 0) {
   if (!enText || typeof enText !== 'string') return null;
   ensureReverseMap();
   if (reverseMap.has(enText)) return reverseMap.get(enText);
-  if (depth > 3 || !/[a-zA-Z]/.test(enText)) return null;
+  if (depth === 0 && zhLookupCache.has(enText)) return zhLookupCache.get(enText);
+  if (depth > 3 || !/[a-zA-Z]/.test(enText)) {
+    return depth === 0 ? cacheLookup(zhLookupCache, enText, null) : null;
+  }
   const matchFailedEn = enText.match(/^Execution failed:\s*(\d+)$/);
-  if (matchFailedEn) return `执行失败 ${matchFailedEn[1]}`;
+  if (matchFailedEn) {
+    const out = `执行失败 ${matchFailedEn[1]}`;
+    return depth === 0 ? cacheLookup(zhLookupCache, enText, out) : out;
+  }
 
   const colonIdx = enText.indexOf(': ');
   if (colonIdx > 0 && enText.indexOf('\n') === -1) {
@@ -419,12 +447,13 @@ function lookupZh(enText, depth = 0) {
     const zhPrefix = reverseMap.get(enPrefix);
     if (zhPrefix && zhPrefix.endsWith('：')) {
       const zhRest = lookupZh(rest, depth + 1) ?? rest;
-      return `${zhPrefix}${zhRest}`;
+      const out = `${zhPrefix}${zhRest}`;
+      return depth === 0 ? cacheLookup(zhLookupCache, enText, out) : out;
     }
   }
 
   const tplMatch = matchTemplateZh(enText, depth);
-  if (tplMatch !== null) return tplMatch;
+  if (tplMatch !== null) return depth === 0 ? cacheLookup(zhLookupCache, enText, tplMatch) : tplMatch;
 
   if (enText.includes(' \u00b7 ')) {
     const sep = ' \u00b7 ';
@@ -444,12 +473,15 @@ function lookupZh(enText, depth = 0) {
       } else if (!/[a-zA-Z]/.test(trimmed)) {
         zhParts.push(trimmed);
       } else {
-        return null;
+        return depth === 0 ? cacheLookup(zhLookupCache, enText, null) : null;
       }
     }
-    if (anyRestored) return zhParts.join(sep);
+    if (anyRestored) {
+      const out = zhParts.join(sep);
+      return depth === 0 ? cacheLookup(zhLookupCache, enText, out) : out;
+    }
   }
-  return null;
+  return depth === 0 ? cacheLookup(zhLookupCache, enText, null) : null;
 }
 
 function hasElementChildren(el) {
@@ -607,8 +639,23 @@ function isUserDataElement(el) {
   return typeof el.hasAttribute === 'function' && el.hasAttribute('data-i18n-skip');
 }
 
-function walkElement(el, isEn) {
+function isSkipSubtreeElement(el) {
+  return typeof el.hasAttribute === 'function' && el.hasAttribute('data-i18n-skip-subtree');
+}
+
+function isInsideSkippedSubtree(el) {
+  if (!el) return false;
+  if (typeof el.closest === 'function') {
+    return Boolean(el.closest('[data-i18n-skip-subtree]'));
+  }
+  return isSkipSubtreeElement(el);
+}
+
+function walkElement(el, isEn, recurse = true) {
   if (!el) return;
+  const tagName = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  if (tagName === 'SCRIPT' || tagName === 'STYLE' || tagName === 'SVG' || tagName === 'DATALIST') return;
+  if (isSkipSubtreeElement(el)) return;
   if (typeof el.getAttribute === 'function') {
     const userData = isUserDataElement(el);
     const key = el.getAttribute('data-i18n');
@@ -631,9 +678,9 @@ function walkElement(el, isEn) {
     else if (!userData) applyAutoAttr(el, 'aria-label', isEn);
   }
 
-  if (el.children && el.children.length > 0) {
+  if (recurse && el.children && el.children.length > 0) {
     for (let i = 0; i < el.children.length; i++) {
-      walkElement(el.children[i], isEn);
+      walkElement(el.children[i], isEn, true);
     }
   }
 }
@@ -678,23 +725,51 @@ function translateMutationTarget(node, isEn) {
   walkElement(node, isEn);
 }
 
+function disconnectDomObserver() {
+  if (domObserver && typeof domObserver.disconnect === 'function') {
+    domObserver.disconnect();
+  }
+  domObserver = null;
+  observedRoot = null;
+}
+
 function ensureDomObserver() {
   if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return;
+  if (getLanguage() !== 'en') {
+    disconnectDomObserver();
+    return;
+  }
   const root = document.body || document.documentElement;
   if (!root) return;
   if (domObserver && observedRoot === root) return;
-  if (domObserver && typeof domObserver.disconnect === 'function') domObserver.disconnect();
+  disconnectDomObserver();
   domObserver = new MutationObserver(records => {
     if (getLanguage() !== 'en') return;
+    const walkedSubtrees = new Set();
+    const walkedAttrs = new Set();
     for (const record of records) {
       if (record.type === 'characterData') {
+        const parent = record.target && (record.target.parentElement || record.target.parentNode);
+        if (!parent || walkedSubtrees.has(parent) || isInsideSkippedSubtree(parent)) continue;
+        walkedSubtrees.add(parent);
         translateMutationTarget(record.target, true);
       } else if (record.type === 'childList') {
         const nodes = record.addedNodes || [];
-        for (let i = 0; i < nodes.length; i++) translateMutationTarget(nodes[i], true);
+        for (let i = 0; i < nodes.length; i++) {
+          const node = nodes[i];
+          if (!node || walkedSubtrees.has(node)) continue;
+          if (node.nodeType === 1 && isInsideSkippedSubtree(node)) continue;
+          walkedSubtrees.add(node);
+          translateMutationTarget(node, true);
+        }
       } else if (record.type === 'attributes') {
-        walkElement(record.target, true);
+        if (!record.target || walkedSubtrees.has(record.target) || walkedAttrs.has(record.target) || isInsideSkippedSubtree(record.target)) continue;
+        walkedAttrs.add(record.target);
+        walkElement(record.target, true, false);
       }
+    }
+    if (domObserver && typeof domObserver.takeRecords === 'function') {
+      domObserver.takeRecords();
     }
   });
   domObserver.observe(root, {
@@ -763,6 +838,9 @@ export function setLanguage(lang, persist = false) {
     ensureTranslations().then(() => {
       if (typeof document !== 'undefined' && document.documentElement && getLanguage() === 'en') {
         translateDom(document);
+        if (typeof window !== 'undefined' && window.dispatchEvent) {
+          window.dispatchEvent(new CustomEvent('gallery:lang', { detail: { lang: 'en', delayed: true } }));
+        }
       }
     }).catch(() => {});
   }

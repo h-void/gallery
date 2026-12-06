@@ -6,7 +6,7 @@ import { state, isActionBusy, setActionBusy } from '../../store.js';
 import { $, escHtml, joinUiMeta, formatSize, formatBytes, formatHealthTime, isAbortError } from '../../utils.js';
 import { toast, logUiAction } from '../../logging.js';
 import { t } from '../../i18n.js';
-import { setMaintenanceView, loadMoveWorkbench } from './index.js';
+import { setMaintenanceView, loadMoveWorkbench, setHtmlIfChanged } from './index.js';
 import { loadArchiveWorkbench, renderArchiveWorkbench } from './organize.js';
 import { applyMode } from '../../events.js';
 import { loadArtists, selectArtist } from '../../router.js';
@@ -54,13 +54,61 @@ function providerLabel(value, map, fallback) {
   return map[value] || value || fallback;
 }
 
+// Extract an equivalent `/api/hash/status` payload from `/api/health` when
+// available so Overview avoids running a redundant full-library hash count.
+export function deriveHashStatusFromHealth(health) {
+  if (!health || typeof health !== 'object') return null;
+  if (health.initializing === true) return {initializing: true};
+  if (health.database_error) return {database_error: true, error: health.database_error};
+  const h = health.hash;
+  if (!h || typeof h !== 'object') return null;
+  const hasCounts = Boolean(
+    (h.items && typeof h.items === 'object')
+    || (h.scan_candidates && typeof h.scan_candidates === 'object')
+  );
+  if (!hasCounts && h.blake3_available == null) return null;
+  let worker = null;
+  if (h.worker && typeof h.worker === 'object') {
+    worker = h.worker;
+  } else if (health.workers && typeof health.workers === 'object') {
+    const hw = health.workers.hash;
+    worker = hw && typeof hw === 'object'
+      ? {
+          running: Boolean(hw.running),
+          thread_alive: Boolean(hw.running || hw.next_at != null),
+          last_error: hw.last?.error || '',
+        }
+      : {running: false, thread_alive: false};
+  } else {
+    const itemRemaining = Number(h.items?.remaining || 0);
+    const importRemaining = Number(h.scan_candidates?.remaining || 0);
+    // When nothing remains for items, or auto-import is active, or blake3 is
+    // unavailable, `renderHashStatus()` does not depend on worker.thread_alive.
+    if (itemRemaining <= 0 || importRemaining > 0 || h.blake3_available === false) {
+      worker = {};
+    } else {
+      return null;
+    }
+  }
+  return {
+    blake3_available: h.blake3_available !== false,
+    items: h.items || {},
+    scan_candidates: h.scan_candidates || {},
+    worker,
+  };
+}
+
 export async function loadHealthSummary(options = {}) {
   const render = options.render !== false;
   const updateState = options.updateState !== false;
   const fetchOptions = options.signal ? {signal: options.signal} : {};
   try {
     const health = await API.get('/api/health', fetchOptions);
-    if (updateState) state.healthSummary = health;
+    if (updateState) {
+      state.healthSummary = health;
+      const derivedHash = deriveHashStatusFromHealth(health);
+      if (derivedHash) state.hashStatus = derivedHash;
+    }
     if (render) renderHealthSummary();
     return health;
   } catch (e) {
@@ -91,19 +139,25 @@ export async function loadDimensionBackfillStatus(options = {}) {
   }
 }
 
-function scheduleDimensionBackfillPoll() {
-  if (dimensionBackfillPollTimer) clearTimeout(dimensionBackfillPollTimer);
+export function stopDimensionBackfillPolling() {
+  if (!dimensionBackfillPollTimer) return;
+  clearTimeout(dimensionBackfillPollTimer);
   dimensionBackfillPollTimer = null;
-  if (state.mode !== 'moves' || document.hidden || !state.dimensionBackfill?.running) return;
+}
+
+function scheduleDimensionBackfillPoll() {
+  stopDimensionBackfillPolling();
+  if (state.mode !== 'moves' || state.maintenanceView !== 'overview' || document.hidden || !state.dimensionBackfill?.running) return;
   dimensionBackfillPollTimer = setTimeout(pollDimensionBackfillStatus, DIMENSION_BACKFILL_POLL_MS);
 }
 
 async function pollDimensionBackfillStatus() {
   dimensionBackfillPollTimer = null;
-  if (state.mode !== 'moves' || document.hidden) return;
+  if (state.mode !== 'moves' || state.maintenanceView !== 'overview' || document.hidden) return;
   const previous = state.dimensionBackfill || {};
   try {
     const status = await API.get('/api/items/dimensions/backfill/status');
+    if (state.mode !== 'moves' || state.maintenanceView !== 'overview' || document.hidden) return;
     state.dimensionBackfill = status;
     renderDimensionBackfillStatus();
     if (previous.running && !status.running) {
@@ -120,8 +174,10 @@ async function pollDimensionBackfillStatus() {
       if (status.error) toast('媒体尺寸补全失败', 'error');
       else if (status.complete) {
         toast(Number(status.updated || 0) ? `${t('已补全 {Number} 项', {Number: Number(status.updated)})}` : '媒体尺寸已完整', 'success');
-        try { await loadItemsPreservingDepth(); } catch (e) {
-          logUiAction('item_dimensions_backfill_reload_failed', {error: e.message || String(e)});
+        if (state.mode !== 'moves') {
+          try { await loadItemsPreservingDepth(); } catch (e) {
+            logUiAction('item_dimensions_backfill_reload_failed', {error: e.message || String(e)});
+          }
         }
       }
     }
@@ -211,7 +267,7 @@ export function renderMlRuntime() {
   panel.classList.toggle('is-error', Boolean(status.error));
   if (status.initializing) {
     summaryEl.textContent = t('初始化中');
-    statusEl.innerHTML = `<div class="status-muted small">${escHtml(t('初始化中'))}</div>`;
+    setHtmlIfChanged(statusEl, `<div class="status-muted small">${escHtml(t('初始化中'))}</div>`);
     if (inlineStatus) {
       inlineStatus.textContent = '';
       inlineStatus.classList.remove('is-error');
@@ -222,7 +278,7 @@ export function renderMlRuntime() {
   }
   if (status.error) {
     summaryEl.textContent = '读取失败';
-    statusEl.innerHTML = `<div class="status-muted small">${escHtml(status.error)}</div>`;
+    setHtmlIfChanged(statusEl, `<div class="status-muted small">${escHtml(status.error)}</div>`);
     if (inlineStatus) {
       inlineStatus.textContent = String(status.error || '');
       inlineStatus.classList.add('is-error');
@@ -281,9 +337,9 @@ export function renderMlRuntime() {
     ['CUDA 运行时', cudaState],
   ];
   if (sessionText) rows.push(['推理会话', sessionText]);
-  statusEl.innerHTML = rows.map(([label, value]) =>
+  setHtmlIfChanged(statusEl, rows.map(([label, value]) =>
     `<div class="ml-runtime-row"><span>${escHtml(label)}</span><b>${escHtml(value)}</b></div>`
-  ).join('') + modelError + cudaError + providerErrorHtml + restartNote;
+  ).join('') + modelError + cudaError + providerErrorHtml + restartNote);
 
   if (sourceSelect) {
     sourceSelect.value = ['official', 'china'].includes(settings.download_source) ? settings.download_source : 'official';
@@ -377,9 +433,9 @@ export function renderErrorArtistsDialog() {
   const more = $('#errorArtistsMore');
   const empty = $('#errorArtistsEmpty');
   if (!list || !more || !empty) return;
-  list.innerHTML = state.errorArtists.map(row => `<button class="error-artist-row" type="button" data-error-artist-id="${Number(row.artist_id)}" data-error-latest-plan-id="${Number(row.latest_plan_id)}" title="${escHtml(row.reason || row.message || '需要人工处理')}">
-    <span class="error-artist-name" data-i18n-skip>${escHtml(row.artist_name || row.artist_id)}</span><strong>${Number(row.error_count || 0)}</strong><span class="error-artist-reason">${escHtml(row.message || row.reason || '需要人工处理')}</span>
-  </button>`).join('');
+  setHtmlIfChanged(list, state.errorArtists.map(row => `<button class="error-artist-row" type="button" data-error-artist-id="${Number(row.artist_id)}" data-error-latest-plan-id="${Number(row.latest_plan_id)}" title="${escHtml(row.reason || row.message || '需人工处理')}">
+    <span class="error-artist-name" data-i18n-skip>${escHtml(row.artist_name || row.artist_id)}</span><strong>${Number(row.error_count || 0)}</strong><span class="error-artist-reason">${escHtml(row.message || row.reason || '需人工处理')}</span>
+  </button>`).join(''));
   empty.hidden = state.errorArtistsLoading || state.errorArtists.length > 0;
   more.hidden = !state.errorArtistsHasMore || state.errorArtistsLoading;
   more.textContent = state.errorArtistsLoading ? '读取中' : '加载更多';
@@ -461,10 +517,19 @@ export async function jumpToErrorArtist(row) {
   const artist = state.artists.find(item => Number(item.id) === artistId);
   if (!artist) { toast('目标画师已不存在', 'error'); return; }
   try {
+    const wasMoves = state.mode === 'moves';
+    // Switch to the organize view before selectArtist so selectArtist's
+    // workbench refresh loads organize once instead of reloading overview.
+    state.maintenanceView = 'organize';
+    if (wasMoves) setMaintenanceView('organize');
+    const beforeSeq = state.maintenanceLoadSeq || 0;
     await selectArtist(artistId, {history: false, loadItems: false});
-    applyMode('moves');
-    setMaintenanceView('organize');
-    await loadArchiveWorkbench({view: 'organize'});
+    if (!wasMoves) {
+      applyMode('moves');
+      await loadMoveWorkbench({view: 'organize'});
+    } else if ((state.maintenanceLoadSeq || 0) === beforeSeq) {
+      await loadArchiveWorkbench({view: 'organize'});
+    }
     const panel = $('#archiveWorkbenchPanel');
     if (panel) panel.open = true;
     let target = $(`[data-archive-plan-id="${String(planId)}"]`);
@@ -524,14 +589,10 @@ export async function runFolderRenameAllNow() {
   renderFolderRenameAutoStatus();
   // Bounded wait: a hung request previously kept the button stuck at
   // 整理中 forever. Ten minutes covers large libraries with backups.
-  const controller = new AbortController();
-  const abortTimer = setTimeout(() => controller.abort(), 10 * 60 * 1000);
   try {
-    const response = await fetch('/api/folder-renames/execute-all', {
-      method: 'POST',
-      signal: controller.signal,
+    const result = await API.post('/api/folder-renames/execute-all', undefined, {
+      timeoutMs: 10 * 60 * 1000,
     });
-    const result = await API.parseResponse(response);
     await loadMoveWorkbench({preserveScroll: true});
     const executed = Number(result.executed_count || 0);
     const failed = Number(result.failed_count || 0);
@@ -548,10 +609,10 @@ export async function runFolderRenameAllNow() {
       toast(executed ? `${t('全库整理完成：{executed} 项', {executed: executed})}` : '当前没有可执行的整理项', executed ? 'success' : 'info');
     }
   } catch (e) {
-    logUiAction('archive_run_all_result', {status: 'error', error: e.message || String(e)});
-    toast('全库整理失败：' + (e.message || e), 'error');
+    const errMsg = e?.name === 'TimeoutError' ? '请求超时' : (e?.message || String(e));
+    logUiAction('archive_run_all_result', {status: 'error', error: errMsg});
+    toast('全库整理失败：' + errMsg, 'error');
   } finally {
-    clearTimeout(abortTimer);
     setActionBusy('archive-run-all', '', false);
     renderFolderRenameAutoStatus();
   }
@@ -718,16 +779,42 @@ function formatHealthSchedule(schedule, nextKey) {
   return intervalHours ? joinUiMeta([prefix, `${t('每 {intervalHours} 小时', {intervalHours: intervalHours})}`, suffix]) : joinUiMeta([prefix, suffix]);
 }
 
+function snapshotHealthDetails(grid) {
+  const open = new Set();
+  if (!grid || typeof grid.querySelectorAll !== 'function') return open;
+  Array.from(grid.querySelectorAll('details.health-detail')).forEach((el, idx) => {
+    if (!el.open) return;
+    const heading = el.closest?.('.status-card')?.querySelector?.('b')?.textContent?.trim() || '';
+    open.add(heading ? `health-detail:${heading}` : `health-detail:#${idx}`);
+  });
+  Array.from(grid.querySelectorAll('details.error-lines')).forEach((el, idx) => {
+    if (el.open) open.add(`error-lines:#${idx}`);
+  });
+  return open;
+}
+
+function restoreHealthDetails(grid, open) {
+  if (!grid || !open || open.size === 0 || typeof grid.querySelectorAll !== 'function') return;
+  Array.from(grid.querySelectorAll('details.health-detail')).forEach((el, idx) => {
+    const heading = el.closest?.('.status-card')?.querySelector?.('b')?.textContent?.trim() || '';
+    const key = heading ? `health-detail:${heading}` : `health-detail:#${idx}`;
+    if (open.has(key)) el.open = true;
+  });
+  Array.from(grid.querySelectorAll('details.error-lines')).forEach((el, idx) => {
+    if (open.has(`error-lines:#${idx}`)) el.open = true;
+  });
+}
+
 export function renderHealthSummary() {
   const grid = $('#healthGrid');
   if (!grid) return;
   const health = state.healthSummary;
   if (!health) {
-    grid.innerHTML = `<div class="maintenance-card status-card status-muted move-empty small">${t('系统健康状态读取中')}</div>`;
+    setHtmlIfChanged(grid, `<div class="maintenance-card status-card status-muted move-empty small">${t('系统健康状态读取中')}</div>`);
     return;
   }
   if (health.error) {
-    grid.innerHTML = `<div class="maintenance-card status-card status-danger"><b>${t('状态检查失败')}</b><span>${escHtml(health.error)}</span></div>`;
+    setHtmlIfChanged(grid, `<div class="maintenance-card status-card status-danger"><b>${t('状态检查失败')}</b><span>${escHtml(health.error)}</span></div>`);
     return;
   }
   // Status summary plus secondary detail: the first lines stay visible, the
@@ -857,7 +944,8 @@ export function renderHealthSummary() {
     : errors.length
       ? `<details class="error-lines"><summary>${t('最近 {errors} 条错误', {errors: errors.length})}</summary>${errors.map(row => `<code>${escHtml(row.source || '')}: ${escHtml(row.line || '')}</code>`).join('')}</details>`
       : `<span>${t('最近没有错误记录')}</span>`;
-  grid.innerHTML = `
+  const openDetails = snapshotHealthDetails(grid);
+  const nextHtml = `
     <div class="maintenance-card status-card ${overallStatus}"><b>${t('整体状态')}</b><span title="${escHtml(overallText)}">${escHtml(overallText)}</span></div>
     <div class="maintenance-card status-card ${databaseStatus}"><b>${t('数据库')}</b>${healthSummaryDetail(databaseText, 2)}</div>
     <div class="maintenance-card status-card ${backupStatus}"><b>${t('最近备份')}</b>${healthSummaryDetail(backupText, 1)}<span class="health-schedule">${escHtml(formatHealthSchedule(backupSchedule, 'next_run_at'))}</span></div>
@@ -868,6 +956,9 @@ export function renderHealthSummary() {
     <div class="maintenance-card status-card ${logStatus}"><b>${t('日志')}</b>${healthSummaryDetail(logText, 1)}</div>
     <div class="maintenance-card status-card ${errorStatus}${errorsKnown && errors.length ? ' is-clickable-error' : ''}"${errorsKnown && errors.length ? ' data-recent-errors-jump="1" role="button" tabindex="0"' : ''}><b>${t('最近错误')}</b><span>${errorHtml}</span></div>
   `;
+  if (setHtmlIfChanged(grid, nextHtml)) {
+    restoreHealthDetails(grid, openDetails);
+  }
   renderHashStatus();
   renderDimensionBackfillStatus();
   renderOverviewActions();

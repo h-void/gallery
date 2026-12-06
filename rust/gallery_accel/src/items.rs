@@ -1,4 +1,7 @@
 use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
@@ -11,6 +14,140 @@ use crate::item_detail_tags::ItemDetailTagRow;
 use crate::media_roots::split_csv;
 use crate::tags::compare_tag_order;
 use crate::DEFAULT_LIMIT;
+
+struct CachedItemCount {
+    total: i64,
+    cached_at: Instant,
+    epoch: u64,
+}
+
+struct ItemCountCache {
+    entries: Mutex<HashMap<[u8; 32], CachedItemCount>>,
+}
+
+impl ItemCountCache {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::with_capacity(64)),
+        }
+    }
+
+    fn get_or_query(
+        &self,
+        count_where_sql: &str,
+        count_params: &[SqlValue],
+        query_fn: impl FnOnce() -> Result<i64>,
+    ) -> Result<i64> {
+        let epoch = crate::db::db_write_generation();
+        let key = count_query_cache_key(count_where_sql, count_params);
+        if let Ok(guard) = self.entries.lock() {
+            if let Some(entry) = guard.get(&key) {
+                if entry.epoch == epoch && entry.cached_at.elapsed() < ITEM_COUNT_CACHE_TTL {
+                    return Ok(entry.total);
+                }
+            }
+        }
+        let total = query_fn()?;
+        if let Ok(mut guard) = self.entries.lock() {
+            if crate::db::db_write_generation() == epoch {
+                if guard.len() >= MAX_ITEM_COUNT_CACHE {
+                    guard.clear();
+                }
+                guard.insert(
+                    key,
+                    CachedItemCount {
+                        total,
+                        cached_at: Instant::now(),
+                        epoch,
+                    },
+                );
+            }
+        }
+        Ok(total)
+    }
+}
+
+static ITEM_COUNT_CACHE: OnceLock<ItemCountCache> = OnceLock::new();
+const ITEM_COUNT_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_ITEM_COUNT_CACHE: usize = 512;
+
+fn count_query_cache_key(where_sql: &str, params: &[SqlValue]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(where_sql.len() as u64).to_le_bytes());
+    hasher.update(where_sql.as_bytes());
+    hasher.update(&(params.len() as u64).to_le_bytes());
+    for param in params {
+        match param {
+            SqlValue::Null => {
+                hasher.update(&[0]);
+            }
+            SqlValue::Integer(v) => {
+                hasher.update(&[1]);
+                hasher.update(&v.to_le_bytes());
+            }
+            SqlValue::Real(v) => {
+                hasher.update(&[2]);
+                hasher.update(&v.to_bits().to_le_bytes());
+            }
+            SqlValue::Text(s) => {
+                hasher.update(&[3]);
+                hasher.update(&(s.len() as u64).to_le_bytes());
+                hasher.update(s.as_bytes());
+            }
+            SqlValue::Blob(b) => {
+                hasher.update(&[4]);
+                hasher.update(&(b.len() as u64).to_le_bytes());
+                hasher.update(b);
+            }
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn execute_filtered_item_count(
+    conn: &Connection,
+    count_where_sql: &str,
+    count_params: &[SqlValue],
+) -> Result<i64> {
+    let sql = format!("SELECT COUNT(*) FROM items i WHERE {count_where_sql}");
+    let total = if count_params.len() <= 32 {
+        let mut stmt = conn.prepare_cached(&sql)?;
+        stmt.query_row(params_from_iter(count_params.iter()), |row| {
+            row.get::<_, i64>(0)
+        })?
+    } else {
+        conn.query_row(&sql, params_from_iter(count_params.iter()), |row| {
+            row.get::<_, i64>(0)
+        })?
+    };
+    Ok(total)
+}
+
+fn query_filtered_item_count(
+    conn: &Connection,
+    count_where_sql: &str,
+    count_params: &[SqlValue],
+) -> Result<i64> {
+    {
+        let cache = ITEM_COUNT_CACHE.get_or_init(ItemCountCache::new);
+        cache.get_or_query(count_where_sql, count_params, || {
+            execute_filtered_item_count(conn, count_where_sql, count_params)
+        })
+    }
+}
+
+#[derive(Default)]
+struct PageMediaRoots {
+}
+
+impl PageMediaRoots {
+    fn get(&mut self) -> &crate::media_roots::MediaRoots {
+        {
+            static ROOTS: OnceLock<crate::media_roots::MediaRoots> = OnceLock::new();
+            ROOTS.get_or_init(crate::media_roots::env_media_roots)
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn items_page_query_response(
@@ -325,7 +462,7 @@ fn items_page_query_response_inner(
     // Build the cursor-free filter once for `total`, then append the cursor
     // predicate only when `cursor` is present so `item_page_where` (including
     // artist path lookup and Pinyin tag matching) never runs twice per request.
-    let (mut where_sql, mut page_params) = item_page_where(
+    let (count_where_sql, count_params) = item_page_where(
         conn,
         artist_id,
         media_type,
@@ -344,11 +481,33 @@ fn items_page_query_response_inner(
         undated,
         None,
     )?;
-    let total = conn.query_row(
-        &format!("SELECT COUNT(*) FROM items i WHERE {where_sql}"),
-        params_from_iter(page_params.iter()),
-        |row| row.get::<_, i64>(0),
-    )?;
+    let mut where_sql = count_where_sql.clone();
+    let mut page_params = count_params.clone();
+    let has_media_filter = media_type.map(str::trim).is_some_and(|s| !s.is_empty());
+    let has_search_filter = search.map(str::trim).is_some_and(|s| !s.is_empty());
+    let has_folder_filter = !normalize_folder(folder.unwrap_or("")).is_empty();
+    if matches!(normalized_sort(sort), "date_desc" | "date_asc")
+        && !favorite_only.unwrap_or(false)
+        && tag_id.is_none()
+        && tag_names.map(str::trim).filter(|s| !s.is_empty()).is_none()
+        && !search_tags_only
+        && !has_search_filter
+        && !duplicates_only.unwrap_or(false)
+        && date_from.map(str::trim).filter(|s| !s.is_empty()).is_none()
+        && date_to.map(str::trim).filter(|s| !s.is_empty()).is_none()
+        && !has_folder_filter
+        && (artist_id.is_some() || !untagged.unwrap_or(false))
+        && (artist_id.is_some() || inbox.is_none())
+        && undated != Some(false)
+        && !(undated == Some(true) && (artist_id.is_some() || has_media_filter))
+    {
+        // Every non-null TEXT `date` satisfies `>= ''`; emit the range hint
+        // when a date-ordered index matches the active equality prefix
+        // (`idx_items_active_date`, `idx_items_artist_active_date`, or
+        // `idx_items_artist_active_media_date`) so SQLite early-terminates at
+        // LIMIT instead of building a temp B-tree over the entire artist.
+        where_sql.push_str(" AND i.date >= ''");
+    }
     if let Some(cursor) = cursor {
         let mut cursor_conditions = Vec::with_capacity(1);
         append_cursor_condition(&mut cursor_conditions, &mut page_params, cursor);
@@ -357,26 +516,44 @@ fn items_page_query_response_inner(
             where_sql.push_str(&cond);
         }
     }
-    page_params.push(SqlValue::Integer(if cursor_mode {
-        page_limit.saturating_add(1)
-    } else {
-        page_limit
-    }));
+    page_params.push(SqlValue::Integer(page_limit.saturating_add(1)));
     page_params.push(SqlValue::Integer(page_offset));
     let sql = item_page_sql(
         &where_sql,
         item_order_sql(sort, duplicates_only.unwrap_or(false) && !cursor_mode),
     );
-    let mut stmt = conn.prepare(&sql)?;
-    let mut page_items = stmt
-        .query_map(params_from_iter(page_params.iter()), item_detail_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    attach_page_tags(conn, &mut page_items)?;
-    let has_more = cursor_mode && page_items.len() > page_limit as usize;
-    if has_more {
+    let mut page_items = if page_params.len() <= 32 {
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(page_params.iter()), item_detail_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    } else {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(page_params.iter()), item_detail_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let raw_has_more = page_items.len() > page_limit as usize;
+    if raw_has_more {
         page_items.truncate(page_limit as usize);
     }
-    fill_missing_page_image_dimensions(conn, &mut page_items);
+    let has_more = cursor_mode && raw_has_more;
+    let mut page_roots = PageMediaRoots::default();
+    populate_page_extractable_archives(&mut page_items, &mut page_roots);
+    attach_page_tags(conn, &mut page_items)?;
+    let page_len = page_items.len() as i64;
+    let total = if !raw_has_more
+        && ((cursor_mode && cursor.is_none()) || (!cursor_mode && page_offset == 0))
+    {
+        page_len
+    } else if !cursor_mode && page_offset > 0 && page_len > 0 && !raw_has_more {
+        page_offset.saturating_add(page_len)
+    } else {
+        query_filtered_item_count(conn, &count_where_sql, &count_params)?
+    };
+    fill_missing_page_image_dimensions(conn, &mut page_items, &mut page_roots);
     let next_cursor = if has_more {
         page_items
             .last()
@@ -398,15 +575,74 @@ fn items_page_query_response_inner(
     Ok(body)
 }
 
+fn populate_page_extractable_archives(
+    items: &mut [ItemDetailRow],
+    page_roots: &mut PageMediaRoots,
+) {
+    for item in items.iter_mut() {
+        if item.is_archive != 0 || item.media_type == "archive" {
+            let roots = page_roots.get();
+            item.extractable_archive = crate::archive_ops::is_extractable_archive_with_roots(
+                &item.file_path,
+                &item.file_name,
+                item.file_size,
+                item.file_mtime,
+                Some(roots),
+            );
+        }
+    }
+}
+
+static DIMENSION_PROBE_FAIL_CACHE: OnceLock<Mutex<HashMap<(i64, u64), Instant>>> = OnceLock::new();
+const MAX_DIMENSION_PROBE_FAIL_CACHE: usize = 16_384;
+const DIMENSION_PROBE_FAIL_TTL: Duration = Duration::from_secs(300);
+
+fn dimension_probe_previously_failed(item_id: i64, file_mtime: f64) -> bool {
+    {
+        let key = (item_id, file_mtime.to_bits());
+        DIMENSION_PROBE_FAIL_CACHE
+            .get_or_init(|| Mutex::new(HashMap::with_capacity(256)))
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&key).copied())
+            .is_some_and(|failed_at| failed_at.elapsed() < DIMENSION_PROBE_FAIL_TTL)
+    }
+}
+
+fn record_dimension_probe_failure(item_id: i64, file_mtime: f64) {
+    {
+        let key = (item_id, file_mtime.to_bits());
+        if let Ok(mut guard) = DIMENSION_PROBE_FAIL_CACHE
+            .get_or_init(|| Mutex::new(HashMap::with_capacity(256)))
+            .lock()
+        {
+            if guard.len() >= MAX_DIMENSION_PROBE_FAIL_CACHE {
+                guard.retain(|_, failed_at| failed_at.elapsed() < DIMENSION_PROBE_FAIL_TTL);
+                if guard.len() >= MAX_DIMENSION_PROBE_FAIL_CACHE {
+                    guard.clear();
+                }
+            }
+            guard.insert(key, Instant::now());
+        }
+    }
+}
+
 /// Probe intrinsic dimensions for image rows on the current page whose database
 /// dimensions are still unset, updating both the response items and SQLite so
 /// justified rows (especially hover-only GIF cards) lay out at their real
 /// aspect ratio on initial render without waiting for a hover preview.
-fn fill_missing_page_image_dimensions(conn: &Connection, items: &mut [ItemDetailRow]) {
-    let mut lazy_roots: Option<crate::media_roots::MediaRoots> = None;
+fn fill_missing_page_image_dimensions(
+    conn: &Connection,
+    items: &mut [ItemDetailRow],
+    page_roots: &mut PageMediaRoots,
+) {
     let mut updates = Vec::new();
     for item in items.iter_mut() {
-        if item.missing != 0 || item.media_type != "image" || (item.width > 0 && item.height > 0) {
+        if item.missing != 0
+            || item.media_type != "image"
+            || (item.width > 0 && item.height > 0)
+            || dimension_probe_previously_failed(item.id, item.file_mtime)
+        {
             continue;
         }
         let direct = std::path::Path::new(&item.file_path);
@@ -414,18 +650,22 @@ fn fill_missing_page_image_dimensions(conn: &Connection, items: &mut [ItemDetail
         let target = if direct.is_file() {
             Some(direct)
         } else {
-            let roots = lazy_roots.get_or_insert_with(crate::media_roots::env_media_roots);
+            let roots = page_roots.get();
             mapped = roots.map_to_real(&item.file_path).ok();
             mapped.as_deref().filter(|path| path.is_file())
         };
         let Some(path) = target else {
+            record_dimension_probe_failure(item.id, item.file_mtime);
             continue;
         };
-        if let Ok((width, height)) = crate::dimensions::media_dimensions(path, "image") {
-            if width > 0 && height > 0 {
+        match crate::dimensions::media_dimensions(path, "image") {
+            Ok((width, height)) if width > 0 && height > 0 => {
                 item.width = i64::from(width);
                 item.height = i64::from(height);
                 updates.push((item.id, item.width, item.height));
+            }
+            _ => {
+                record_dimension_probe_failure(item.id, item.file_mtime);
             }
         }
     }
@@ -439,7 +679,12 @@ fn fill_missing_page_image_dimensions(conn: &Connection, items: &mut [ItemDetail
     if query_only {
         return;
     }
-    if let Ok(tx) = conn.unchecked_transaction() {
+    // Intrinsic `width`/`height` are never queried by any filtered count
+    // predicate, so persisting them must not thrash `ITEM_COUNT_CACHE`.
+    let _suppress = crate::db::suppress_item_count_invalidation();
+    if let Ok(tx) =
+        rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+    {
         if let Ok(mut stmt) = tx.prepare_cached(
             "UPDATE items
              SET width=?, height=?
@@ -474,6 +719,7 @@ fn item_base_conditions(
     tag_id: Option<i64>,
     tag_names: Option<&str>,
     search: Option<&str>,
+    matched_tag_ids: Option<&[i64]>,
     search_tags_only: bool,
     favorite_only: Option<bool>,
     inbox: Option<bool>,
@@ -487,18 +733,18 @@ fn item_base_conditions(
     }
     if favorite_only.unwrap_or(false) {
         conditions.push(format!(
-            "EXISTS (SELECT 1 FROM item_favorites f WHERE f.item_id={alias}.id)"
+            "{alias}.id IN (SELECT f.item_id FROM item_favorites f)"
         ));
     }
 
     if let Some(inbox_val) = inbox {
         if inbox_val {
             conditions.push(format!(
-                "(NOT EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id={alias}.id)                  OR (COALESCE({alias}.manual_date, '') = '' AND COALESCE({alias}.detected_date, '') = '' AND (COALESCE({alias}.date, '') = '' OR {alias}.date LIKE '0000%'))                  OR COALESCE({alias}.folder_name, '') = '')"
+                "(NOT EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id={alias}.id)                  OR (COALESCE({alias}.manual_date, '') = '' AND COALESCE({alias}.detected_date, '') = '' AND (COALESCE({alias}.date, '') = '' OR substr({alias}.date, 1, 4) = '0000'))                  OR COALESCE({alias}.folder_name, '') = '')"
             ));
         } else {
             conditions.push(format!(
-                "(EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id={alias}.id)                  AND (COALESCE({alias}.manual_date, '') != '' OR COALESCE({alias}.detected_date, '') != '' OR (COALESCE({alias}.date, '') != '' AND {alias}.date NOT LIKE '0000%'))                  AND COALESCE({alias}.folder_name, '') != '')"
+                "(EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id={alias}.id)                  AND (COALESCE({alias}.manual_date, '') != '' OR COALESCE({alias}.detected_date, '') != '' OR (COALESCE({alias}.date, '') != '' AND substr({alias}.date, 1, 4) != '0000'))                  AND COALESCE({alias}.folder_name, '') != '')"
             ));
         }
     }
@@ -506,11 +752,11 @@ fn item_base_conditions(
     if let Some(undated_val) = undated {
         if undated_val {
             conditions.push(format!(
-                "(COALESCE({alias}.manual_date, '') = '' AND COALESCE({alias}.detected_date, '') = '' AND (COALESCE({alias}.date, '') = '' OR {alias}.date LIKE '0000%'))"
+                "(COALESCE({alias}.manual_date, '') = '' AND COALESCE({alias}.detected_date, '') = '' AND (COALESCE({alias}.date, '') = '' OR substr({alias}.date, 1, 4) = '0000'))"
             ));
         } else {
             conditions.push(format!(
-                "(COALESCE({alias}.manual_date, '') != '' OR COALESCE({alias}.detected_date, '') != '' OR (COALESCE({alias}.date, '') != '' AND {alias}.date NOT LIKE '0000%'))"
+                "(COALESCE({alias}.manual_date, '') != '' OR COALESCE({alias}.detected_date, '') != '' OR (COALESCE({alias}.date, '') != '' AND substr({alias}.date, 1, 4) != '0000'))"
             ));
         }
     }
@@ -545,20 +791,32 @@ fn item_base_conditions(
     }
 
     if let Some(tag_id) = tag_id {
-        conditions.push(format!(
-            "EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id \
-             WHERE it.item_id={alias}.id AND it.tag_id=? AND t.artist_id={alias}.artist_id)"
-        ));
-        params.push(SqlValue::Integer(tag_id));
+        if let Some(aid) = artist_id {
+            conditions.push(format!(
+                "{alias}.id IN (SELECT it.item_id FROM item_tags it JOIN tags t ON t.id=it.tag_id WHERE it.tag_id=? AND t.artist_id=?)"
+            ));
+            params.push(SqlValue::Integer(tag_id));
+            params.push(SqlValue::Integer(aid));
+        } else {
+            conditions.push(format!(
+                "({alias}.id IN (SELECT it.item_id FROM item_tags it WHERE it.tag_id=?) \
+                 AND EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id \
+                  WHERE it.item_id={alias}.id AND it.tag_id=? AND t.artist_id={alias}.artist_id))"
+            ));
+            params.push(SqlValue::Integer(tag_id));
+            params.push(SqlValue::Integer(tag_id));
+        }
     }
     for name in tag_names
         .into_iter()
         .flat_map(|names| split_csv(names, false))
     {
         conditions.push(format!(
-            "EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id \
-             WHERE it.item_id={alias}.id AND t.artist_id={alias}.artist_id AND t.name=?)"
+            "({alias}.id IN (SELECT it.item_id FROM item_tags it JOIN tags t ON t.id=it.tag_id WHERE t.name=?) \
+             AND EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id \
+              WHERE it.item_id={alias}.id AND t.artist_id={alias}.artist_id AND t.name=?))"
         ));
+        params.push(SqlValue::Text(name.clone()));
         params.push(SqlValue::Text(name));
     }
     if untagged.unwrap_or(false) {
@@ -578,16 +836,31 @@ fn item_base_conditions(
             })
             .transpose()?;
         if let Some(artist_path) = artist_path.flatten() {
-            let prefix = format!(
-                "{}/{}/",
-                artist_path.replace('\\', "/").trim_end_matches('/'),
-                folder
-            );
-            conditions.push(format!(
-                r#"substr(replace({alias}.file_path, '\', '/'), 1, ?) = ?"#
-            ));
-            params.push(SqlValue::Integer(prefix.chars().count() as i64));
-            params.push(SqlValue::Text(prefix));
+            if artist_path.contains('\\') {
+                let prefix = format!(
+                    "{}/{}/",
+                    artist_path.replace('\\', "/").trim_end_matches('/'),
+                    folder
+                );
+                conditions.push(format!(
+                    r#"substr(replace({alias}.file_path, '\', '/'), 1, ?) = ?"#
+                ));
+                params.push(SqlValue::Integer(prefix.chars().count() as i64));
+                params.push(SqlValue::Text(prefix));
+            } else {
+                let base = artist_path.trim_end_matches('/');
+                let prefix = format!("{base}/{folder}/");
+                // Next ASCII byte after '/' (0x2F) is '0' (0x30), so under
+                // SQLite's default BINARY collation `>= prefix AND < upper`
+                // matches every forward-slash path inside `{base}/{folder}/`
+                // via an index range seek on `idx_items_artist_active_path`.
+                let upper = format!("{base}/{folder}0");
+                conditions.push(format!(
+                    "({alias}.file_path >= ? AND {alias}.file_path < ?)"
+                ));
+                params.push(SqlValue::Text(prefix));
+                params.push(SqlValue::Text(upper));
+            }
         } else {
             conditions.push("1=0".to_string());
         }
@@ -599,32 +872,69 @@ fn item_base_conditions(
             conditions.push("1=0".to_string());
         } else {
             let like = format!("%{}%", crate::product_ui::escape_like(query));
-            let tag_ids = matching_tag_ids(conn, query, artist_id)?;
-            let tag_clause = if tag_ids.is_empty() {
-                "st.name LIKE ? ESCAPE '\\'".to_string()
-            } else {
-                format!(
-                    "st.name LIKE ? ESCAPE '\\' OR st.id IN ({})",
+            let owned_tag_ids;
+            let tag_ids: &[i64] = match matched_tag_ids {
+                Some(ids) => ids,
+                None => {
+                    owned_tag_ids = matching_tag_ids(conn, query, artist_id)?;
+                    &owned_tag_ids
+                }
+            };
+            let append_tag_clause = |params: &mut Vec<SqlValue>| -> String {
+                let bind_list = tag_ids.len() <= 256;
+                let list_sql = if bind_list {
                     std::iter::repeat_n("?", tag_ids.len())
                         .collect::<Vec<_>>()
                         .join(",")
-                )
+                } else {
+                    // Integer primary keys formatted directly avoid SQLITE_MAX_VARIABLE_NUMBER
+                    // on broad 1-character queries across hundreds of artists.
+                    tag_ids
+                        .iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                if artist_id.is_some() {
+                    if bind_list {
+                        params.extend(tag_ids.iter().copied().map(SqlValue::Integer));
+                    }
+                    format!(
+                        "{alias}.id IN (SELECT sit.item_id FROM item_tags sit WHERE sit.tag_id IN ({list_sql}))"
+                    )
+                } else {
+                    if bind_list {
+                        params.extend(tag_ids.iter().copied().map(SqlValue::Integer));
+                        params.extend(tag_ids.iter().copied().map(SqlValue::Integer));
+                    }
+                    format!(
+                        "({alias}.id IN (SELECT sit.item_id FROM item_tags sit WHERE sit.tag_id IN ({list_sql})) \
+                         AND EXISTS (SELECT 1 FROM item_tags sit JOIN tags st ON st.id=sit.tag_id \
+                          WHERE sit.item_id={alias}.id AND st.artist_id={alias}.artist_id AND sit.tag_id IN ({list_sql})))"
+                    )
+                }
             };
-            let tag_search = format!(
-                "EXISTS (SELECT 1 FROM item_tags sit JOIN tags st ON st.id=sit.tag_id \
-                 WHERE sit.item_id={alias}.id AND st.artist_id={alias}.artist_id AND ({tag_clause}))"
-            );
             if search_tags_only {
-                conditions.push(tag_search);
-            } else {
+                if tag_ids.is_empty() {
+                    conditions.push("1=0".to_string());
+                } else {
+                    let clause = append_tag_clause(&mut params);
+                    conditions.push(clause);
+                }
+            } else if tag_ids.is_empty() {
                 conditions.push(format!(
                     "({alias}.file_name LIKE ? ESCAPE '\\' OR {alias}.folder_name LIKE ? ESCAPE '\\' \
-                     OR {alias}.file_path LIKE ? ESCAPE '\\' OR {tag_search})"
+                     OR {alias}.file_path LIKE ? ESCAPE '\\')"
                 ));
                 params.extend((0..3).map(|_| SqlValue::Text(like.clone())));
+            } else {
+                params.extend((0..3).map(|_| SqlValue::Text(like.clone())));
+                let tag_clause = append_tag_clause(&mut params);
+                conditions.push(format!(
+                    "({alias}.file_name LIKE ? ESCAPE '\\' OR {alias}.folder_name LIKE ? ESCAPE '\\' \
+                     OR {alias}.file_path LIKE ? ESCAPE '\\' OR {tag_clause})"
+                ));
             }
-            params.push(SqlValue::Text(like));
-            params.extend(tag_ids.into_iter().map(SqlValue::Integer));
         }
     }
 
@@ -659,6 +969,10 @@ fn item_page_where(
     undated: Option<bool>,
     cursor: Option<&ItemCursor>,
 ) -> Result<(String, Vec<SqlValue>)> {
+    let prematched_tag_ids = match search.map(str::trim) {
+        Some(q) if !q.is_empty() => Some(matching_tag_ids(conn, q, artist_id)?),
+        _ => None,
+    };
     let (mut conditions, mut params) = item_base_conditions(
         conn,
         "i",
@@ -672,6 +986,7 @@ fn item_page_where(
         tag_id,
         tag_names,
         search,
+        prematched_tag_ids.as_deref(),
         search_tags_only,
         favorite_only,
         inbox,
@@ -694,6 +1009,7 @@ fn item_page_where(
             tag_id,
             tag_names,
             search,
+            prematched_tag_ids.as_deref(),
             search_tags_only,
             favorite_only,
             inbox,
@@ -723,18 +1039,22 @@ fn append_cursor_condition(
     params: &mut Vec<SqlValue>,
     cursor: &ItemCursor,
 ) {
+    // Include an explicit leading range bound (`<=` / `>=`) alongside the
+    // tie-breaker disjunction so SQLite seeks directly into the sort index
+    // instead of scanning from the newest/largest row down to the cursor.
     let condition = match cursor.sort.as_str() {
-        "date_asc" => "(i.date > ? OR (i.date = ? AND (i.file_name COLLATE NATURAL_NOCASE > ? OR (i.file_name COLLATE NATURAL_NOCASE = ? AND i.id > ?))))",
+        "date_asc" => "(i.date >= ? AND (i.date > ? OR (i.date = ? AND (i.file_name COLLATE NATURAL_NOCASE > ? OR (i.file_name COLLATE NATURAL_NOCASE = ? AND i.id > ?)))))",
         "name" => "(i.file_name COLLATE NATURAL_NOCASE > ? OR (i.file_name COLLATE NATURAL_NOCASE = ? AND i.id > ?))",
         "name_desc" => "(i.file_name COLLATE NATURAL_NOCASE < ? OR (i.file_name COLLATE NATURAL_NOCASE = ? AND i.id < ?))",
-        "size" => "(i.file_size < ? OR (i.file_size = ? AND i.id < ?))",
-        "size_asc" => "(i.file_size > ? OR (i.file_size = ? AND i.id > ?))",
-        "scanned_desc" => "(i.scanned_at < ? OR (i.scanned_at = ? AND i.id < ?))",
-        _ => "(i.date < ? OR (i.date = ? AND (i.file_name COLLATE NATURAL_NOCASE > ? OR (i.file_name COLLATE NATURAL_NOCASE = ? AND i.id > ?))))",
+        "size" => "(i.file_size <= ? AND (i.file_size < ? OR (i.file_size = ? AND i.id < ?)))",
+        "size_asc" => "(i.file_size >= ? AND (i.file_size > ? OR (i.file_size = ? AND i.id > ?)))",
+        "scanned_desc" => "(i.scanned_at <= ? AND (i.scanned_at < ? OR (i.scanned_at = ? AND i.id < ?)))",
+        _ => "(i.date <= ? AND (i.date < ? OR (i.date = ? AND (i.file_name COLLATE NATURAL_NOCASE > ? OR (i.file_name COLLATE NATURAL_NOCASE = ? AND i.id > ?)))))",
     };
     conditions.push(condition.to_string());
     match cursor.sort.as_str() {
         "date_asc" | "date_desc" => {
+            params.push(SqlValue::Text(cursor.date.clone()));
             params.push(SqlValue::Text(cursor.date.clone()));
             params.push(SqlValue::Text(cursor.date.clone()));
             params.push(SqlValue::Text(cursor.file_name.clone()));
@@ -749,9 +1069,11 @@ fn append_cursor_condition(
         "size" | "size_asc" => {
             params.push(SqlValue::Integer(cursor.file_size));
             params.push(SqlValue::Integer(cursor.file_size));
+            params.push(SqlValue::Integer(cursor.file_size));
             params.push(SqlValue::Integer(cursor.id));
         }
         "scanned_desc" => {
+            params.push(SqlValue::Integer(cursor.scanned_at));
             params.push(SqlValue::Integer(cursor.scanned_at));
             params.push(SqlValue::Integer(cursor.scanned_at));
             params.push(SqlValue::Integer(cursor.id));
@@ -761,6 +1083,7 @@ fn append_cursor_condition(
 }
 
 fn matching_tag_ids(conn: &Connection, query: &str, artist_id: Option<i64>) -> Result<Vec<i64>> {
+    let prepared = crate::pinyin_search::PreparedSearchQuery::new(query);
     let mut out = Vec::new();
     match artist_id {
         Some(artist_id) => {
@@ -768,7 +1091,7 @@ fn matching_tag_ids(conn: &Connection, query: &str, artist_id: Option<i64>) -> R
             let mut rows = stmt.query([artist_id])?;
             while let Some(row) = rows.next()? {
                 let name = row.get_ref(1)?.as_str()?;
-                if crate::pinyin_search::text_matches_search(query, &[name]) {
+                if prepared.matches_single(name) {
                     out.push(row.get::<_, i64>(0)?);
                 }
             }
@@ -778,7 +1101,7 @@ fn matching_tag_ids(conn: &Connection, query: &str, artist_id: Option<i64>) -> R
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let name = row.get_ref(1)?.as_str()?;
-                if crate::pinyin_search::text_matches_search(query, &[name]) {
+                if prepared.matches_single(name) {
                     out.push(row.get::<_, i64>(0)?);
                 }
             }
@@ -904,11 +1227,6 @@ fn item_detail_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ItemDetailRow> {
     );
     let is_archive: i64 = row.get(12)?;
     let media_type: String = row.get(13)?;
-    let extractable_archive = if is_archive != 0 || media_type == "archive" {
-        crate::archive_ops::is_extractable_archive(&file_path, &file_name, file_size, file_mtime)
-    } else {
-        false
-    };
     Ok(ItemDetailRow {
         id: row.get(0)?,
         artist_id: row.get(1)?,
@@ -939,7 +1257,7 @@ fn item_detail_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ItemDetailRow> {
         favorite: row.get(24)?,
         artist_name: row.get(25)?,
         artist_path: row.get(26)?,
-        extractable_archive,
+        extractable_archive: false,
     })
 }
 
@@ -974,7 +1292,7 @@ fn attach_page_tags(conn: &Connection, items: &mut [ItemDetailRow]) -> Result<()
     let placeholders = std::iter::repeat_n("?", ids.len())
         .collect::<Vec<_>>()
         .join(",");
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT it.item_id, t.id, t.name, t.sort_order FROM item_tags it JOIN tags t ON t.id=it.tag_id \
          WHERE it.item_id IN ({placeholders})"
     ))?;

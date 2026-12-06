@@ -29,10 +29,10 @@
   --text-1:#1F1A14;--text-2:#5A4F40;--text-3:#6A5944;
   /* Vermilion: the studio seal color — only actions and selected states. */
   --vermilion:#C04B3A;
-  --vermilion-deep:#9A3B2E;
+  --vermilion-deep:#94372A;
   --vermilion-soft:rgba(192,75,58,.12);
   --vermilion-line:rgba(192,75,58,.45);
-  --accent:#C04B3A;--accent-solid:#C04B3A;--accent-deep:#9A3B2E;--accent-soft:rgba(192,75,58,.12);
+  --accent:#C04B3A;--accent-solid:#C04B3A;--accent-deep:#94372A;--accent-soft:rgba(192,75,58,.12);
   --accent-line:rgba(192,75,58,.45);--accent-faint:rgba(192,75,58,.08);
   --accent-selection:rgba(192,75,58,.28);
   /* --primary: legacy alias for the accent. Six rules in views.css (recycle
@@ -97,6 +97,8 @@
   --header-control-font-size:var(--fs-small);--toolbar-control-font-size:var(--fs-small);
   color-scheme:light;
 }
+:root:has(> head > meta[name="color-scheme"][content="dark"]){color-scheme:dark}
+:root:has(> head > meta[name="color-scheme"][content="light"]){color-scheme:light}
 
 /* Studio Folio Dark (墨色): warm neutral ink charcoal, ivory text, vibrant vermilion seal.
    Eliminates muddy brown tint on artwork while separating canvas / raised / overlay layers.

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
@@ -29,7 +29,8 @@ pub const KEY_NETDISK_DISCONNECTED: &str = "netdisk_disconnected";
 /// value, and a script that reports a different one is not trusted for the
 /// capabilities this version relies on.
 pub const NETDISK_PROTOCOL_VERSION: &str = "2";
-pub const NETDISK_SCRIPT_VERSION: &str = "2.5";
+pub const NETDISK_SCRIPT_VERSION: &str = "2.6";
+pub const NETDISK_LOADER_VERSION: &str = "2";
 /// Allow several missed ten-second ticks before declaring the script offline.
 pub const NETDISK_HEARTBEAT_TIMEOUT_SECS: i64 = 60;
 
@@ -161,62 +162,68 @@ pub fn set_netdisk_disconnected(conn: &Connection, disconnected: bool) -> Result
 }
 
 pub fn load_netdisk_settings(conn: &Connection) -> Result<NetdiskSettings> {
-    let has_settings_table: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_settings'",
-            [],
-            |_| Ok(true),
-        )
-        .optional()?
-        .unwrap_or(false);
-
-    if !has_settings_table {
-        return Ok(NetdiskSettings::default());
-    }
-
-    let get_val = |key: &str| -> Result<Option<String>> {
-        conn.query_row(
-            "SELECT value FROM app_settings WHERE key = ?1",
-            params![key],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(Into::into)
+    const QUERY: &str = "SELECT key, value FROM app_settings
+         WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+    let mut stmt = match conn.prepare_cached(QUERY) {
+        Ok(stmt) => stmt,
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg))) if msg.contains("no such table") => {
+            return Ok(NetdiskSettings::default());
+        }
+        Err(err) => return Err(err.into()),
     };
 
-    let enabled = get_val(KEY_NETDISK_ENABLED)?
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let mut values: HashMap<String, String> = HashMap::with_capacity(9);
+    let rows = stmt.query_map(
+        params![
+            KEY_NETDISK_ENABLED,
+            KEY_NETDISK_AUTO_START,
+            KEY_NETDISK_AUTO_IMPORT,
+            KEY_NETDISK_CLEANUP_AFTER_IMPORT,
+            KEY_NETDISK_STAGING_DIR,
+            KEY_NETDISK_IMPORT_DIR,
+            KEY_NETDISK_CHECK_INTERVAL_SECS,
+            KEY_NETDISK_RESERVE_SPACE_GIB,
+            KEY_NETDISK_BRIDGE_TOKEN_HASH,
+        ],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    for row in rows {
+        let (key, value) = row?;
+        values.insert(key, value);
+    }
 
+    let parse_bool = |key: &str, default: bool| -> bool {
+        values
+            .get(key)
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(default)
+    };
+
+    let enabled = parse_bool(KEY_NETDISK_ENABLED, false);
     // 自动开始 defaults to on and 下载后入库 to off; an absent key is the
     // default, not "false", because the plan's default for the first is 开启.
-    let auto_start = get_val(KEY_NETDISK_AUTO_START)?
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(true);
+    let auto_start = parse_bool(KEY_NETDISK_AUTO_START, true);
+    let auto_import = parse_bool(KEY_NETDISK_AUTO_IMPORT, false);
+    let cleanup_after_import = parse_bool(KEY_NETDISK_CLEANUP_AFTER_IMPORT, false);
 
-    let auto_import = get_val(KEY_NETDISK_AUTO_IMPORT)?
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let staging_dir = values.remove(KEY_NETDISK_STAGING_DIR).unwrap_or_default();
 
-    let cleanup_after_import = get_val(KEY_NETDISK_CLEANUP_AFTER_IMPORT)?
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let import_dir = values.remove(KEY_NETDISK_IMPORT_DIR).unwrap_or_default();
 
-    let staging_dir = get_val(KEY_NETDISK_STAGING_DIR)?.unwrap_or_default();
-
-    let import_dir = get_val(KEY_NETDISK_IMPORT_DIR)?.unwrap_or_default();
-
-    let check_interval_secs = get_val(KEY_NETDISK_CHECK_INTERVAL_SECS)?
+    let check_interval_secs = values
+        .get(KEY_NETDISK_CHECK_INTERVAL_SECS)
         .and_then(|v| v.parse().ok())
         .unwrap_or(10)
         .clamp(5, 300);
 
-    let reserve_space_gib = get_val(KEY_NETDISK_RESERVE_SPACE_GIB)?
+    let reserve_space_gib = values
+        .get(KEY_NETDISK_RESERVE_SPACE_GIB)
         .and_then(|v| v.parse().ok())
         .unwrap_or(10)
         .max(1);
 
-    let bridge_configured = get_val(KEY_NETDISK_BRIDGE_TOKEN_HASH)?
+    let bridge_configured = values
+        .get(KEY_NETDISK_BRIDGE_TOKEN_HASH)
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false);
 
@@ -341,7 +348,100 @@ pub fn save_netdisk_settings(conn: &Connection, settings: &NetdiskSettings) -> R
     Ok(())
 }
 
-fn validate_download_directory(raw: &str, label: &str) -> Result<()> {
+fn normalize_path_for_system_check(raw: &str) -> String {
+    let mut normalized = raw.trim().replace('\\', "/");
+    if let Some(rest) = normalized.strip_prefix("//?/") {
+        normalized = rest.to_string();
+    }
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized
+}
+
+fn is_root_directory_normalized(normalized: &str) -> bool {
+    if normalized.is_empty() || normalized == "/" {
+        return true;
+    }
+    let bytes = normalized.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_system_directory_normalized(normalized: &str) -> bool {
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = normalized[2..].trim_start_matches('/');
+        if rest.is_empty() {
+            return false;
+        }
+        let first = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
+        return matches!(
+            first.as_str(),
+            "windows"
+                | "program files"
+                | "program files (x86)"
+                | "programdata"
+                | "system volume information"
+                | "$recycle.bin"
+                | "recovery"
+                | "boot"
+        );
+    }
+    if let Some(rest) = normalized.strip_prefix('/') {
+        let mut parts = rest.split('/').filter(|part| !part.is_empty());
+        let Some(first) = parts.next() else {
+            return false;
+        };
+        if first == "var" {
+            return !matches!(parts.next(), Some("tmp" | "folders"));
+        }
+        return matches!(
+            first,
+            "bin"
+                | "boot"
+                | "dev"
+                | "etc"
+                | "lib"
+                | "lib32"
+                | "lib64"
+                | "libx32"
+                | "proc"
+                | "root"
+                | "run"
+                | "sbin"
+                | "sys"
+        );
+    }
+    false
+}
+
+fn is_root_or_system_directory(raw: &str, path: &Path) -> bool {
+    let normalized = normalize_path_for_system_check(raw);
+    if is_root_directory_normalized(&normalized) || is_system_directory_normalized(&normalized) {
+        return true;
+    }
+    // Also inspect the canonical target of the deepest existing ancestor so a
+    // symlink pointing into a system directory cannot bypass the logical check.
+    // Do not reject solely because a non-existent path walks up to `/` or `C:`.
+    let mut existing = path.to_path_buf();
+    let mut walked_up = false;
+    while !existing.exists() {
+        walked_up = true;
+        if !existing.pop() {
+            return false;
+        }
+    }
+    let Ok(canonical) = crate::fs_util::safe_canonicalize(&existing) else {
+        return false;
+    };
+    let canon_norm = normalize_path_for_system_check(&canonical.to_string_lossy());
+    if !walked_up && is_root_directory_normalized(&canon_norm) {
+        return true;
+    }
+    is_system_directory_normalized(&canon_norm)
+}
+
+pub fn validate_download_directory(raw: &str, label: &str) -> Result<()> {
     let raw = raw.trim();
     let path = Path::new(raw);
     if raw.is_empty()
@@ -352,6 +452,12 @@ fn validate_download_directory(raw: &str, label: &str) -> Result<()> {
         return Err(anyhow!(
             "{label}必须是绝对路径，且不能包含上级目录或控制字符"
         ));
+    }
+    if crate::media_roots::is_persistent_data_path(path) {
+        return Err(anyhow!("{label}不能在程序数据目录内"));
+    }
+    if is_root_or_system_directory(raw, path) {
+        return Err(anyhow!("{label}不能在系统目录内"));
     }
     Ok(())
 }
@@ -466,6 +572,55 @@ pub fn verify_bridge_token(conn: &Connection, provided_token: &str) -> Result<bo
 /// The Event Scripter body. Kept as a separate source file so the JavaScript can
 /// be executed by a real engine in tests instead of only pattern-matched here.
 const SCRIPT_TEMPLATE: &str = include_str!("netdisk_bridge_template.js");
+/// The small auto-updating Event Scripter loader pasted once into JDownloader.
+const LOADER_TEMPLATE: &str = include_str!("netdisk_bridge_loader_template.js");
+
+static BRIDGE_SCRIPT_REVISION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Compute the lowercase hex SHA-256 digest of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    format!("{:x}", hasher.finalize())
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 returning a 64-character lowercase hex string.
+pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        key_block[..hashed.len()].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    format!("{:x}", outer.finalize())
+}
+
+/// Deterministic SHA-256 revision fingerprint of the shipped bridge template.
+pub fn bridge_script_revision() -> &'static str {
+    BRIDGE_SCRIPT_REVISION
+        .get_or_init(|| {
+            let material =
+                format!("{NETDISK_PROTOCOL_VERSION}\n{NETDISK_SCRIPT_VERSION}\n{SCRIPT_TEMPLATE}");
+            sha256_hex(material.as_bytes())
+        })
+        .as_str()
+}
 
 /// Escape a value for use inside a double-quoted JavaScript string literal.
 ///
@@ -481,6 +636,118 @@ fn js_string_body(value: &str) -> String {
         .to_string()
 }
 
+/// Strictly validate and normalize a loopback `http://` base URL.
+///
+/// Only `http://127.0.0.1[:port]`, `http://localhost[:port]`, and
+/// `http://[::1][:port]` with no userinfo, path (other than empty/`/`), query,
+/// or fragment are accepted.
+pub fn normalize_loopback_base_url(raw: &str) -> Result<String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(anyhow::Error::new(BridgeInvalid(
+            "base_url must not contain control characters".to_string(),
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace()) {
+        return Err(anyhow::Error::new(BridgeInvalid(
+            "base_url must be a loopback http:// URL".to_string(),
+        )));
+    }
+    if trimmed.contains('@')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('\\')
+    {
+        return Err(anyhow::Error::new(BridgeInvalid(
+            "base_url must not contain userinfo, query, fragment, or backslashes".to_string(),
+        )));
+    }
+    let rest = if let Some(after) = trimmed.strip_prefix("http://") {
+        after
+    } else if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
+        &trimmed[7..]
+    } else {
+        return Err(anyhow::Error::new(BridgeInvalid(
+            "base_url must use http:// on loopback".to_string(),
+        )));
+    };
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty() || authority.contains('/') {
+        return Err(anyhow::Error::new(BridgeInvalid(
+            "base_url must not include a path".to_string(),
+        )));
+    }
+    let (host, port_str) = if let Some(after_bracket) = authority.strip_prefix("[::1]") {
+        if after_bracket.is_empty() {
+            ("[::1]", None)
+        } else if let Some(port) = after_bracket.strip_prefix(':') {
+            ("[::1]", Some(port))
+        } else {
+            return Err(anyhow::Error::new(BridgeInvalid(
+                "base_url host must be 127.0.0.1, localhost, or [::1]".to_string(),
+            )));
+        }
+    } else {
+        let (raw_host, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        let canonical_host = if raw_host == "127.0.0.1" {
+            "127.0.0.1"
+        } else if raw_host.eq_ignore_ascii_case("localhost") {
+            "localhost"
+        } else {
+            return Err(anyhow::Error::new(BridgeInvalid(
+                "base_url host must be 127.0.0.1, localhost, or [::1]".to_string(),
+            )));
+        };
+        (canonical_host, port_opt)
+    };
+
+    let normalized = if let Some(port_raw) = port_str {
+        if port_raw.is_empty()
+            || port_raw.starts_with('0')
+            || !port_raw.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(anyhow::Error::new(BridgeInvalid(
+                "base_url port must be a valid TCP port (1-65535)".to_string(),
+            )));
+        }
+        let port: u16 = port_raw.parse().map_err(|_| {
+            anyhow::Error::new(BridgeInvalid(
+                "base_url port must be a valid TCP port (1-65535)".to_string(),
+            ))
+        })?;
+        if port == 0 {
+            return Err(anyhow::Error::new(BridgeInvalid(
+                "base_url port must be between 1 and 65535".to_string(),
+            )));
+        }
+        format!("http://{host}:{port}")
+    } else {
+        format!("http://{host}")
+    };
+
+    let parsed = url::Url::parse(&normalized)
+        .map_err(|_| anyhow::Error::new(BridgeInvalid("invalid loopback base_url".to_string())))?;
+    if parsed.scheme() != "http"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "" && parsed.path() != "/")
+    {
+        return Err(anyhow::Error::new(BridgeInvalid(
+            "invalid loopback base_url".to_string(),
+        )));
+    }
+    Ok(normalized)
+}
+
 /// Generate the JDownloader Event Scripter JavaScript to synchronize with Gallery.
 pub fn generate_event_scripter_script(token: &str, base_url: &str) -> String {
     let clean_base = base_url.trim_end_matches('/');
@@ -492,6 +759,62 @@ pub fn generate_event_scripter_script(token: &str, base_url: &str) -> String {
         )
         .replace("__GALLERY_BRIDGE_PROTOCOL__", NETDISK_PROTOCOL_VERSION)
         .replace("__GALLERY_BRIDGE_SCRIPT_VERSION__", NETDISK_SCRIPT_VERSION)
+}
+
+/// Generate the small auto-updating Event Scripter loader pasted once into JDownloader.
+pub fn generate_event_scripter_loader(token: &str, base_url: &str) -> String {
+    let clean_base = base_url.trim_end_matches('/');
+    LOADER_TEMPLATE
+        .replace("__GALLERY_BRIDGE_TOKEN__", &js_string_body(token))
+        .replace("__GALLERY_BRIDGE_BASE_URL__", &js_string_body(clean_base))
+        .replace(
+            "__GALLERY_BRIDGE_PROTOCOL__",
+            &js_string_body(NETDISK_PROTOCOL_VERSION),
+        )
+        .replace(
+            "__GALLERY_BRIDGE_LOADER_VERSION__",
+            &js_string_body(NETDISK_LOADER_VERSION),
+        )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedBridgeScriptBundle {
+    pub ok: bool,
+    pub protocol_version: String,
+    pub script_version: String,
+    pub script_revision: String,
+    pub script_sha256: String,
+    pub hmac_sha256: String,
+    pub script: String,
+}
+
+/// Build an HMAC-SHA256 + SHA-256 signed bridge script bundle for a loopback base URL.
+pub fn signed_bridge_script_bundle(
+    token: &str,
+    base_url: &str,
+) -> Result<SignedBridgeScriptBundle> {
+    if token.trim().is_empty() {
+        return Err(anyhow::Error::new(BridgeInvalid(
+            "bridge pairing token is required".to_string(),
+        )));
+    }
+    let clean_base = normalize_loopback_base_url(base_url)?;
+    let script = generate_event_scripter_script(token, &clean_base);
+    let revision = bridge_script_revision();
+    let script_sha256 = sha256_hex(script.as_bytes());
+    let signing_input = format!(
+        "gallery-bridge-script-v1\n{NETDISK_PROTOCOL_VERSION}\n{NETDISK_SCRIPT_VERSION}\n{revision}\n{script_sha256}\n{script}"
+    );
+    let hmac_sha256 = hmac_sha256_hex(token.as_bytes(), signing_input.as_bytes());
+    Ok(SignedBridgeScriptBundle {
+        ok: true,
+        protocol_version: NETDISK_PROTOCOL_VERSION.to_string(),
+        script_version: NETDISK_SCRIPT_VERSION.to_string(),
+        script_revision: revision.to_string(),
+        script_sha256,
+        hmac_sha256,
+        script,
+    })
 }
 
 /// What the running script says it can do.
@@ -678,6 +1001,59 @@ impl BridgeLinkStatus {
             "NONE" | "NOT_EXTRACTED" | "FALSE" | "0" | "SUCCESSFUL"
         )
     }
+
+    /// Structural shape of a JDownloader synthetic empty-folder placeholder
+    /// before checking final status (zero bytes, not finished/running/unsafe,
+    /// and a recognized empty-folder placeholder name prefix).
+    fn is_empty_folder_placeholder_candidate(&self) -> bool {
+        if self.finished || self.running || self.unsafe_id || self.link_id.trim().is_empty() {
+            return false;
+        }
+        if self.bytes_loaded != 0 || self.bytes_total != 0 || self.bytes_total_verified != 0 {
+            return false;
+        }
+        let name = self.name.trim();
+        let candidate = if !name.is_empty() {
+            name
+        } else {
+            Path::new(self.download_path.trim())
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or("")
+                .trim()
+        };
+        is_empty_folder_placeholder_name(candidate)
+    }
+
+    /// Synthetic empty-folder placeholder emitted by JDownloader cloud-folder
+    /// crawlers (e.g. Google Drive `空文件夹!<id>_...` reported as `OFFLINE`
+    /// with zero bytes). Narrow and fail-closed: real missing files never match.
+    pub fn is_empty_folder_placeholder(&self) -> bool {
+        self.is_empty_folder_placeholder_candidate()
+            && self.status.to_ascii_uppercase().contains("OFFLINE")
+    }
+
+    /// True when this observation proves the link is a real file (or non-empty /
+    /// non-OFFLINE / unsafe link) rather than a synthetic empty-folder dummy.
+    /// An unprobed zero-byte placeholder candidate with an empty status is not
+    /// marked as a real file so its transition from `""` -> `"OFFLINE"` stays
+    /// valid, whereas any real filename, non-zero byte count, or non-OFFLINE
+    /// status permanently disqualifies that `link_id` from placeholder exemption.
+    fn is_confirmed_non_placeholder(&self) -> bool {
+        if !self.is_empty_folder_placeholder_candidate() {
+            return true;
+        }
+        let status = self.status.trim();
+        !status.is_empty() && !status.to_ascii_uppercase().contains("OFFLINE")
+    }
+}
+
+fn is_empty_folder_placeholder_name(name: &str) -> bool {
+    name.starts_with("空文件夹!")
+        || name.starts_with("空文件夹！")
+        || name.starts_with("空資料夾!")
+        || name.starts_with("空資料夾！")
+        || (name.len() >= 13 && name.as_bytes()[..13].eq_ignore_ascii_case(b"empty folder!"))
 }
 
 /// One page of one job's manifest snapshot.
@@ -731,6 +1107,8 @@ pub struct BridgeExchangeResponse {
     /// the same session and sequence number.
     #[serde(default)]
     pub replayed: bool,
+    #[serde(default)]
+    pub script_revision: String,
     pub commands: Vec<BridgeCommand>,
     #[serde(default)]
     pub tasks: Vec<serde_json::Value>,
@@ -771,6 +1149,10 @@ pub const BRIDGE_TASK_REGISTERED: &str = "issued";
 pub const BRIDGE_TASK_SUBMITTED: &str = "submitted";
 /// A settled task: its receipt was accepted against the frozen manifest.
 pub const BRIDGE_TASK_SETTLED: &str = "confirmed";
+/// A task explicitly removed before settlement. Excluded from active listings,
+/// start directives, session adoption, and exchange settlement, while keeping
+/// the row (and any queued JD `remove` command) intact.
+pub const BRIDGE_TASK_REMOVED: &str = "removed";
 
 /// The merged state of one job's snapshot.
 #[derive(Debug, Clone, Default)]
@@ -782,8 +1164,26 @@ struct SnapshotState {
     changed: Vec<BridgeLinkStatus>,
 }
 
+static NETDISK_SCHEMA_INITIALIZED_DBS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
 /// Initialize the durable tables the local bridge needs.
 pub fn ensure_netdisk_bridge_schema(conn: &Connection) -> Result<()> {
+    let db_key = conn
+        .path()
+        .filter(|path| !path.is_empty())
+        .map(|path| path.replace('\\', "/"));
+    if let Some(ref key) = db_key {
+        let already = NETDISK_SCHEMA_INITIALIZED_DBS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.contains(key));
+        if already {
+            return Ok(());
+        }
+    }
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS netdisk_bridge_commands (
@@ -802,6 +1202,8 @@ pub fn ensure_netdisk_bridge_schema(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_netdisk_bridge_commands_bridge_status
             ON netdisk_bridge_commands(bridge_id, status);
+        CREATE INDEX IF NOT EXISTS idx_netdisk_bridge_commands_job_id
+            ON netdisk_bridge_commands(job_id, id DESC);
 
         CREATE TABLE IF NOT EXISTS netdisk_bridge_tasks (
             task_id TEXT PRIMARY KEY,
@@ -819,6 +1221,13 @@ pub fn ensure_netdisk_bridge_schema(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_netdisk_bridge_tasks_bridge
             ON netdisk_bridge_tasks(bridge_id, state);
+        CREATE INDEX IF NOT EXISTS idx_netdisk_bridge_tasks_post_state
+            ON netdisk_bridge_tasks(post_id, state);
+        -- SQLite appends `rowid ASC` to every secondary index; scanning this
+        -- index backwards serves `ORDER BY created_at DESC, rowid DESC` with
+        -- zero temp B-tree sort (while `created_at DESC` would force one).
+        CREATE INDEX IF NOT EXISTS idx_netdisk_bridge_tasks_created
+            ON netdisk_bridge_tasks(created_at);
 
         CREATE TABLE IF NOT EXISTS netdisk_bridge_snapshots (
             bridge_id TEXT NOT NULL,
@@ -831,6 +1240,8 @@ pub fn ensure_netdisk_bridge_schema(conn: &Connection) -> Result<()> {
             updated_at REAL NOT NULL,
             PRIMARY KEY (bridge_id, task_id, snapshot_id)
         );
+        CREATE INDEX IF NOT EXISTS idx_netdisk_bridge_snapshots_recent
+            ON netdisk_bridge_snapshots(bridge_id, task_id, updated_at DESC);
 
         CREATE TABLE IF NOT EXISTS netdisk_bridge_sessions (
             bridge_id TEXT NOT NULL,
@@ -853,11 +1264,28 @@ pub fn ensure_netdisk_bridge_schema(conn: &Connection) -> Result<()> {
             created_at REAL NOT NULL,
             PRIMARY KEY (bridge_id, session_id, seq)
         );
+
+        CREATE TABLE IF NOT EXISTS netdisk_bridge_event_state (
+            dedup_key TEXT PRIMARY KEY,
+            last_kind TEXT NOT NULL,
+            last_message TEXT NOT NULL,
+            last_detail TEXT NOT NULL,
+            updated_at REAL NOT NULL
+        );
         "#,
     )?;
     ensure_bridge_task_columns(conn)?;
     crate::netdisk_import::ensure_schema(conn)?;
+    let _ = crate::netdisk_import::clear_stale_imported_errors(conn)?;
     normalize_bridge_command_states(conn)?;
+    if let Some(key) = db_key {
+        if let Ok(mut guard) = NETDISK_SCHEMA_INITIALIZED_DBS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+            .lock()
+        {
+            guard.insert(key);
+        }
+    }
     Ok(())
 }
 
@@ -894,17 +1322,20 @@ fn ensure_bridge_task_columns(conn: &Connection) -> Result<()> {
 /// Only rows that still carry an old name are touched, so a startup against an
 /// already-migrated database writes nothing.
 fn normalize_bridge_command_states(conn: &Connection) -> Result<()> {
-    let legacy: [(&str, &str); 3] = [
-        ("pending", BRIDGE_COMMAND_QUEUED),
-        ("dispatched", BRIDGE_COMMAND_ISSUED),
-        ("completed", BRIDGE_COMMAND_CONFIRMED),
-    ];
-    for (old, new) in legacy {
-        conn.execute(
-            "UPDATE netdisk_bridge_commands SET status = ?1 WHERE status = ?2",
-            params![new, old],
-        )?;
-    }
+    conn.execute(
+        "UPDATE netdisk_bridge_commands
+         SET status = CASE status
+             WHEN 'pending' THEN ?1
+             WHEN 'dispatched' THEN ?2
+             WHEN 'completed' THEN ?3
+         END
+         WHERE status IN ('pending', 'dispatched', 'completed')",
+        params![
+            BRIDGE_COMMAND_QUEUED,
+            BRIDGE_COMMAND_ISSUED,
+            BRIDGE_COMMAND_CONFIRMED
+        ],
+    )?;
     Ok(())
 }
 
@@ -925,6 +1356,7 @@ pub fn queue_bridge_command(
          VALUES (?1, ?2, ?3, ?4, ?5, 'queued', strftime('%s','now'))",
         params![command_id, bridge_id, job_id, action, params_str],
     )?;
+    clear_bridge_event_dedup(conn, job_id);
     Ok(command_id)
 }
 
@@ -954,7 +1386,7 @@ pub fn create_bridge_task(
     if bridge_id.trim().is_empty() {
         return Err(anyhow!("a bridge task needs a bridge id"));
     }
-    let tx = conn.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let Some((work_id, manifest_version)) =
         crate::pawchive_pairing_write::work_of_post(&tx, post_id)?
     else {
@@ -1067,6 +1499,77 @@ pub fn create_bridge_task(
     })
 }
 
+/// Register an ad-hoc share-link task bound directly to an artist (`post_id = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn create_adhoc_bridge_task(
+    conn: &Connection,
+    bridge_id: &str,
+    session_id: &str,
+    artist_id: i64,
+    title: Option<&str>,
+    date: Option<&str>,
+    links: &[String],
+    password: Option<&str>,
+) -> Result<BridgeTask> {
+    ensure_netdisk_bridge_schema(conn)?;
+    if bridge_id.trim().is_empty() {
+        return Err(anyhow!("a bridge task needs a bridge id"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let frozen: Vec<String> = links
+        .iter()
+        .map(|link| link.trim().to_string())
+        .filter(|link| !link.is_empty() && seen.insert(link.clone()))
+        .collect();
+    if frozen.is_empty() {
+        return Err(anyhow!("缺少可用的网盘分享链接"));
+    }
+    for link in &frozen {
+        if !link.starts_with("http://") && !link.starts_with("https://") {
+            return Err(anyhow!("分享链接仅支持 http:// 或 https:// 协议: {link}"));
+        }
+    }
+    let effective_password = password
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(ToString::to_string);
+    let task_id = format!("job_{}", uuid::Uuid::new_v4().simple());
+    let work_id = format!("adhoc:{artist_id}:{task_id}");
+    let manifest_version = 1_i64;
+    let now = now_secs();
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO netdisk_bridge_tasks
+             (task_id, bridge_id, session_id, work_id, post_id, manifest_version,
+              expected, links, password, state, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5, '[]', ?6, ?7, 'issued', ?8, ?8)",
+        params![
+            task_id,
+            bridge_id,
+            session_id,
+            work_id,
+            manifest_version,
+            serde_json::to_string(&frozen)?,
+            effective_password.as_deref().unwrap_or(""),
+            now
+        ],
+    )?;
+    crate::netdisk_import::freeze_adhoc_task_naming(&tx, &task_id, artist_id, title, date)?;
+    tx.commit()?;
+    Ok(BridgeTask {
+        task_id,
+        bridge_id: bridge_id.to_string(),
+        session_id: session_id.to_string(),
+        work_id,
+        post_id: 0,
+        manifest_version,
+        expected: Vec::new(),
+        links: frozen,
+        password: effective_password,
+        state: BRIDGE_TASK_REGISTERED.to_string(),
+    })
+}
+
 /// Read one Gallery task by its identity.
 pub fn load_bridge_task(conn: &Connection, task_id: &str) -> Result<Option<BridgeTask>> {
     conn.query_row(
@@ -1108,6 +1611,9 @@ pub fn submit_bridge_task(
     staging_dir: &str,
 ) -> Result<String> {
     validate_download_directory(staging_dir, "暂存目录")?;
+    if task.state == BRIDGE_TASK_REMOVED {
+        return Err(anyhow!("任务已移除，无法投递"));
+    }
     if task.state == BRIDGE_TASK_SETTLED {
         return Err(anyhow!("任务已结算，不能重复投递"));
     }
@@ -1166,11 +1672,142 @@ pub fn submit_bridge_task(
     Ok(command_id)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveBridgeTaskOutcome {
+    pub state: String,
+    pub command_id: Option<String>,
+}
+
+/// Remove a task from the active queue and, when JDownloader may already hold
+/// a package for it, enqueue a `remove` command for the bridge.
+///
+/// - `issued` (never submitted to JD): transitions immediately to `removed`,
+///   supersedes any pending non-remove commands, and queues no JD command.
+/// - `submitted` (dead/in-flight in JD): transitions immediately to `removed`
+///   so the task leaves 未完成 and stops blocking new dispatches, supersedes
+///   pending non-remove commands so an older `add_links`/`resume` cannot race
+///   ahead of `remove`, and queues a `remove` command so JD deletes its package.
+/// - `confirmed` (settled history): keeps `state = confirmed` so imported
+///   history stays visible, clears stale import status, and queues `remove`.
+/// - `removed`: idempotent no-op returning `state = removed` and no command.
+pub fn remove_bridge_task(
+    conn: &Connection,
+    task_id: &str,
+    link_ids: &[String],
+) -> Result<Option<RemoveBridgeTaskOutcome>> {
+    ensure_netdisk_bridge_schema(conn)?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let Some(task) = load_bridge_task(&tx, task_id)? else {
+        return Ok(None);
+    };
+    let _ = tx.execute(
+        "DELETE FROM netdisk_import_status WHERE task_id = ?1",
+        params![task.task_id],
+    );
+    clear_bridge_event_dedup(&tx, &task.task_id);
+
+    let outcome = match task.state.as_str() {
+        BRIDGE_TASK_REMOVED => RemoveBridgeTaskOutcome {
+            state: BRIDGE_TASK_REMOVED.to_string(),
+            command_id: None,
+        },
+        BRIDGE_TASK_REGISTERED => {
+            tx.execute(
+                "UPDATE netdisk_bridge_tasks SET state = ?1, updated_at = strftime('%s','now')
+                 WHERE task_id = ?2",
+                params![BRIDGE_TASK_REMOVED, task.task_id],
+            )?;
+            tx.execute(
+                "UPDATE netdisk_bridge_commands
+                 SET status = ?1, last_error = 'superseded by remove',
+                     completed_at = COALESCE(completed_at, strftime('%s','now'))
+                 WHERE job_id = ?2 AND action != 'remove' AND status IN (?3, ?4, ?5)",
+                params![
+                    BRIDGE_COMMAND_CONFIRMED,
+                    task.task_id,
+                    BRIDGE_COMMAND_QUEUED,
+                    BRIDGE_COMMAND_ISSUED,
+                    BRIDGE_COMMAND_UNCERTAIN
+                ],
+            )?;
+            RemoveBridgeTaskOutcome {
+                state: BRIDGE_TASK_REMOVED.to_string(),
+                command_id: None,
+            }
+        }
+        BRIDGE_TASK_SETTLED => {
+            let command_id = queue_bridge_command(
+                &tx,
+                &task.bridge_id,
+                &task.task_id,
+                "remove",
+                &serde_json::json!({ "link_ids": link_ids }),
+            )?;
+            RemoveBridgeTaskOutcome {
+                state: BRIDGE_TASK_SETTLED.to_string(),
+                command_id: Some(command_id),
+            }
+        }
+        _ => {
+            tx.execute(
+                "UPDATE netdisk_bridge_tasks SET state = ?1, updated_at = strftime('%s','now')
+                 WHERE task_id = ?2",
+                params![BRIDGE_TASK_REMOVED, task.task_id],
+            )?;
+            tx.execute(
+                "UPDATE netdisk_bridge_commands
+                 SET status = ?1, last_error = 'superseded by remove',
+                     completed_at = COALESCE(completed_at, strftime('%s','now'))
+                 WHERE job_id = ?2 AND action != 'remove' AND status IN (?3, ?4, ?5)",
+                params![
+                    BRIDGE_COMMAND_CONFIRMED,
+                    task.task_id,
+                    BRIDGE_COMMAND_QUEUED,
+                    BRIDGE_COMMAND_ISSUED,
+                    BRIDGE_COMMAND_UNCERTAIN
+                ],
+            )?;
+            let command_id = queue_bridge_command(
+                &tx,
+                &task.bridge_id,
+                &task.task_id,
+                "remove",
+                &serde_json::json!({ "link_ids": link_ids }),
+            )?;
+            RemoveBridgeTaskOutcome {
+                state: BRIDGE_TASK_REMOVED.to_string(),
+                command_id: Some(command_id),
+            }
+        }
+    };
+    tx.commit().context("commit netdisk task removal")?;
+    Ok(Some(outcome))
+}
+
 /// How many of a post's delivered resources have been linked to a library item.
 ///
 /// `(linked, total)`. Used to decide whether a retry is an engine retry or an
 /// import retry, and to report honestly how much of a task is in the library.
 pub fn post_evidence_state(conn: &Connection, post_id: i64) -> Result<(i64, i64)> {
+    const FULL_QUERY: &str = "SELECT COALESCE(SUM(CASE
+            WHEN f.evidence_item_id IS NOT NULL
+              OR (
+                f.publish_job_id IS NOT NULL
+                AND EXISTS (
+                  SELECT 1 FROM download_publish_jobs j
+                  WHERE j.id = f.publish_job_id AND j.engine = 'pawchive' AND j.stage = 'ingested'
+                )
+              )
+            THEN 1 ELSE 0 END), 0),
+                COUNT(*)
+         FROM kemono_files f WHERE f.post_id = ?1";
+
+    if let Ok(mut stmt) = conn.prepare_cached(FULL_QUERY) {
+        if let Ok(pair) = stmt.query_row(params![post_id], |row| Ok((row.get(0)?, row.get(1)?))) {
+            return Ok(pair);
+        }
+    }
+
     let has_evidence_column: bool = conn
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('kemono_files')
@@ -1181,30 +1818,6 @@ pub fn post_evidence_state(conn: &Connection, post_id: i64) -> Result<(i64, i64)
         .unwrap_or(false);
     if !has_evidence_column {
         return Ok((0, 0));
-    }
-    let has_publish_jobs: bool = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='download_publish_jobs'",
-            [],
-            |row| Ok(row.get::<_, i64>(0)? > 0),
-        )
-        .unwrap_or(false);
-    if has_publish_jobs {
-        return conn
-            .query_row(
-                "SELECT COALESCE(SUM(CASE
-                    WHEN f.evidence_item_id IS NOT NULL
-                      OR EXISTS (
-                        SELECT 1 FROM download_publish_jobs j
-                        WHERE j.engine = 'pawchive' AND j.source_file_id = f.id AND j.stage = 'ingested'
-                      )
-                    THEN 1 ELSE 0 END), 0),
-                        COUNT(*)
-                 FROM kemono_files f WHERE f.post_id = ?1",
-                params![post_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(Into::into);
     }
     conn.query_row(
         "SELECT COALESCE(SUM(CASE WHEN evidence_item_id IS NOT NULL THEN 1 ELSE 0 END), 0),
@@ -1250,108 +1863,425 @@ fn start_directives(conn: &Connection, bridge_id: &str) -> Result<Vec<serde_json
 /// cannot claim them from a queued command. Anything it cannot substantiate
 /// falls through to 待核对 instead of picking the closest-looking label.
 pub fn bridge_task_view(conn: &Connection, task: &BridgeTask) -> Result<serde_json::Value> {
-    let last_command: Option<(String, String, String)> = conn
-        .query_row(
-            "SELECT action, status, last_error FROM netdisk_bridge_commands
-              WHERE job_id = ?1 ORDER BY id DESC LIMIT 1",
-            params![task.task_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    let (linked, total) = crate::netdisk_import::task_import_state(conn, task)?;
-    let label = if task.state == BRIDGE_TASK_SETTLED {
-        // 下载完成 is not 已入库: a settled receipt whose resources are not all
-        // bound to a library item still owes the user an import.
-        if total == 0 || linked < total {
-            "待入库"
-        } else {
-            "已入库"
-        }
-    } else if last_command
-        .as_ref()
-        .map(|(_, status, _)| status == BRIDGE_COMMAND_UNCERTAIN)
-        .unwrap_or(false)
-    {
-        "需处理"
-    } else {
-        match task.state.as_str() {
-            state if state == BRIDGE_TASK_REGISTERED => "待开始",
-            state if state == BRIDGE_TASK_SUBMITTED => {
-                // A queued/accepted addLinks command is not download progress.
-                let raw: Option<String> = conn
-                    .query_row(
-                        "SELECT records FROM netdisk_bridge_snapshots
-                     WHERE bridge_id = ?1 AND task_id = ?2
-                       AND updated_at >= CAST(strftime('%s','now') AS REAL) - 60
-                     ORDER BY updated_at DESC LIMIT 1",
-                        params![task.bridge_id, task.task_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let records: Vec<BridgeLinkStatus> = raw
-                    .and_then(|value| serde_json::from_str(&value).ok())
-                    .unwrap_or_default();
-                if records.iter().any(|record| record.running) {
-                    "下载中"
-                } else {
-                    "待核对"
-                }
-            }
-            _ => "待核对",
-        }
-    };
-    Ok(serde_json::json!({
-        "task_id": task.task_id,
-        "package_name": task.package_name(),
-        "bridge_id": task.bridge_id,
-        "work_id": task.work_id,
-        "manifest_version": task.manifest_version,
-        "expected_outputs": task.expected.len(),
-        "link_count": task.links.len(),
-        "state": task.state,
-        "state_label": label,
-        "linked": linked,
-        "total": total,
-        "last_command": last_command.as_ref().map(|(action, status, _)| serde_json::json!({
-            "action": action,
-            "status": status,
-        })),
-        "attention": crate::netdisk_import::import_error(conn, &task.task_id)?.or_else(|| last_command
-            .as_ref()
-            .map(|(_, status, error)| (status == BRIDGE_COMMAND_UNCERTAIN, error.clone()))
-            .filter(|(uncertain, error)| *uncertain && !error.trim().is_empty())
-            .map(|(_, error)| error)),
-    }))
+    let mut views = bridge_task_views(conn, std::slice::from_ref(task))?;
+    Ok(views.pop().expect("one view per task"))
 }
 
-/// Every task Gallery currently tracks, newest first.
-pub fn list_bridge_tasks(conn: &Connection, limit: i64) -> Result<Vec<BridgeTask>> {
-    ensure_netdisk_bridge_schema(conn)?;
-    let mut stmt = conn.prepare(
-        "SELECT task_id FROM netdisk_bridge_tasks ORDER BY created_at DESC, rowid DESC LIMIT ?1",
-    )?;
-    let ids: Vec<String> = stmt
-        .query_map(params![limit.clamp(1, 500)], |row| row.get(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    let mut tasks = Vec::new();
-    for id in ids {
-        if let Some(task) = load_bridge_task(conn, &id)? {
-            tasks.push(task);
+struct SnapshotViewState {
+    running: bool,
+    attention: Option<String>,
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn summarize_snapshot_attention(records: &[BridgeLinkStatus], is_running: bool) -> Option<String> {
+    let total = records.len();
+    if total == 0 {
+        return None;
+    }
+    let has_real_link = records.iter().any(|r| !r.is_empty_folder_placeholder());
+
+    let mut failed_count = 0usize;
+    let mut failed_reason = String::new();
+    let mut failed_sample = String::new();
+
+    let mut skipped_count = 0usize;
+    let mut skipped_sample = String::new();
+
+    let mut unsafe_count = 0usize;
+
+    let mut extract_count = 0usize;
+    let mut extract_status = String::new();
+
+    let mut unverified_count = 0usize;
+    let mut unverified_status = String::new();
+    let mut unverified_sample = String::new();
+
+    for record in records {
+        if is_running && has_real_link && record.is_empty_folder_placeholder() {
+            continue;
+        }
+        if record.is_failed() {
+            failed_count += 1;
+            if failed_reason.is_empty() {
+                let reason = record
+                    .error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| {
+                        let s = record.status.trim();
+                        (!s.is_empty()).then_some(s)
+                    })
+                    .unwrap_or("FAILED");
+                failed_reason = truncate_chars(reason, 24);
+                failed_sample = truncate_chars(&record.name, 28);
+            }
+            continue;
+        }
+        if record.skipped {
+            skipped_count += 1;
+            if skipped_sample.is_empty() {
+                skipped_sample = truncate_chars(&record.name, 28);
+            }
+            continue;
+        }
+        if record.unsafe_id {
+            unsafe_count += 1;
+            continue;
+        }
+        if record.extraction_blocks_import() {
+            extract_count += 1;
+            if extract_status.is_empty() {
+                extract_status = truncate_chars(&record.extraction_status, 24);
+            }
+            continue;
+        }
+        if record.finished && !record.running && !record.is_completed() {
+            unverified_count += 1;
+            if unverified_status.is_empty() {
+                let status = record.status.trim();
+                unverified_status = truncate_chars(
+                    if status.is_empty() {
+                        "UNVERIFIED"
+                    } else {
+                        status
+                    },
+                    24,
+                );
+                unverified_sample = truncate_chars(&record.name, 28);
+            }
         }
     }
+
+    let mut parts = Vec::new();
+    if failed_count > 0 {
+        if failed_sample.is_empty() {
+            parts.push(format!("{failed_count}/{total} 项失败：{failed_reason}"));
+        } else {
+            parts.push(format!(
+                "{failed_count}/{total} 项失败：{failed_reason}（{failed_sample}）"
+            ));
+        }
+    }
+    if skipped_count > 0 {
+        if skipped_sample.is_empty() {
+            parts.push(format!("{skipped_count}/{total} 项已跳过"));
+        } else {
+            parts.push(format!(
+                "{skipped_count}/{total} 项已跳过（{skipped_sample}）"
+            ));
+        }
+    }
+    if unsafe_count > 0 {
+        parts.push(format!("{unsafe_count}/{total} 项标识超出安全范围"));
+    }
+    if extract_count > 0 {
+        parts.push(format!(
+            "{extract_count}/{total} 项解压状态未终结：{extract_status}"
+        ));
+    }
+    if unverified_count > 0 {
+        if unverified_sample.is_empty() {
+            parts.push(format!(
+                "{unverified_count}/{total} 项状态未核验：{unverified_status}"
+            ));
+        } else {
+            parts.push(format!(
+                "{unverified_count}/{total} 项状态未核验：{unverified_status}（{unverified_sample}）"
+            ));
+        }
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("；"))
+    }
+}
+
+/// Batched version of [`bridge_task_view`] that resolves commands, ingested
+/// counts, import errors, and latest snapshot state in O(1) SQL queries per
+/// chunk instead of 3–4 queries per task.
+pub fn bridge_task_views(
+    conn: &Connection,
+    tasks: &[BridgeTask],
+) -> Result<Vec<serde_json::Value>> {
+    const CHUNK_SIZE: usize = 250;
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let placeholders = |count: usize, start_index: usize| -> String {
+        (0..count)
+            .map(|i| format!("?{}", start_index + i))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let mut last_commands: HashMap<String, (String, String, String)> =
+        HashMap::with_capacity(tasks.len());
+    let mut ingested_counts: HashMap<(String, i64), i64> = HashMap::with_capacity(tasks.len());
+    let mut import_errors: HashMap<String, String> = HashMap::new();
+    let mut snapshot_states: HashMap<(String, String), SnapshotViewState> = HashMap::new();
+
+    for chunk in tasks.chunks(CHUNK_SIZE) {
+        let task_ids: Vec<&str> = chunk
+            .iter()
+            .map(|task| task.task_id.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let ph = placeholders(task_ids.len(), 1);
+
+        // 1. Latest command per task (uses idx_netdisk_bridge_commands_job_id).
+        {
+            let sql = format!(
+                "SELECT c.job_id, c.action, c.status, c.last_error
+                 FROM netdisk_bridge_commands c
+                 INNER JOIN (
+                     SELECT job_id, MAX(id) AS max_id
+                     FROM netdisk_bridge_commands
+                     WHERE job_id IN ({ph})
+                     GROUP BY job_id
+                 ) latest ON c.id = latest.max_id"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(task_ids.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (job_id, action, status, last_error) = row?;
+                last_commands.insert(job_id, (action, status, last_error));
+            }
+        }
+
+        // 2. Delivered/ingested counts per (task_id, manifest_version).
+        {
+            let sql = format!(
+                "SELECT source_job_id, manifest_version, COUNT(*)
+                 FROM download_publish_jobs
+                 WHERE engine = 'netdisk'
+                   AND stage = 'ingested'
+                   AND source_job_id IN ({ph})
+                 GROUP BY source_job_id, manifest_version"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(task_ids.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (job_id, manifest_version, count) = row?;
+                ingested_counts.insert((job_id, manifest_version), count);
+            }
+        }
+
+        // 3. Import errors per task.
+        {
+            let sql = format!(
+                "SELECT task_id, error
+                 FROM netdisk_import_status
+                 WHERE task_id IN ({ph}) AND error != ''"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(task_ids.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (task_id, error) = row?;
+                import_errors.insert(task_id, error);
+            }
+        }
+
+        // 4. Latest snapshot per submitted task (active running requires <60s
+        // freshness; link-level failures/skips remain visible even after ticks stop).
+        let mut submitted_by_bridge: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for task in chunk {
+            if task.state == BRIDGE_TASK_SUBMITTED {
+                submitted_by_bridge
+                    .entry(task.bridge_id.as_str())
+                    .or_default()
+                    .insert(task.task_id.as_str());
+            }
+        }
+        for (bridge_id, sub_ids_set) in submitted_by_bridge {
+            let sub_ids: Vec<&str> = sub_ids_set.into_iter().collect();
+            let sub_ph = placeholders(sub_ids.len(), 2);
+            let sql = format!(
+                "SELECT task_id, records,
+                        CASE WHEN updated_at >= CAST(strftime('%s','now') AS REAL) - 60 THEN 1 ELSE 0 END AS is_recent
+                 FROM (
+                     SELECT task_id, records, updated_at,
+                            ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY updated_at DESC) AS rn
+                     FROM netdisk_bridge_snapshots
+                     WHERE bridge_id = ?1
+                       AND task_id IN ({sub_ph})
+                 ) WHERE rn = 1"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(
+                    std::iter::once(bridge_id).chain(sub_ids.iter().copied()),
+                ),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (task_id, raw, is_recent) = row?;
+                let records: Vec<BridgeLinkStatus> = serde_json::from_str(&raw).unwrap_or_default();
+                let running = is_recent != 0 && records.iter().any(|record| record.running);
+                let attention = summarize_snapshot_attention(&records, running);
+                snapshot_states.insert(
+                    (bridge_id.to_string(), task_id),
+                    SnapshotViewState { running, attention },
+                );
+            }
+        }
+    }
+
+    let mut views = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let last_command = last_commands.get(&task.task_id);
+        let linked = ingested_counts
+            .get(&(task.task_id.clone(), task.manifest_version))
+            .copied()
+            .unwrap_or(0);
+        let total = task.expected.len() as i64;
+        let fully_imported = task.state == BRIDGE_TASK_SETTLED && total > 0 && linked >= total;
+        let snapshot_state = snapshot_states.get(&(task.bridge_id.clone(), task.task_id.clone()));
+        let label = if task.state == BRIDGE_TASK_REMOVED {
+            "已移除"
+        } else if task.state == BRIDGE_TASK_SETTLED {
+            // 下载完成 is not 已入库: a settled receipt whose resources are not all
+            // bound to a library item still owes the user an import.
+            if total == 0 || linked < total {
+                "待入库"
+            } else {
+                "已入库"
+            }
+        } else if last_command
+            .map(|(_, status, _)| status == BRIDGE_COMMAND_UNCERTAIN)
+            .unwrap_or(false)
+        {
+            "需处理"
+        } else {
+            match task.state.as_str() {
+                state if state == BRIDGE_TASK_REGISTERED => "待开始",
+                state if state == BRIDGE_TASK_SUBMITTED => {
+                    // A queued/accepted addLinks command is not download progress.
+                    if snapshot_state.is_some_and(|s| s.running) {
+                        "下载中"
+                    } else if snapshot_state.is_some_and(|s| s.attention.is_some()) {
+                        "需处理"
+                    } else {
+                        "待核对"
+                    }
+                }
+                _ => "待核对",
+            }
+        };
+        let attention = if fully_imported || task.state == BRIDGE_TASK_REMOVED {
+            None
+        } else {
+            import_errors
+                .get(&task.task_id)
+                .cloned()
+                .or_else(|| {
+                    last_command
+                        .map(|(_, status, error)| {
+                            (status == BRIDGE_COMMAND_UNCERTAIN, error.clone())
+                        })
+                        .filter(|(uncertain, error)| *uncertain && !error.trim().is_empty())
+                        .map(|(_, error)| error)
+                })
+                .or_else(|| snapshot_state.and_then(|s| s.attention.clone()))
+        };
+        views.push(serde_json::json!({
+            "task_id": task.task_id,
+            "package_name": task.package_name(),
+            "bridge_id": task.bridge_id,
+            "work_id": task.work_id,
+            "manifest_version": task.manifest_version,
+            "expected_outputs": task.expected.len(),
+            "link_count": task.links.len(),
+            "state": task.state,
+            "state_label": label,
+            "linked": linked,
+            "total": total,
+            "last_command": last_command.map(|(action, status, _)| serde_json::json!({
+                "action": action,
+                "status": status,
+            })),
+            "attention": attention,
+        }));
+    }
+    Ok(views)
+}
+
+/// Every active or settled task Gallery tracks (excluding `removed`), newest first.
+pub fn list_bridge_tasks(conn: &Connection, limit: i64) -> Result<Vec<BridgeTask>> {
+    const QUERY: &str = "SELECT task_id, bridge_id, session_id, work_id, post_id, manifest_version,
+                expected, links, password, state
+         FROM netdisk_bridge_tasks
+         WHERE state != ?1
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?2";
+    let clamped = limit.clamp(1, 500);
+    let parse_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<BridgeTask> {
+        let expected_str: String = row.get(6)?;
+        let links_str: String = row.get(7)?;
+        let password_opt: Option<String> = row.get(8)?;
+        Ok(BridgeTask {
+            task_id: row.get(0)?,
+            bridge_id: row.get(1)?,
+            session_id: row.get(2)?,
+            work_id: row.get(3)?,
+            post_id: row.get(4)?,
+            manifest_version: row.get(5)?,
+            expected: serde_json::from_str(&expected_str).unwrap_or_default(),
+            links: serde_json::from_str(&links_str).unwrap_or_default(),
+            password: password_opt.filter(|p| !p.is_empty()),
+            state: row.get(9)?,
+        })
+    };
+
+    let mut stmt = match conn.prepare_cached(QUERY) {
+        Ok(stmt) => stmt,
+        Err(_) => {
+            ensure_netdisk_bridge_schema(conn)?;
+            conn.prepare_cached(QUERY)?
+        }
+    };
+    let tasks = stmt
+        .query_map(params![BRIDGE_TASK_REMOVED, clamped], parse_row)?
+        .collect::<rusqlite::Result<Vec<BridgeTask>>>()?;
     Ok(tasks)
 }
 
-/// Freeze the identity set a task is expected to deliver.
-///
-/// The first report wins. A later report naming a different set describes a
-/// changed manifest, which is not something this code may silently adopt: the
-/// caller gets `false` and refuses to settle.
-fn freeze_task_expectations(
-    conn: &Connection,
-    task: &BridgeTask,
-    expected: &[String],
-) -> Result<bool> {
+fn clean_expected_ids(expected: &[String]) -> Vec<String> {
     let mut clean: Vec<String> = expected
         .iter()
         .map(|id| id.trim().to_string())
@@ -1359,18 +2289,270 @@ fn freeze_task_expectations(
         .collect();
     clean.sort();
     clean.dedup();
-    if clean.is_empty() {
+    clean
+}
+
+/// History-vetted placeholder classification for one task.
+///
+/// Any `link_id` ever observed as a real file (`is_confirmed_non_placeholder`)
+/// is recorded in `non_placeholders` and can never enter `placeholders`, even
+/// if a later snapshot re-reports the same `link_id` as an `OFFLINE` zero-byte
+/// `空文件夹!...` entry.
+#[derive(Debug, Clone, Default)]
+struct TaskPlaceholderState {
+    placeholders: BTreeSet<String>,
+    non_placeholders: BTreeSet<String>,
+}
+
+impl TaskPlaceholderState {
+    fn observe_records<'a>(&mut self, records: impl IntoIterator<Item = &'a BridgeLinkStatus>) {
+        for record in records {
+            let id = record.link_id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            if record.is_confirmed_non_placeholder() {
+                self.placeholders.remove(id);
+                self.non_placeholders.insert(id.to_string());
+            } else if record.is_empty_folder_placeholder() && !self.non_placeholders.contains(id) {
+                self.placeholders.insert(id.to_string());
+            }
+        }
+    }
+
+    fn is_placeholder_id(&self, id: &str) -> bool {
+        let trimmed = id.trim();
+        !trimmed.is_empty()
+            && self.placeholders.contains(trimmed)
+            && !self.non_placeholders.contains(trimmed)
+    }
+
+    fn is_vetted_placeholder(&self, record: &BridgeLinkStatus) -> bool {
+        record.is_empty_folder_placeholder() && self.is_placeholder_id(&record.link_id)
+    }
+}
+
+fn load_task_placeholder_state(
+    conn: &Connection,
+    bridge_id: &str,
+    task_id: &str,
+) -> Result<TaskPlaceholderState> {
+    let mut stmt = conn.prepare(
+        "SELECT records FROM netdisk_bridge_snapshots
+         WHERE bridge_id = ?1 AND task_id = ?2",
+    )?;
+    let rows = stmt.query_map(params![bridge_id, task_id], |row| row.get::<_, String>(0))?;
+    let mut state = TaskPlaceholderState::default();
+    for row in rows {
+        let raw = row?;
+        if let Ok(records) = serde_json::from_str::<Vec<BridgeLinkStatus>>(&raw) {
+            state.observe_records(records.iter());
+        }
+    }
+    Ok(state)
+}
+
+/// Remove proven empty-folder placeholder IDs from an expected ID set only when
+/// at least one real (non-placeholder) output remains. A task whose only links
+/// are placeholders preserves its set so settlement still fails closed.
+fn effective_expected_ids(ids: &[String], placeholders: &TaskPlaceholderState) -> Vec<String> {
+    let clean = clean_expected_ids(ids);
+    if placeholders.placeholders.is_empty() || clean.is_empty() {
+        return clean;
+    }
+    let filtered: Vec<String> = clean
+        .iter()
+        .filter(|id| !placeholders.is_placeholder_id(id))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        clean
+    } else {
+        filtered
+    }
+}
+
+/// Freeze the identity set a task is expected to deliver.
+///
+/// The first report wins. A later report naming a different set describes a
+/// changed manifest, which is not something this code may silently adopt: the
+/// caller gets `false` and refuses to settle. Proven synthetic empty-folder
+/// placeholders are excluded when at least one real output exists so they do
+/// not deadlock the real files.
+fn freeze_task_expectations(
+    conn: &Connection,
+    task: &BridgeTask,
+    expected: &[String],
+    placeholders: &TaskPlaceholderState,
+) -> Result<bool> {
+    let clean_incoming = clean_expected_ids(expected);
+    if clean_incoming.is_empty() {
         return Ok(task.expected.is_empty());
     }
+    let effective_incoming = effective_expected_ids(&clean_incoming, placeholders);
     if !task.expected.is_empty() {
-        return Ok(task.expected == clean);
+        let effective_frozen = effective_expected_ids(&task.expected, placeholders);
+        return Ok(effective_frozen == effective_incoming);
     }
     conn.execute(
         "UPDATE netdisk_bridge_tasks SET expected = ?1, updated_at = strftime('%s','now')
          WHERE task_id = ?2 AND expected = '[]'",
-        params![serde_json::to_string(&clean)?, task.task_id],
+        params![serde_json::to_string(&effective_incoming)?, task.task_id],
     )?;
     Ok(true)
+}
+
+#[derive(Debug, Clone)]
+struct SnapshotStateOverlay {
+    pages_seen: BTreeSet<u32>,
+    by_link: BTreeMap<String, BridgeLinkStatus>,
+    complete_persisted: bool,
+    settled: i64,
+}
+
+impl SnapshotStateOverlay {
+    fn from_existing(existing: Option<(String, String, i64, i64)>) -> Self {
+        let pages_seen = existing
+            .as_ref()
+            .and_then(|row| serde_json::from_str(&row.0).ok())
+            .unwrap_or_default();
+        let by_link = existing
+            .as_ref()
+            .and_then(|row| serde_json::from_str::<Vec<BridgeLinkStatus>>(&row.1).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|record| (record_key(&record), record))
+            .collect();
+        let complete_persisted = existing.as_ref().is_some_and(|row| row.2 == 1);
+        let settled = existing.as_ref().map(|row| row.3).unwrap_or(0);
+        Self {
+            pages_seen,
+            by_link,
+            complete_persisted,
+            settled,
+        }
+    }
+
+    fn apply_page(
+        &mut self,
+        page: &BridgeSnapshotPage,
+        placeholders: &mut TaskPlaceholderState,
+    ) -> SnapshotState {
+        placeholders.observe_records(self.by_link.values());
+        self.pages_seen.insert(page.page_index);
+        // Bound the cursor memory by the page count the snapshot's current
+        // `total_count` implies. The script recomputes its pagination from the
+        // links the package holds *now*; when links are removed mid-download the
+        // page count shrinks, and page indices the new layout can never re-send
+        // would otherwise stay in `pages_seen` forever — `contiguous`, which
+        // needs every index up to the maximum ever seen, could then never return
+        // to true and an otherwise-delivered task would never settle.
+        //
+        // The constant mirrors `GALLERY_PAGE_SIZE` in `netdisk_bridge_template.js`.
+        // If the script's page size ever grows past this bound, pruning a seen
+        // page only delays settlement until it re-arrives — it cannot complete a
+        // snapshot that is not actually whole.
+        const BRIDGE_SNAPSHOT_PAGE_SIZE: u64 = 100;
+        let highest_needed = (page.total_count as u64).div_ceil(BRIDGE_SNAPSHOT_PAGE_SIZE);
+        self.pages_seen
+            .retain(|index| (*index as u64) < highest_needed.max(1));
+
+        let mut changed = Vec::new();
+        for record in &page.records {
+            let key = record_key(record);
+            match self.by_link.get(&key) {
+                Some(previous) => {
+                    if previous.is_completed() && !record.is_completed() {
+                        continue;
+                    }
+                    // A link previously observed as a real file must never be
+                    // downgraded into a synthetic empty-folder placeholder in
+                    // the stored snapshot.
+                    if (previous.is_confirmed_non_placeholder()
+                        || placeholders
+                            .non_placeholders
+                            .contains(record.link_id.trim()))
+                        && record.is_empty_folder_placeholder()
+                    {
+                        continue;
+                    }
+                    if record_status_changed(previous, record) {
+                        changed.push(record.clone());
+                    }
+                    self.by_link.insert(key, record.clone());
+                }
+                None => {
+                    changed.push(record.clone());
+                    self.by_link.insert(key, record.clone());
+                }
+            }
+        }
+
+        let records: Vec<BridgeLinkStatus> = self.by_link.values().cloned().collect();
+        placeholders.observe_records(records.iter());
+        // The bridge is the only party that can say "this is the whole set", and it
+        // may only do so once every page it announced has arrived. `pages_seen` is
+        // therefore a real precondition, not decoration: a page that never arrives
+        // keeps the snapshot incomplete instead of letting the last page's word
+        // stand for the whole manifest.
+        let contiguous = match self.pages_seen.iter().copied().max() {
+            None => false,
+            Some(highest) => (0..=highest).all(|index| self.pages_seen.contains(&index)),
+        };
+        let all_pages_present = page.total_count > 0
+            && records.len() >= page.total_count as usize
+            && (0..highest_needed.max(1) as u32).all(|index| self.pages_seen.contains(&index));
+        // Older Event Scripter installs (<=2.5) leave `page.complete = false`
+        // whenever a package contains a synthetic OFFLINE empty-folder dummy
+        // link alongside finished real files. Only unlock completion when:
+        //   1. every announced page and record count has arrived,
+        //   2. at least one history-vetted synthetic empty-folder placeholder is
+        //      present (so normal incomplete snapshots without placeholders still
+        //      strictly require `page.complete == true`),
+        //   3. at least one real record is completed, and
+        //   4. every non-placeholder record is completed, safe, and not
+        //      blocked by extraction.
+        let placeholder_blocked_complete = all_pages_present
+            && records
+                .iter()
+                .any(|r| placeholders.is_vetted_placeholder(r))
+            && records
+                .iter()
+                .any(|r| !placeholders.is_vetted_placeholder(r) && r.is_completed())
+            && records.iter().all(|r| {
+                placeholders.is_vetted_placeholder(r)
+                    || (r.is_completed() && !r.unsafe_id && !r.extraction_blocks_import())
+            });
+        let complete = (page.complete
+            && contiguous
+            && (page.total_count == 0 || records.len() >= page.total_count as usize))
+            || placeholder_blocked_complete;
+        if complete {
+            self.complete_persisted = true;
+        }
+
+        SnapshotState {
+            complete,
+            records,
+            changed,
+        }
+    }
+}
+
+fn load_snapshot_row(
+    conn: &Connection,
+    bridge_id: &str,
+    task_id: &str,
+    snapshot_id: &str,
+) -> Result<Option<(String, String, i64, i64)>> {
+    conn.query_row(
+        "SELECT pages_seen, records, complete, settled FROM netdisk_bridge_snapshots
+         WHERE bridge_id = ?1 AND task_id = ?2 AND snapshot_id = ?3",
+        params![bridge_id, task_id, snapshot_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
+    .optional()
+    .map_err(Into::into)
 }
 
 /// Merge one page into its snapshot and report the merged state.
@@ -1382,80 +2564,11 @@ fn merge_snapshot_page(
     conn: &Connection,
     bridge_id: &str,
     page: &BridgeSnapshotPage,
+    placeholders: &mut TaskPlaceholderState,
 ) -> Result<SnapshotState> {
-    let existing: Option<(String, String, i64, i64)> = conn
-        .query_row(
-            "SELECT pages_seen, records, complete, settled FROM netdisk_bridge_snapshots
-             WHERE bridge_id = ?1 AND task_id = ?2 AND snapshot_id = ?3",
-            params![bridge_id, page.job_id, page.snapshot_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()?;
-
-    let mut pages_seen: BTreeSet<u32> = existing
-        .as_ref()
-        .and_then(|row| serde_json::from_str(&row.0).ok())
-        .unwrap_or_default();
-    let mut by_link: BTreeMap<String, BridgeLinkStatus> = existing
-        .as_ref()
-        .and_then(|row| serde_json::from_str::<Vec<BridgeLinkStatus>>(&row.1).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|record| (record_key(&record), record))
-        .collect();
-
-    pages_seen.insert(page.page_index);
-    // Bound the cursor memory by the page count the snapshot's current
-    // `total_count` implies. The script recomputes its pagination from the
-    // links the package holds *now*; when links are removed mid-download the
-    // page count shrinks, and page indices the new layout can never re-send
-    // would otherwise stay in `pages_seen` forever — `contiguous`, which
-    // needs every index up to the maximum ever seen, could then never return
-    // to true and an otherwise-delivered task would never settle.
-    //
-    // The constant mirrors `GALLERY_PAGE_SIZE` in `netdisk_bridge_template.js`.
-    // If the script's page size ever grows past this bound, pruning a seen
-    // page only delays settlement until it re-arrives — it cannot complete a
-    // snapshot that is not actually whole.
-    const BRIDGE_SNAPSHOT_PAGE_SIZE: u64 = 100;
-    let highest_needed = ((page.total_count.max(0) as u64) + BRIDGE_SNAPSHOT_PAGE_SIZE - 1)
-        / BRIDGE_SNAPSHOT_PAGE_SIZE;
-    pages_seen.retain(|index| (*index as u64) < highest_needed.max(1));
-    let mut changed = Vec::new();
-    for record in &page.records {
-        let key = record_key(record);
-        match by_link.get(&key) {
-            Some(previous) => {
-                if previous.is_completed() && !record.is_completed() {
-                    continue;
-                }
-                if record_status_changed(previous, record) {
-                    changed.push(record.clone());
-                }
-                by_link.insert(key, record.clone());
-            }
-            None => {
-                changed.push(record.clone());
-                by_link.insert(key, record.clone());
-            }
-        }
-    }
-
-    let records: Vec<BridgeLinkStatus> = by_link.into_values().collect();
-    // The bridge is the only party that can say "this is the whole set", and it
-    // may only do so once every page it announced has arrived. `pages_seen` is
-    // therefore a real precondition, not decoration: a page that never arrives
-    // keeps the snapshot incomplete instead of letting the last page's word
-    // stand for the whole manifest.
-    let contiguous = match pages_seen.iter().copied().max() {
-        None => false,
-        Some(highest) => (0..=highest).all(|index| pages_seen.contains(&index)),
-    };
-    let complete = page.complete
-        && contiguous
-        && (page.total_count == 0 || records.len() >= page.total_count as usize);
-
-    let settled = existing.as_ref().map(|row| row.3).unwrap_or(0);
+    let existing = load_snapshot_row(conn, bridge_id, &page.job_id, &page.snapshot_id)?;
+    let mut overlay = SnapshotStateOverlay::from_existing(existing);
+    let state = overlay.apply_page(page, placeholders);
 
     conn.execute(
         "INSERT INTO netdisk_bridge_snapshots
@@ -1473,18 +2586,14 @@ fn merge_snapshot_page(
             bridge_id,
             page.job_id,
             page.snapshot_id,
-            serde_json::to_string(&pages_seen)?,
-            serde_json::to_string(&records)?,
-            complete as i64,
-            settled
+            serde_json::to_string(&overlay.pages_seen)?,
+            serde_json::to_string(&state.records)?,
+            state.complete as i64,
+            overlay.settled
         ],
     )?;
 
-    Ok(SnapshotState {
-        complete,
-        records,
-        changed,
-    })
+    Ok(state)
 }
 
 /// The identity of one record within a snapshot. JD's link UUID when it is
@@ -1501,6 +2610,7 @@ fn record_key(record: &BridgeLinkStatus) -> String {
 fn record_status_changed(previous: &BridgeLinkStatus, current: &BridgeLinkStatus) -> bool {
     previous.status != current.status
         || previous.finished != current.finished
+        || previous.skipped != current.skipped
         || previous.download_path != current.download_path
         // A failure that only adds an error (or an extraction verdict) is a
         // change worth an event: without these the transition was silent and
@@ -1544,6 +2654,111 @@ struct SettlementVerdict {
     settle: bool,
     reason: String,
     outputs: Vec<String>,
+    settled_expected: Vec<String>,
+}
+
+fn bridge_table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
+        |row| row.get(0),
+    )?;
+    Ok(exists > 0)
+}
+
+fn is_regular_non_symlink_under_dir(candidate: &Path, dir: &Path) -> bool {
+    if candidate
+        .components()
+        .any(|component| component == std::path::Component::ParentDir)
+    {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(candidate) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok((canon_candidate, canon_dir)) = crate::fs_util::safe_canonicalize(candidate)
+        .and_then(|cand| crate::fs_util::safe_canonicalize(dir).map(|base| (cand, base)))
+    else {
+        return false;
+    };
+    canon_candidate != canon_dir && canon_candidate.starts_with(&canon_dir)
+}
+
+pub(crate) fn task_submitted_staging_dir(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<Option<PathBuf>> {
+    if !bridge_table_exists(conn, "netdisk_bridge_commands")? {
+        return Ok(None);
+    }
+    let submitted: Option<String> = conn
+        .query_row(
+            "SELECT params FROM netdisk_bridge_commands WHERE job_id=?1 AND action='add_links' ORDER BY id DESC LIMIT 1",
+            [task_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    submitted
+        .map(|raw| -> Result<Option<PathBuf>> {
+            let value: serde_json::Value = serde_json::from_str(&raw)?;
+            Ok(value
+                .get("destinationFolder")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && validate_download_directory(v, "暂存目录").is_ok())
+                .map(PathBuf::from))
+        })
+        .transpose()
+        .map(|opt| opt.flatten())
+}
+
+fn configured_netdisk_staging_dir(conn: &Connection) -> Result<Option<PathBuf>> {
+    let settings = load_netdisk_settings(conn)?;
+    let trimmed = settings.staging_dir.trim();
+    if trimmed.is_empty() || validate_download_directory(trimmed, "暂存目录").is_err() {
+        return Ok(None);
+    }
+    Ok(Some(PathBuf::from(trimmed)))
+}
+
+/// Check whether `candidate` is a regular non-symlink file inside the authorized
+/// staging folder of a known Netdisk bridge task (`destinationFolder` when
+/// submitted, otherwise configured `netdisk_staging_dir`).
+pub(crate) fn path_in_task_staging_dir(
+    conn: &Connection,
+    task_id: &str,
+    bridge_id: Option<&str>,
+    candidate: &Path,
+) -> Result<bool> {
+    let trimmed_task = task_id.trim();
+    if trimmed_task.is_empty() || !bridge_table_exists(conn, "netdisk_bridge_tasks")? {
+        return Ok(false);
+    }
+    let task_bridge: Option<String> = conn
+        .query_row(
+            "SELECT bridge_id FROM netdisk_bridge_tasks WHERE task_id = ?1",
+            params![trimmed_task],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(task_bridge) = task_bridge else {
+        return Ok(false);
+    };
+    if let Some(expected_bridge) = bridge_id {
+        if task_bridge != expected_bridge {
+            return Ok(false);
+        }
+    }
+    if let Some(submitted_dir) = task_submitted_staging_dir(conn, trimmed_task)? {
+        return Ok(is_regular_non_symlink_under_dir(candidate, &submitted_dir));
+    }
+    if let Some(configured_dir) = configured_netdisk_staging_dir(conn)? {
+        return Ok(is_regular_non_symlink_under_dir(candidate, &configured_dir));
+    }
+    Ok(false)
 }
 
 /// Decide whether a completed snapshot may settle its task.
@@ -1552,6 +2767,7 @@ struct SettlementVerdict {
 /// previous implementation: a task identified by a guessed row, a version read
 /// from the post's *current* manifest, and a single output treated as proof of a
 /// whole delivery.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_settlement(
     conn: &Connection,
     bridge_id: &str,
@@ -1559,12 +2775,14 @@ fn evaluate_settlement(
     task: &BridgeTask,
     page: &BridgeSnapshotPage,
     state: &SnapshotState,
+    known_placeholders: &TaskPlaceholderState,
     roots: &MediaRoots,
 ) -> Result<SettlementVerdict> {
     let refuse = |reason: &str| SettlementVerdict {
         settle: false,
         reason: reason.to_string(),
         outputs: Vec::new(),
+        settled_expected: Vec::new(),
     };
 
     if task.bridge_id != bridge_id {
@@ -1582,47 +2800,54 @@ fn evaluate_settlement(
     if task.expected.is_empty() {
         return Ok(refuse("桥接尚未回报解析出的输出身份集合"));
     }
+    let mut placeholders = known_placeholders.clone();
+    placeholders.observe_records(state.records.iter());
+    let expected_real: Vec<String> = task
+        .expected
+        .iter()
+        .filter(|id| !placeholders.is_placeholder_id(id))
+        .cloned()
+        .collect();
+    if expected_real.is_empty() {
+        return Ok(refuse("回执未证明任何输出"));
+    }
     let mut reported: Vec<String> = state
         .records
         .iter()
+        .filter(|record| !placeholders.is_vetted_placeholder(record))
         .map(|record| record.link_id.trim().to_string())
         .filter(|id| !id.is_empty())
         .collect();
     reported.sort();
     reported.dedup();
-    if reported != task.expected {
+    if reported != expected_real {
         return Ok(refuse("快照的输出身份集合与冻结集合不一致"));
     }
 
-    let current_version: Option<i64> = conn
-        .query_row(
-            "SELECT manifest_version FROM kemono_posts WHERE id = ?1",
-            params![task.post_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(current_version) = current_version else {
-        return Ok(refuse("任务对应的作品已不存在"));
+    let expectations = if task.post_id > 0 {
+        let current_version: Option<i64> = conn
+            .query_row(
+                "SELECT manifest_version FROM kemono_posts WHERE id = ?1",
+                params![task.post_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current_version) = current_version else {
+            return Ok(refuse("任务对应的作品已不存在"));
+        };
+        if current_version != task.manifest_version {
+            return Ok(refuse("回执针对的清单版本已过期"));
+        }
+        manifest_file_expectations(conn, task.post_id)?
+    } else {
+        Vec::new()
     };
-    if current_version != task.manifest_version {
-        return Ok(refuse("回执针对的清单版本已过期"));
-    }
-
-    let expectations = manifest_file_expectations(conn, task.post_id)?;
-    let submitted: Option<String> = conn.query_row(
-        "SELECT params FROM netdisk_bridge_commands WHERE job_id=?1 AND action='add_links' ORDER BY id DESC LIMIT 1",
-        [&task.task_id], |r|r.get(0)).optional()?;
-    let staging = submitted
-        .map(|raw| -> Result<Option<PathBuf>> {
-            let value: serde_json::Value = serde_json::from_str(&raw)?;
-            Ok(value
-                .get("destinationFolder")
-                .and_then(|v| v.as_str())
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from))
-        })
-        .transpose()?
-        .flatten();
+    let staging = task_submitted_staging_dir(conn, &task.task_id)?;
+    let configured_staging = if staging.is_none() {
+        configured_netdisk_staging_dir(conn)?
+    } else {
+        None
+    };
     let by_link: BTreeMap<String, &BridgeLinkStatus> = state
         .records
         .iter()
@@ -1630,7 +2855,7 @@ fn evaluate_settlement(
         .collect();
 
     let mut outputs = Vec::new();
-    for expected_id in &task.expected {
+    for expected_id in &expected_real {
         let Some(record) = by_link.get(expected_id) else {
             return Ok(refuse("冻结清单中仍有未回报的输出"));
         };
@@ -1652,16 +2877,14 @@ fn evaluate_settlement(
         }
         let candidate = PathBuf::from(path);
         if let Some(staging) = staging.as_ref() {
-            let under_staging = candidate.starts_with(staging)
-                && crate::fs_util::safe_canonicalize(&candidate)
-                    .ok()
-                    .zip(crate::fs_util::safe_canonicalize(staging).ok())
-                    .is_some_and(|(path, dir)| path.starts_with(dir));
-            if !under_staging {
+            if !is_regular_non_symlink_under_dir(&candidate, staging) {
                 return Ok(refuse("输出不在本任务的暂存目录内"));
             }
-        }
-        if !path_under_authorized_roots(&candidate, roots) {
+        } else if configured_staging
+            .as_ref()
+            .is_none_or(|dir| !is_regular_non_symlink_under_dir(&candidate, dir))
+            && !path_under_authorized_roots(&candidate, roots)
+        {
             return Ok(refuse("输出路径不在授权媒体根内"));
         }
         let metadata = match std::fs::symlink_metadata(&candidate) {
@@ -1712,6 +2935,7 @@ fn evaluate_settlement(
         settle: true,
         reason: String::new(),
         outputs,
+        settled_expected: expected_real,
     })
 }
 
@@ -2076,26 +3300,37 @@ fn settle_bridge_command(
     if trimmed.is_empty() {
         return Ok(());
     }
-    let previous: Option<(i64, String)> = conn
+    let previous: Option<(String, i64, String, String)> = conn
         .query_row(
-            "SELECT attempts, COALESCE(last_error, '') FROM netdisk_bridge_commands
+            "SELECT status, attempts, COALESCE(last_error, ''), action FROM netdisk_bridge_commands
              WHERE bridge_id = ?1 AND command_id = ?2",
             params![bridge_id, trimmed],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let Some((attempts, last_error)) = previous else {
+    let Some((status, attempts, last_error, action)) = previous else {
         return Ok(());
     };
+    // Confirmed is terminal: a late failure or duplicate ack (for instance an
+    // in-flight `add_links` reply after `remove_bridge_task` superseded it)
+    // must never resurrect or downgrade a confirmed command.
+    if status == BRIDGE_COMMAND_CONFIRMED {
+        return Ok(());
+    }
     let recorded_failure = !last_error.trim().is_empty();
     if from_ack && recorded_failure {
         return Ok(());
     }
-    let (next, error_to_store) = if ok {
+    let remove_already_absent =
+        !ok && action == "remove" && detail.trim() == "task has no download links";
+    let (next, error_to_store) = if ok || remove_already_absent {
         if detail == "duplicate" && recorded_failure {
             (BRIDGE_COMMAND_UNCERTAIN, last_error)
         } else {
-            (BRIDGE_COMMAND_CONFIRMED, detail.to_string())
+            // Never store non-empty success details (JD job id, "already absent")
+            // in `last_error`, so later duplicate checks cannot misclassify them
+            // as prior failures.
+            (BRIDGE_COMMAND_CONFIRMED, String::new())
         }
     } else if attempts >= BRIDGE_COMMAND_ATTEMPT_CAP {
         (BRIDGE_COMMAND_UNCERTAIN, detail.to_string())
@@ -2106,7 +3341,7 @@ fn settle_bridge_command(
         "UPDATE netdisk_bridge_commands
          SET status = ?1, last_error = ?2,
              completed_at = CASE WHEN ?1 = ?3 THEN strftime('%s','now') ELSE completed_at END
-         WHERE bridge_id = ?4 AND command_id = ?5",
+         WHERE bridge_id = ?4 AND command_id = ?5 AND status != ?3",
         params![
             next,
             error_to_store,
@@ -2123,6 +3358,61 @@ fn log_bridge_event(conn: &Connection, level: &str, kind: &str, message: &str, d
         "INSERT INTO pawchive_events (created_at, level, kind, message, detail)
          VALUES (strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?1, ?2, ?3, ?4)",
         params![level, kind, message, detail],
+    );
+}
+
+fn bridge_event_dedup_key(task_id: Option<&str>) -> String {
+    match task_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => format!("task:{id}"),
+        None => "bridge:unidentified".to_string(),
+    }
+}
+
+fn clear_bridge_event_dedup(conn: &Connection, task_id: &str) {
+    let key = bridge_event_dedup_key(Some(task_id));
+    let _ = conn.execute(
+        "DELETE FROM netdisk_bridge_event_state WHERE dedup_key = ?1",
+        params![key],
+    );
+}
+
+/// Record a bridge event only when `(kind, message, detail)` differs from the
+/// last recorded warning for `dedup_key` (O(1) PK lookup on
+/// `netdisk_bridge_event_state`, never scanning `pawchive_events`).
+fn log_bridge_event_deduped(
+    conn: &Connection,
+    dedup_key: &str,
+    level: &str,
+    kind: &str,
+    message: &str,
+    detail: &str,
+) {
+    let unchanged = conn
+        .query_row(
+            "SELECT last_kind = ?2 AND last_message = ?3 AND last_detail = ?4
+             FROM netdisk_bridge_event_state
+             WHERE dedup_key = ?1",
+            params![dedup_key, kind, message, detail],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some_and(|matched| matched == 1);
+    if unchanged {
+        return;
+    }
+    log_bridge_event(conn, level, kind, message, detail);
+    let _ = conn.execute(
+        "INSERT INTO netdisk_bridge_event_state
+             (dedup_key, last_kind, last_message, last_detail, updated_at)
+         VALUES (?1, ?2, ?3, ?4, strftime('%s','now'))
+         ON CONFLICT(dedup_key) DO UPDATE SET
+             last_kind = excluded.last_kind,
+             last_message = excluded.last_message,
+             last_detail = excluded.last_detail,
+             updated_at = excluded.updated_at",
+        params![dedup_key, kind, message, detail],
     );
 }
 
@@ -2180,11 +3470,13 @@ pub fn process_bridge_exchange(
         }
         let mut response: BridgeExchangeResponse = serde_json::from_str(&stored_response)?;
         response.replayed = true;
+        response.script_revision = bridge_script_revision().to_string();
         return Ok(response);
     }
 
     let trusted = {
-        let tx = conn.unchecked_transaction()?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         record_bridge_session(&tx, payload)?;
         if payload.capabilities.is_some() {
             adopt_bridge_tasks(&tx, &payload.bridge_id, &payload.session_id)?;
@@ -2193,13 +3485,100 @@ pub fn process_bridge_exchange(
         bridge_capabilities_trusted(conn, &payload.bridge_id)?
     };
 
+    // Phase A: perform read-only snapshot projection and filesystem settlement
+    // verification (stat / safe_canonicalize / BLAKE3) BEFORE opening the
+    // single IMMEDIATE transaction so disk I/O never stalls SQLite writers or
+    // leaves dispatched commands committed ahead of settlement/response storage.
+    let mut preview_tasks: HashMap<String, BridgeTask> = HashMap::new();
+    let mut preview_snapshots: HashMap<(String, String), SnapshotStateOverlay> = HashMap::new();
+    let mut preview_placeholders: HashMap<String, TaskPlaceholderState> = HashMap::new();
+    let mut phase_a_verdicts: HashMap<usize, SettlementVerdict> = HashMap::new();
+    for (page_idx, page) in payload.pages.iter().enumerate() {
+        let job_id = page.job_id.trim();
+        let snapshot_id = page.snapshot_id.trim();
+        if job_id.is_empty() || snapshot_id.is_empty() {
+            continue;
+        }
+        let task = if let Some(cached) = preview_tasks.get(job_id) {
+            Some(cached.clone())
+        } else {
+            let loaded = load_bridge_task(conn, job_id)?;
+            if let Some(ref t) = loaded {
+                preview_tasks.insert(job_id.to_string(), t.clone());
+            }
+            loaded
+        };
+        let Some(task) = task else {
+            continue;
+        };
+        if task.bridge_id != payload.bridge_id
+            || task.state == BRIDGE_TASK_SETTLED
+            || task.state == BRIDGE_TASK_REMOVED
+        {
+            continue;
+        }
+        let placeholders = match preview_placeholders.entry(job_id.to_string()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                load_task_placeholder_state(conn, &payload.bridge_id, job_id)?,
+            ),
+        };
+        let key = (job_id.to_string(), snapshot_id.to_string());
+        let overlay = match preview_snapshots.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let existing = load_snapshot_row(conn, &payload.bridge_id, job_id, snapshot_id)?;
+                entry.insert(SnapshotStateOverlay::from_existing(existing))
+            }
+        };
+        placeholders.observe_records(overlay.by_link.values());
+        placeholders.observe_records(page.records.iter());
+        if !page.expected.is_empty() {
+            let clean = clean_expected_ids(&page.expected);
+            if !clean.is_empty() {
+                let effective_incoming = effective_expected_ids(&clean, placeholders);
+                if task.expected.is_empty() {
+                    if let Some(cached) = preview_tasks.get_mut(job_id) {
+                        cached.expected = effective_incoming;
+                    }
+                } else {
+                    let effective_frozen = effective_expected_ids(&task.expected, placeholders);
+                    if effective_frozen != effective_incoming {
+                        continue;
+                    }
+                }
+            }
+        }
+        let state = overlay.apply_page(page, placeholders);
+        if !state.complete || !trusted {
+            continue;
+        }
+        let refreshed_task = preview_tasks.get(job_id).unwrap_or(&task);
+        let verdict = evaluate_settlement(
+            conn,
+            &payload.bridge_id,
+            &payload.session_id,
+            refreshed_task,
+            page,
+            &state,
+            placeholders,
+            roots,
+        )?;
+        phase_a_verdicts.insert(page_idx, verdict);
+    }
+
     let mut settled_receipts = 0usize;
     let mut errors = 0usize;
     let mut rejected = 0usize;
-    let mut settlements: Vec<(BridgeTask, Vec<String>)> = Vec::new();
+    let mut settlements: Vec<(BridgeTask, Vec<String>, Vec<String>)> = Vec::new();
 
     {
-        let tx = conn.unchecked_transaction()?;
+        // Phase B: atomically persist command outcomes, frozen expectations,
+        // snapshot merges, settled receipts/task states, newly dispatched
+        // commands, start directives, and cached exchange response in one
+        // IMMEDIATE transaction.
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
 
         // Outcomes before receipts: the results loop is the only writer that
         // may record a failure, and the acks loop must see it so the ack that
@@ -2218,11 +3597,13 @@ pub fn process_bridge_exchange(
             settle_bridge_command(&tx, &payload.bridge_id, command_id, true, "", true)?;
         }
 
-        for page in &payload.pages {
+        for (page_idx, page) in payload.pages.iter().enumerate() {
             if page.job_id.trim().is_empty() || page.snapshot_id.trim().is_empty() {
                 rejected += 1;
-                log_bridge_event(
+                let dedup_key = bridge_event_dedup_key(None);
+                log_bridge_event_deduped(
                     &tx,
+                    &dedup_key,
                     "warn",
                     "bridge_report_unidentified",
                     "本地桥回报了没有任务身份或快照身份的清单页",
@@ -2230,23 +3611,27 @@ pub fn process_bridge_exchange(
                 );
                 continue;
             }
-            let Some(task) = load_bridge_task(&tx, page.job_id.trim())? else {
+            let job_id = page.job_id.trim();
+            let dedup_key = bridge_event_dedup_key(Some(job_id));
+            let Some(task) = load_bridge_task(&tx, job_id)? else {
                 // A report for a task Gallery never issued is refused, not
                 // guessed at. This is the path a numeric UUID used to take.
                 rejected += 1;
-                log_bridge_event(
+                log_bridge_event_deduped(
                     &tx,
+                    &dedup_key,
                     "warn",
                     "bridge_report_unpaired",
-                    &format!("本地桥回报了未登记的任务 {}", page.job_id.trim()),
+                    &format!("本地桥回报了未登记的任务 {job_id}"),
                     &page.snapshot_id,
                 );
                 continue;
             };
             if task.bridge_id != payload.bridge_id {
                 rejected += 1;
-                log_bridge_event(
+                log_bridge_event_deduped(
                     &tx,
+                    &dedup_key,
                     "warn",
                     "bridge_report_foreign_bridge",
                     &format!("任务 {} 属于另一台下载器", task.task_id),
@@ -2254,12 +3639,19 @@ pub fn process_bridge_exchange(
                 );
                 continue;
             }
+            if task.state == BRIDGE_TASK_REMOVED {
+                continue;
+            }
+            let mut placeholders =
+                load_task_placeholder_state(&tx, &payload.bridge_id, &task.task_id)?;
+            placeholders.observe_records(page.records.iter());
             if !page.expected.is_empty() {
-                let frozen = freeze_task_expectations(&tx, &task, &page.expected)?;
+                let frozen = freeze_task_expectations(&tx, &task, &page.expected, &placeholders)?;
                 if !frozen {
                     rejected += 1;
-                    log_bridge_event(
+                    log_bridge_event_deduped(
                         &tx,
+                        &dedup_key,
                         "warn",
                         "bridge_report_manifest_changed",
                         &format!("任务 {} 的输出身份集合已变化，保持冻结集合", task.task_id),
@@ -2269,18 +3661,20 @@ pub fn process_bridge_exchange(
                 }
             }
             if task.state == BRIDGE_TASK_SETTLED {
-                // The script reports every package it still holds on every
-                // tick, and with cleanup-after-import off a settled package
-                // never leaves JD. Re-running settlement would re-stat and
-                // re-hash the outputs each tick only to arrive at the
-                // "duplicate" verdict the task already has. The identity
-                // freeze above still runs first, so a package that changed
-                // after delivery keeps its warn event.
                 continue;
             }
-            let state = merge_snapshot_page(&tx, &payload.bridge_id, page)?;
+            let state = merge_snapshot_page(&tx, &payload.bridge_id, page, &mut placeholders)?;
+            if !state.changed.is_empty() {
+                clear_bridge_event_dedup(&tx, &task.task_id);
+            }
+            let has_real_record = state
+                .records
+                .iter()
+                .any(|record| !placeholders.is_vetted_placeholder(record));
             for record in &state.changed {
-                if record.is_failed() {
+                if record.is_failed()
+                    && !(has_real_record && placeholders.is_vetted_placeholder(record))
+                {
                     errors += 1;
                     let detail = record
                         .error
@@ -2299,11 +3693,12 @@ pub fn process_bridge_exchange(
             if !state.complete {
                 continue;
             }
-            let task = load_bridge_task(&tx, page.job_id.trim())?.unwrap_or(task);
+            let task = load_bridge_task(&tx, job_id)?.unwrap_or(task);
             if !trusted {
                 rejected += 1;
-                log_bridge_event(
+                log_bridge_event_deduped(
                     &tx,
+                    &dedup_key,
                     "warn",
                     "bridge_capability_unverified",
                     &format!("本地桥脚本能力未通过握手校验，任务 {} 不结算", task.task_id),
@@ -2311,21 +3706,27 @@ pub fn process_bridge_exchange(
                 );
                 continue;
             }
-            let verdict = evaluate_settlement(
-                &tx,
-                &payload.bridge_id,
-                &payload.session_id,
-                &task,
-                page,
-                &state,
-                roots,
-            )?;
-            if verdict.settle {
-                settlements.push((task, verdict.outputs));
-            } else {
+
+            let Some(verdict) = phase_a_verdicts.remove(&page_idx) else {
                 rejected += 1;
-                log_bridge_event(
+                log_bridge_event_deduped(
                     &tx,
+                    &dedup_key,
+                    "warn",
+                    "bridge_receipt_rejected",
+                    &format!(
+                        "本地桥任务 {} 的回执未结算：任务状态在并发事务间发生变化，等待重试",
+                        task.task_id
+                    ),
+                    &page.snapshot_id,
+                );
+                continue;
+            };
+            if !verdict.settle {
+                rejected += 1;
+                log_bridge_event_deduped(
+                    &tx,
+                    &dedup_key,
                     "warn",
                     "bridge_receipt_rejected",
                     &format!(
@@ -2334,13 +3735,79 @@ pub fn process_bridge_exchange(
                     ),
                     &page.snapshot_id,
                 );
+                continue;
             }
+
+            // Re-verify invariants inside the IMMEDIATE write transaction so a
+            // concurrent session adoption, manifest change, or snapshot edit
+            // between Phase A and Phase B cannot bypass verification.
+            let expected_real: Vec<String> = task
+                .expected
+                .iter()
+                .filter(|id| !placeholders.is_placeholder_id(id))
+                .cloned()
+                .collect();
+            let mut reported: Vec<String> = state
+                .records
+                .iter()
+                .filter(|record| !placeholders.is_vetted_placeholder(record))
+                .map(|record| record.link_id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect();
+            reported.sort();
+            reported.dedup();
+            let post_version_ok = if task.post_id > 0 {
+                tx.query_row(
+                    "SELECT manifest_version FROM kemono_posts WHERE id = ?1",
+                    params![task.post_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some_and(|v| v == task.manifest_version)
+            } else {
+                true
+            };
+            let current_completed_paths: BTreeSet<&str> = state
+                .records
+                .iter()
+                .filter(|r| r.is_completed())
+                .map(|r| r.download_path.trim())
+                .filter(|p| !p.is_empty())
+                .collect();
+            let outputs_still_present = !verdict.outputs.is_empty()
+                && verdict
+                    .outputs
+                    .iter()
+                    .all(|p| current_completed_paths.contains(p.as_str()));
+            if task.bridge_id != payload.bridge_id
+                || task.session_id != payload.session_id
+                || (page.manifest_version != 0 && page.manifest_version != task.manifest_version)
+                || task.expected.is_empty()
+                || expected_real.is_empty()
+                || reported != expected_real
+                || verdict.settled_expected != expected_real
+                || !post_version_ok
+                || !outputs_still_present
+            {
+                rejected += 1;
+                log_bridge_event_deduped(
+                    &tx,
+                    &dedup_key,
+                    "warn",
+                    "bridge_receipt_rejected",
+                    &format!(
+                        "本地桥任务 {} 的回执未结算：事务核验期间任务状态或清单已变化",
+                        task.task_id
+                    ),
+                    &page.snapshot_id,
+                );
+                continue;
+            }
+
+            settlements.push((task, verdict.outputs, verdict.settled_expected));
         }
 
-        let commands = dispatch_bridge_commands(&tx, &payload.bridge_id)?;
-        tx.commit()?;
-
-        for (task, outputs) in &settlements {
+        for (task, outputs, settled_expected) in &settlements {
             let receipt = ExternalReceipt {
                 post_id: task.post_id,
                 manifest_version: task.manifest_version,
@@ -2353,72 +3820,71 @@ pub fn process_bridge_exchange(
             let bridge = ExternalBridge {
                 bridge_id: payload.bridge_id.clone(),
             };
-            match record_external_receipt(conn, &receipt, roots, Some(&bridge)) {
-                Ok(ReceiptOutcome::Recorded) => {
+            let dedup_key = bridge_event_dedup_key(Some(&task.task_id));
+            match record_external_receipt(&tx, &receipt, roots, Some(&bridge))? {
+                ReceiptOutcome::Recorded => {
                     settled_receipts += 1;
-                    conn.execute(
+                    let settled_expected_json = serde_json::to_string(settled_expected)?;
+                    tx.execute(
                         "UPDATE netdisk_bridge_tasks
-                         SET state = ?1, updated_at = strftime('%s','now')
-                         WHERE task_id = ?2",
-                        params![BRIDGE_TASK_SETTLED, task.task_id],
+                         SET state = ?1, expected = ?2, updated_at = strftime('%s','now')
+                         WHERE task_id = ?3",
+                        params![BRIDGE_TASK_SETTLED, settled_expected_json, task.task_id],
                     )?;
+                    clear_bridge_event_dedup(&tx, &task.task_id);
                 }
-                Ok(ReceiptOutcome::Duplicate) => {
-                    conn.execute(
+                ReceiptOutcome::Duplicate => {
+                    let settled_expected_json = serde_json::to_string(settled_expected)?;
+                    tx.execute(
                         "UPDATE netdisk_bridge_tasks
-                         SET state = ?1, updated_at = strftime('%s','now')
-                         WHERE task_id = ?2",
-                        params![BRIDGE_TASK_SETTLED, task.task_id],
+                         SET state = ?1, expected = ?2, updated_at = strftime('%s','now')
+                         WHERE task_id = ?3",
+                        params![BRIDGE_TASK_SETTLED, settled_expected_json, task.task_id],
                     )?;
+                    clear_bridge_event_dedup(&tx, &task.task_id);
                 }
-                Ok(ReceiptOutcome::Stale) => {
-                    log_bridge_event(
-                        conn,
+                ReceiptOutcome::Stale => {
+                    log_bridge_event_deduped(
+                        &tx,
+                        &dedup_key,
                         "warn",
                         "bridge_receipt_stale",
                         &format!("本地桥任务 {} 的回执版本已过期，仅留作历史", task.task_id),
                         "",
                     );
                 }
-                Ok(ReceiptOutcome::Rejected(reason)) => {
+                ReceiptOutcome::Rejected(reason) => {
                     errors += 1;
-                    log_bridge_event(
-                        conn,
+                    log_bridge_event_deduped(
+                        &tx,
+                        &dedup_key,
                         "warn",
                         "bridge_receipt_rejected",
                         &format!("本地桥任务 {} 的回执被拒：{reason}", task.task_id),
                         "",
                     );
                 }
-                Ok(ReceiptOutcome::NotFound) => {
+                ReceiptOutcome::NotFound => {
                     errors += 1;
-                    log_bridge_event(
-                        conn,
+                    log_bridge_event_deduped(
+                        &tx,
+                        &dedup_key,
                         "warn",
                         "bridge_receipt_not_found",
                         &format!("本地桥任务 {} 的目标作品不存在", task.task_id),
                         "",
                     );
                 }
-                Err(error) => {
-                    errors += 1;
-                    log_bridge_event(
-                        conn,
-                        "error",
-                        "bridge_receipt_error",
-                        &format!("本地桥任务 {} 的回执处理失败：{error}", task.task_id),
-                        "",
-                    );
-                }
             }
         }
-        conn.execute(
+        tx.execute(
             "UPDATE netdisk_bridge_snapshots SET settled = 1
              WHERE bridge_id = ?1 AND settled = 0 AND complete = 1
                AND task_id IN (SELECT task_id FROM netdisk_bridge_tasks WHERE state = ?2)",
             params![payload.bridge_id, BRIDGE_TASK_SETTLED],
         )?;
 
+        let commands = dispatch_bridge_commands(&tx, &payload.bridge_id)?;
         let response = BridgeExchangeResponse {
             // `ok` answers the exchange, not the report content: the script
             // drops every pending command for a tick it reads as rejected, so
@@ -2432,10 +3898,12 @@ pub fn process_bridge_exchange(
             errors,
             rejected,
             replayed: false,
+            script_revision: bridge_script_revision().to_string(),
             commands,
-            tasks: start_directives(conn, &payload.bridge_id)?,
+            tasks: start_directives(&tx, &payload.bridge_id)?,
         };
-        store_bridge_response(conn, payload, &digest, &response)?;
+        store_bridge_response(&tx, payload, &digest, &response)?;
+        tx.commit()?;
         Ok(response)
     }
 }

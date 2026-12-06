@@ -13,14 +13,16 @@ impl<'a> Iterator for NaturalChunkIter<'a> {
     type Item = NaturalChunk<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let first = self.rest.chars().next()?;
+        let bytes = self.rest.as_bytes();
+        let &first = bytes.first()?;
         let is_digit = first.is_ascii_digit();
-        let split_at = self
-            .rest
-            .char_indices()
-            .find(|&(_, ch)| ch.is_ascii_digit() != is_digit)
-            .map(|(idx, _)| idx)
-            .unwrap_or(self.rest.len());
+        // ASCII digits 0x30..=0x39 never appear inside multibyte UTF-8
+        // sequences, so scanning raw bytes always lands on a valid char
+        // boundary while avoiding UTF-8 decoding overhead.
+        let mut split_at = 1;
+        while split_at < bytes.len() && bytes[split_at].is_ascii_digit() == is_digit {
+            split_at += 1;
+        }
         let (chunk, remainder) = self.rest.split_at(split_at);
         self.rest = remainder;
         if is_digit {

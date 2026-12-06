@@ -182,6 +182,12 @@ impl MediaRoots {
 /// authorized, canonical root before touching the filesystem.
 pub(crate) fn authorized_media_path(roots: &MediaRoots, path: &str) -> Result<PathBuf> {
     let mapped = roots.map_to_real(path)?;
+    if is_persistent_data_path(&mapped) {
+        return Err(anyhow!("path is inside persistent data directory"));
+    }
+    // Legacy root-less wrappers (`product_ui_moves`, `scan_candidates_write`,
+    // `hash_run_tests`) intentionally pass empty `MediaRoots` as an unscoped
+    // sentinel; production `env_media_roots()` is always non-empty.
     if roots.roots.is_empty() {
         return Ok(mapped);
     }
@@ -251,11 +257,15 @@ pub(crate) fn split_csv(value: &str, strip_trailing_slashes: bool) -> Vec<String
 }
 
 pub(crate) fn normalize_slashes(path: &str) -> String {
+    if !path.contains('\\') {
+        return path.strip_prefix("//?/").unwrap_or(path).to_string();
+    }
     let normalized = path.replace('\\', "/");
-    normalized
-        .strip_prefix("//?/")
-        .unwrap_or(&normalized)
-        .to_string()
+    if let Some(stripped) = normalized.strip_prefix("//?/") {
+        stripped.to_string()
+    } else {
+        normalized
+    }
 }
 
 fn path_under_root(candidate: &str, root: &str) -> bool {
@@ -321,6 +331,120 @@ pub fn is_persistent_data_path(path: &Path) -> bool {
         &normalize_slashes(&canonical.to_string_lossy()),
         &normalize_slashes(&root.to_string_lossy()),
     )
+}
+
+fn normalized_is_system_directory(raw: &str) -> bool {
+    let norm = normalize_slashes(raw);
+    let trimmed = norm.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Bare POSIX root `/`
+    if trimmed.bytes().all(|b| b == b'/') {
+        return true;
+    }
+    let trimmed_no_slash = trimmed.trim_end_matches('/');
+    let bytes = trimmed_no_slash.as_bytes();
+    // Bare Windows drive root `C:` / `C:/`
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    // Windows system directories (case-insensitive)
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        let rest_lower = trimmed_no_slash[3..].to_ascii_lowercase();
+        const WIN_SYSTEM_DIRS: &[&str] = &[
+            "windows",
+            "program files",
+            "program files (x86)",
+            "programdata",
+            "system volume information",
+            "$recycle.bin",
+            "recovery",
+            "boot",
+        ];
+        if WIN_SYSTEM_DIRS
+            .iter()
+            .any(|sys| rest_lower == *sys || rest_lower.starts_with(&format!("{sys}/")))
+        {
+            return true;
+        }
+        let cand_lower = trimmed_no_slash.to_ascii_lowercase();
+        for env_key in ["SystemRoot", "WINDIR"] {
+            if let Ok(sys_root) = env::var(env_key) {
+                let sys_norm = normalize_slashes(&sys_root)
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase();
+                if !sys_norm.is_empty()
+                    && (cand_lower == sys_norm || cand_lower.starts_with(&format!("{sys_norm}/")))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // POSIX system directories (allow `/tmp`, `/var/tmp`, `/var/folders`).
+    let lower = trimmed_no_slash.to_ascii_lowercase();
+    if lower == "/var/tmp"
+        || lower.starts_with("/var/tmp/")
+        || lower == "/var/folders"
+        || lower.starts_with("/var/folders/")
+        || lower == "/private/var/tmp"
+        || lower.starts_with("/private/var/tmp/")
+        || lower == "/private/var/folders"
+        || lower.starts_with("/private/var/folders/")
+    {
+        return false;
+    }
+    const POSIX_SYSTEM_DIRS: &[&str] = &[
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/libx32",
+        "/proc",
+        "/root",
+        "/run",
+        "/sbin",
+        "/sys",
+        "/usr",
+        "/var",
+        "/private/etc",
+        "/private/var",
+    ];
+    POSIX_SYSTEM_DIRS
+        .iter()
+        .any(|sys| lower == *sys || lower.starts_with(&format!("{sys}/")))
+}
+
+/// Whether `path` points at a filesystem root or OS system directory, either
+/// directly or through an existing symlink ancestor.
+pub fn is_system_directory(path: &Path) -> bool {
+    if normalized_is_system_directory(&path.to_string_lossy()) {
+        return true;
+    }
+    let mut existing = path.to_path_buf();
+    let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return false;
+        };
+        tail_parts.push(name.to_os_string());
+        if !existing.pop() {
+            return false;
+        }
+    }
+    let Ok(mut resolved) = safe_canonicalize(&existing) else {
+        return false;
+    };
+    for part in tail_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+    normalized_is_system_directory(&resolved.to_string_lossy())
 }
 
 /// True when `path` (logical or canonical) is under any authorized root.

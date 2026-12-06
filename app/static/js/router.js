@@ -5,17 +5,19 @@ import { API } from './api.js';
 import { state, nextRequestSeq, isCurrentRequestSeq } from './store.js';
 import {
   $, $$, escHtml, artistIdNumber, compareNameParts, searchableTextMatches,
-  folderTreeHasPath, validBrowseDate,
+  prepareSearchQuery, preparedSearchMatches,
+  folderTreeHasPath, validBrowseDate, isAbortError,
 } from './utils.js';
 import { toast } from './logging.js';
 import { t } from './i18n.js';
+import { createComboboxController } from './combobox.js';
 import {
   renderSidebar, renderFolderTree, renderToolbar, clearUI, loadItems, scrollToItemsTop,
   syncSearchOptionsControl, syncItemFilterControls, validSearchScope, isGlobalSearchActive,
-  renderLibraryEmptyState, renderDuplicateFolders, isDuplicateFilesScopeActive,
+  renderLibraryEmptyState, renderDuplicateFolders, isDuplicateFilesScopeActive, resetSidebarFilters,
 } from './views/sidebar.js';
 import { updateEditBar, resetCharacterTagSuggestions, renderEditTagPicker } from './views/editbar.js';
-import { resetArtistLinks, resetArtistProfileLinks, loadArtistLinks, loadArtistProfileLinks } from './views/links.js';
+import { resetArtistLinks, resetArtistProfileLinks, loadArtistLinks, loadArtistProfileLinks, setArtistLinksAbortSignal } from './views/links.js';
 import { movePanelScrollTop, restoreMovePanelScroll } from './views/maintenance/shared.js';
 import { loadMoveWorkbench, setMaintenanceView } from './views/maintenance/lazy.js';
 
@@ -154,17 +156,31 @@ export function getArtistHistory(knownArtists = null) {
   return cleaned;
 }
 
+let artistsByIdMemo = {source: null, len: -1, map: null};
+
+function artistsByIdMap() {
+  const list = state.artists || [];
+  if (artistsByIdMemo.source !== list || artistsByIdMemo.len !== list.length || !artistsByIdMemo.map) {
+    const map = new Map();
+    for (let i = 0; i < list.length; i += 1) {
+      const artist = list[i];
+      const id = artistIdNumber(artist?.id);
+      if (id) map.set(id, artist);
+    }
+    artistsByIdMemo = {source: list, len: list.length, map};
+  }
+  return artistsByIdMemo.map;
+}
+
 export function recentArtistList() {
-  const artists = new Map(state.artists
-    .map(artist => [artistIdNumber(artist.id), artist])
-    .filter(([id]) => id));
+  const artists = artistsByIdMap();
   return getArtistHistory()
     .map(row => artists.get(row.id))
     .filter(Boolean);
 }
 
 export function naturalArtistList(artists = state.artists) {
-  return artists.slice().sort((a, b) =>
+  return artists.toSorted((a, b) =>
     compareNameParts(a.name, b.name) || (artistIdNumber(a.id) || 0) - (artistIdNumber(b.id) || 0)
   );
 }
@@ -172,7 +188,7 @@ export function naturalArtistList(artists = state.artists) {
 export function artistOptionButtonHtml(artist, className = 'artist-option', extraAttrs = '') {
   // The artist name and path are user data, so neither the label nor the title
   // may be rewritten by the i18n auto pass.
-  return `<button class="${className}" type="button"${extraAttrs} data-i18n-skip data-artist-id="${artist.id}" title="${escHtml(artist.path || artist.name)}">
+  return `<button class="${className}" type="button"${extraAttrs} data-i18n-skip data-i18n-skip-subtree data-artist-id="${artist.id}" title="${escHtml(artist.path || artist.name)}">
     <span>${escHtml(artist.name)}</span>
     <strong>${artist.item_count || 0}</strong>
   </button>`;
@@ -385,7 +401,7 @@ export async function restoreBrowseUrl() {
 
   if (state.mode === 'moves') {
     const { applyMode } = await import('./events.js');
-    applyMode('browse');
+    applyMode('browse', {skipLoad: true});
   }
   state.returnToView = params.get('return_to') || null;
   updateBrowseReturnButton();
@@ -434,8 +450,38 @@ export async function restoreBrowseUrl() {
   state.activeFolder = null;
   state.duplicatesOnly = false;
 
+  const rawTag = params.get('tag') || '';
+  const rawKind = params.get('kind') || '';
+  const rawFolder = params.get('folder') || '';
+  const canOverlapItems = Boolean(
+    artist && !rawFolder && (!rawTag || rawTag === 'untagged')
+  );
+  let overlappedItemsPromise = null;
+  let artistLoaded = true;
   if (artist) {
-    await selectArtist(artist.id, {preserveBrowseState: true, loadItems: false, history: false});
+    if (canOverlapItems) {
+      state.activeRole = (rawTag === 'untagged' || rawKind === 'untagged') ? BROWSE_KINDS.untagged : null;
+      state.activeMedia = MEDIA_BROWSE_KINDS[rawKind] || null;
+      state.duplicatesOnly = params.get('duplicates') === '1';
+      state.activeTriage = validBrowseTriage(params.get('triage'));
+      const artistPromise = selectArtist(artist.id, {
+        preserveBrowseState: true,
+        loadItems: false,
+        history: false,
+        deferRender: true,
+      });
+      if (state.currentArtist) {
+        overlappedItemsPromise = loadItems();
+      }
+      artistLoaded = await artistPromise;
+    } else {
+      artistLoaded = await selectArtist(artist.id, {
+        preserveBrowseState: true,
+        loadItems: false,
+        history: false,
+        deferRender: true,
+      });
+    }
   } else {
     state.currentArtist = null;
     state.stats = null;
@@ -469,13 +515,22 @@ export async function restoreBrowseUrl() {
   });
   renderSidebar();
   renderFolderTree();
+  renderEditTagPicker();
   renderToolbar();
   updateBrowseReturnButton();
   syncBrowseUrl('replace');
   state.browseUrlRestored = true;
-  if (state.currentArtist || isGlobalSearchActive()) await loadItems();
-  else clearUI();
+  if (overlappedItemsPromise) {
+    if (artistLoaded !== false) await overlappedItemsPromise;
+    else overlappedItemsPromise.catch(() => {});
+  } else if (state.currentArtist || isGlobalSearchActive()) {
+    await loadItems();
+  } else {
+    clearUI();
+  }
 }
+
+let duplicateFoldersSeq = 0;
 
 export async function loadArtists() {
   try {
@@ -484,14 +539,14 @@ export async function loadArtists() {
     state.artists = Array.isArray(artists)
       ? artists.filter(row => row && typeof row === 'object')
       : [];
-    // Duplicate-folder warnings are cosmetic; their failure must not wipe the
-    // successfully loaded artist list.
-    try {
-      await loadDuplicateFolders();
-    } catch (e) {
+    // Duplicate-folder warnings are cosmetic; fetch them in the background so
+    // cold boot and URL restoration do not wait on /api/artists/duplicates.
+    const dupSeqExpected = duplicateFoldersSeq + 1;
+    loadDuplicateFolders().catch(() => {
+      if (dupSeqExpected !== duplicateFoldersSeq) return;
       state.duplicateFolders = [];
       renderDuplicateFolders();
-    }
+    });
     if (state.currentArtist) {
       state.currentArtist = state.artists.find(a => a.id === state.currentArtist.id) || null;
     }
@@ -499,6 +554,7 @@ export async function loadArtists() {
       toast('画师列表为空', 'error');
     }
   } catch (e) {
+    duplicateFoldersSeq += 1;
     state.artists = [];
     state.duplicateFolders = [];
     state.artistsLoadError = true;
@@ -511,11 +567,28 @@ export async function loadArtists() {
 }
 
 async function loadDuplicateFolders() {
-  const duplicates = await API.get('/api/artists/duplicates');
+  const reqSeq = ++duplicateFoldersSeq;
+  const duplicates = await API.get('/api/artists/duplicates', {priority: 'low'});
+  if (reqSeq !== duplicateFoldersSeq) return;
   state.duplicateFolders = Array.isArray(duplicates.groups)
     ? duplicates.groups.filter(row => row && typeof row === 'object')
     : [];
   renderDuplicateFolders();
+}
+
+let artistAbortController = null;
+
+function resetArtistAbortController(createNext = false) {
+  if (artistAbortController) {
+    artistAbortController.abort();
+    artistAbortController = null;
+  }
+  if (createNext && typeof AbortController === 'function') {
+    artistAbortController = new AbortController();
+  }
+  const signal = artistAbortController ? artistAbortController.signal : undefined;
+  setArtistLinksAbortSignal(signal);
+  return signal;
 }
 
 export async function selectArtist(id, options = {}) {
@@ -535,6 +608,7 @@ export async function selectArtist(id, options = {}) {
     state.tagSearchResults = [];
     state.search = '';
     $('#searchInput').value = '';
+    resetSidebarFilters();
   }
   if (!options.preserveBrowseState) syncSearchOptionsControl();
   state.selectedIds.clear();
@@ -547,53 +621,72 @@ export async function selectArtist(id, options = {}) {
   const editTagSearch = $('#editTagSearch');
   if (editTagSearch) editTagSearch.value = '';
   if (!state.currentArtist) {
+    resetArtistAbortController(false);
     clearUI();
     if (options.history !== false) syncBrowseUrl(options.history || 'push');
-    return;
+    return true;
   }
+  const signal = resetArtistAbortController(true);
+  const fetchOpts = signal ? {signal} : undefined;
   renderLibraryEmptyState();
   const artistId = state.currentArtist.id;
+  // artistAbortController.signal is bound via setArtistLinksAbortSignal(signal)
+  // so both initial artist link loads and in-dialog reloads abort on switch.
   loadArtistLinks(artistId, seq);
   loadArtistProfileLinks(artistId, seq);
 
+  const metaPromise = Promise.all([
+    API.get(`/api/artists/${artistId}/stats`, fetchOpts),
+    API.get(`/api/tags?artist_id=${artistId}`, fetchOpts),
+    API.get(`/api/folders?artist_id=${artistId}`, fetchOpts),
+  ]);
+  let itemsPromise = null;
+  if (options.loadItems !== false && state.mode !== 'moves') {
+    if (options.history !== false) syncBrowseUrl(options.history || 'push');
+    scrollToItemsTop();
+    itemsPromise = loadItems();
+  }
+
   try {
-    const [stats, tags, folders] = await Promise.all([
-      API.get(`/api/artists/${artistId}/stats`),
-      API.get(`/api/tags?artist_id=${artistId}`),
-      API.get(`/api/folders?artist_id=${artistId}`),
-    ]);
-    if (!isCurrentRequestSeq('artistLoadSeq', seq)) return;
+    const [stats, tags, folders] = await metaPromise;
+    if (!isCurrentRequestSeq('artistLoadSeq', seq)) {
+      if (itemsPromise) itemsPromise.catch(() => {});
+      return false;
+    }
     state.stats = (stats && typeof stats === 'object' && !Array.isArray(stats)) ? stats : null;
     state.tags = Array.isArray(tags)
       ? tags.filter(row => row && typeof row === 'object')
       : [];
     state.editContextKey = String(artistId);
     state.folders = (folders && typeof folders === 'object' && !Array.isArray(folders)) ? folders : null;
-    renderSidebar();
-    renderFolderTree();
-    renderEditTagPicker();
-    renderToolbar();
+    if (!options.deferRender) {
+      renderSidebar();
+      renderFolderTree();
+      renderEditTagPicker();
+      renderToolbar();
+    }
     if (state.mode === 'moves') {
       await loadMoveWorkbench({preserveScroll: true});
       restoreMovePanelScroll(preservedArtistChangeScrollTop);
       recordArtistVisit(artistId);
-      return;
+      return true;
     }
   } catch (e) {
-    if (!isCurrentRequestSeq('artistLoadSeq', seq)) return;
+    if (itemsPromise) itemsPromise.catch(() => {});
+    if (isAbortError(e) || !isCurrentRequestSeq('artistLoadSeq', seq)) return false;
     clearUI();
     toast('加载画师数据失败', 'error');
-    return;
+    return false;
   }
   recordArtistVisit(artistId);
-  if (options.loadItems === false) return;
-  if (options.history !== false) syncBrowseUrl(options.history || 'push');
-  scrollToItemsTop();
-  await loadItems();
+  if (options.loadItems === false) return true;
+  if (itemsPromise) await itemsPromise;
+  return true;
 }
 
 export async function selectGlobalBrowse({role = null, tagName = '', history = 'push'} = {}) {
   nextRequestSeq('artistLoadSeq');
+  resetArtistAbortController(false);
   resetArtistLinks();
   resetArtistProfileLinks();
   state.currentArtist = null;
@@ -673,7 +766,20 @@ export function renderArtistDropdown(query = '') {
   const dropdown = $('#artistDropdown');
   if (!dropdown) return;
   const trimmedQuery = query.trim();
-  const results = state.artists.filter(a => artistMatchesQuery(a, trimmedQuery)).slice(0, MAX_ARTIST_DROPDOWN_RESULTS);
+  let results;
+  if (!trimmedQuery) {
+    results = state.artists.slice(0, MAX_ARTIST_DROPDOWN_RESULTS);
+  } else {
+    const prepared = prepareSearchQuery(trimmedQuery);
+    results = [];
+    for (let i = 0; i < state.artists.length; i += 1) {
+      const artist = state.artists[i];
+      if (artist && typeof artist === 'object' && preparedSearchMatches(prepared, artist.name, artist.search_text)) {
+        results.push(artist);
+        if (results.length >= MAX_ARTIST_DROPDOWN_RESULTS) break;
+      }
+    }
+  }
   $('#artistPicker').classList.add('open');
   dropdown.classList.add('open');
   const input = $('#artistSearch');
@@ -687,23 +793,21 @@ export function renderArtistDropdown(query = '') {
   );
   if (results.length === 0) {
     dropdown.innerHTML = '<div class="artist-empty">没有匹配的画师</div>';
-    artistDropdownActiveIndex = -1;
-    syncArtistDropdownActive();
+    artistSearchCombobox.reset();
     return;
   }
   if (trimmedQuery) {
     dropdown.innerHTML = results.map(optionHtml).join('');
   } else {
     const favActive = !state.currentArtist && state.activeRole === BROWSE_KINDS.favorites ? ' is-current' : '';
-    const globalShortcutHtml = `<button class="artist-global-shortcut${favActive}" type="button" data-global-favorites="1"><span>${t('★ 全库收藏')}</span></button>`;
+    const globalShortcutHtml = `<button class="artist-global-shortcut${favActive}" type="button" role="option" aria-selected="false" id="artist-option-${optionIndex++}" data-global-favorites="1"><span>${t('★ 全库收藏')}</span></button>`;
     const recent = recentArtistList().slice(0, MAX_ARTIST_DROPDOWN_RESULTS);
     const recentHtml = recent.length
       ? `<div class="artist-section-label">最近访问</div>${recent.map(optionHtml).join('')}`
       : '';
     dropdown.innerHTML = `${globalShortcutHtml}${recentHtml}<div class="artist-section-label">全部画师</div>${results.map(optionHtml).join('')}`;
   }
-  artistDropdownActiveIndex = -1;
-  syncArtistDropdownActive();
+  artistSearchCombobox.reset();
   bindArtistChoiceContainer(dropdown);
 }
 
@@ -711,55 +815,48 @@ export function closeArtistDropdown() {
   const dropdown = $('#artistDropdown');
   if (dropdown) dropdown.classList.remove('open');
   $('#artistPicker').classList.remove('open');
-  artistDropdownActiveIndex = -1;
-  syncArtistDropdownActive();
+  artistSearchCombobox.reset();
   const input = $('#artistSearch');
   if (input) input.setAttribute('aria-expanded', 'false');
   setArtistSearchLabel();
 }
 
-let artistDropdownActiveIndex = -1;
-
 export function artistDropdownOptions() {
   const dropdown = $('#artistDropdown');
-  return dropdown ? Array.from(dropdown.querySelectorAll('.artist-option')) : [];
+  return dropdown ? Array.from(dropdown.querySelectorAll('.artist-global-shortcut, .artist-option')) : [];
 }
 
+const artistSearchCombobox = createComboboxController({
+  getInput: () => $('#artistSearch'),
+  getOptions: artistDropdownOptions,
+  isOpen: () => Boolean($('#artistDropdown')?.classList.contains('open')),
+  open: () => {
+    const input = $('#artistSearch');
+    renderArtistDropdown(input ? input.value : '');
+  },
+  close: closeArtistDropdown,
+  onSelect: option => {
+    if (option.dataset.globalFavorites === '1') {
+      selectGlobalBrowse({role: BROWSE_KINDS.favorites});
+      return;
+    }
+    selectArtist(option.dataset.artistId);
+  },
+  idPrefix: 'artist-option-',
+});
+
 export function syncArtistDropdownActive() {
-  const options = artistDropdownOptions();
-  options.forEach((option, index) => {
-    option.classList.toggle('active', index === artistDropdownActiveIndex);
-    option.setAttribute('aria-selected', index === artistDropdownActiveIndex ? 'true' : 'false');
-  });
-  const input = $('#artistSearch');
-  if (!input) return;
-  const active = artistDropdownActiveIndex >= 0 ? options[artistDropdownActiveIndex] : null;
-  if (active && active.id) {
-    input.setAttribute('aria-activedescendant', active.id);
-  } else if (typeof input.removeAttribute === 'function') {
-    input.removeAttribute('aria-activedescendant');
-  }
+  artistSearchCombobox.syncActive();
 }
 
 export function moveArtistDropdownActive(step) {
-  const dropdown = $('#artistDropdown');
-  if (!dropdown || !dropdown.classList.contains('open')) {
-    const input = $('#artistSearch');
-    renderArtistDropdown(input ? input.value : '');
-  }
-  const options = artistDropdownOptions();
-  if (!options.length) return;
-  const count = options.length;
-  artistDropdownActiveIndex = artistDropdownActiveIndex < 0
-    ? (step > 0 ? 0 : count - 1)
-    : (artistDropdownActiveIndex + step + count) % count;
-  options[artistDropdownActiveIndex].scrollIntoView({block: 'nearest'});
-  syncArtistDropdownActive();
+  return artistSearchCombobox.move(step);
+}
+
+export function moveArtistDropdownToEdge(toEnd) {
+  return artistSearchCombobox.moveToEdge(toEnd);
 }
 
 export function selectFirstArtistResult() {
-  const options = artistDropdownOptions();
-  if (!options.length) return;
-  const option = options[artistDropdownActiveIndex >= 0 ? artistDropdownActiveIndex : 0];
-  if (option) selectArtist(option.dataset.artistId);
+  return artistSearchCombobox.selectActive();
 }

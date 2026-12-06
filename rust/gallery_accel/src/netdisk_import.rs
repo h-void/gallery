@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-
-use crate::ingest_publish::{mark_job_ingested, publish_completed_file, IngestPublishRequest};
+use crate::ingest_publish::{
+    mark_job_ingested, publish_completed_file_computing_hash, IngestPublishRequest,
+};
 use crate::media_roots::{path_under_authorized_roots, MediaRoots};
 use crate::netdisk::{
     load_netdisk_settings, queue_bridge_command, resolve_netdisk_staging_directory, BridgeTask,
@@ -27,6 +28,55 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
         task_id TEXT PRIMARY KEY REFERENCES netdisk_bridge_tasks(task_id) ON DELETE CASCADE, snapshot TEXT NOT NULL
     )")?;
     Ok(())
+}
+
+/// Clear stale `netdisk_import_status.error` rows left behind on tasks that
+/// are already `confirmed` and have every expected output recorded as
+/// `stage = 'ingested'` in `download_publish_jobs`.
+///
+/// Idempotent and fast: returns immediately without writing when no non-empty
+/// error rows exist or when prerequisite tables are absent.
+pub(crate) fn clear_stale_imported_errors(conn: &Connection) -> Result<usize> {
+    let tables_ready: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'table'
+           AND name IN ('netdisk_import_status', 'netdisk_bridge_tasks', 'download_publish_jobs')",
+        [],
+        |r| r.get(0),
+    )?;
+    if tables_ready < 3 {
+        return Ok(0);
+    }
+    let has_errors: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM netdisk_import_status WHERE error != '')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_errors {
+        return Ok(0);
+    }
+    let cleared = conn.execute(
+        "UPDATE netdisk_import_status
+         SET error = '', retry_count = 0, updated_at = strftime('%s','now')
+         WHERE error != ''
+           AND EXISTS (
+               SELECT 1
+               FROM netdisk_bridge_tasks t
+               WHERE t.task_id = netdisk_import_status.task_id
+                 AND t.state = ?1
+                 AND COALESCE(json_array_length(t.expected), 0) > 0
+                 AND (
+                     SELECT COUNT(*)
+                     FROM download_publish_jobs j
+                     WHERE j.engine = 'netdisk'
+                       AND j.source_job_id = t.task_id
+                       AND j.manifest_version = t.manifest_version
+                       AND j.stage = 'ingested'
+                 ) >= json_array_length(t.expected)
+           )",
+        params![BRIDGE_TASK_SETTLED],
+    )?;
+    Ok(cleared)
 }
 
 pub fn import_error(conn: &Connection, task_id: &str) -> Result<Option<String>> {
@@ -176,19 +226,89 @@ pub(crate) fn freeze_task_naming(conn: &Connection, task_id: &str, post_id: i64)
     Ok(())
 }
 
+/// Capture naming context for an ad-hoc artist link delivery (`post_id == 0`).
+pub(crate) fn freeze_adhoc_task_naming(
+    conn: &Connection,
+    task_id: &str,
+    artist_id: i64,
+    title: Option<&str>,
+    date: Option<&str>,
+) -> Result<()> {
+    ensure_schema(conn)?;
+    let (artist_name, artist_path): (String, String) = conn
+        .query_row(
+            "SELECT COALESCE(name, ''), COALESCE(path, '') FROM artists WHERE id=?1",
+            [artist_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow!("画师 ID {artist_id} 不存在"))?;
+    if artist_path.trim().is_empty() {
+        bail!("画师 {artist_id} 缺少有效目录路径");
+    }
+    let short_id: String = task_id
+        .strip_prefix("job_")
+        .unwrap_or(task_id)
+        .chars()
+        .take(8)
+        .collect();
+    let effective_title = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("netdisk_{short_id}"));
+    let effective_date = date
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| Some(chrono::Utc::now().format("%Y-%m-%d").to_string()));
+    let mut templates = get_pawchive_settings(conn)?;
+    let trimmed_tpl = templates.folder_template.trim().trim_start_matches('/');
+    let stripped_tpl = trimmed_tpl
+        .strip_prefix("{user}/")
+        .or_else(|| trimmed_tpl.strip_prefix("{artist}/"))
+        .unwrap_or(trimmed_tpl)
+        .trim_matches('/');
+    templates.folder_template = if stripped_tpl.is_empty() {
+        "{date} {title}".to_string()
+    } else {
+        stripped_tpl.to_string()
+    };
+    let value = TaskNaming {
+        artist_id: Some(artist_id),
+        artist_name: artist_name.clone(),
+        artist_path: artist_path.clone(),
+        target_dir: artist_path,
+        post_id: short_id,
+        title: effective_title,
+        date: effective_date,
+        service: "netdisk".to_string(),
+        user_id: artist_name,
+        import_dir: String::new(),
+        templates,
+    };
+    conn.execute(
+        "INSERT INTO netdisk_task_naming(task_id,snapshot) VALUES(?1,?2)",
+        params![task_id, serde_json::to_string(&value)?],
+    )?;
+    Ok(())
+}
+
 fn destination(
     conn: &Connection,
     task: &BridgeTask,
     roots: &MediaRoots,
     sources: &[PathBuf],
 ) -> Result<ImportDestination> {
-    let current: i64 = conn.query_row(
-        "SELECT manifest_version FROM kemono_posts WHERE id=?1",
-        [task.post_id],
-        |r| r.get(0),
-    )?;
-    if current != task.manifest_version {
-        bail!("作品清单已变化，请核对原任务");
+    if task.post_id > 0 {
+        let current: i64 = conn.query_row(
+            "SELECT manifest_version FROM kemono_posts WHERE id=?1",
+            [task.post_id],
+            |r| r.get(0),
+        )?;
+        if current != task.manifest_version {
+            bail!("作品清单已变化，请核对原任务");
+        }
     }
     // Legacy tasks retain their reserved target; capture their remaining naming
     // context once on first import rather than silently changing it on retries.
@@ -198,7 +318,11 @@ fn destination(
         |r| r.get(0),
     )?;
     if !exists {
-        freeze_task_naming(conn, &task.task_id, task.post_id)?;
+        if task.post_id > 0 {
+            freeze_task_naming(conn, &task.task_id, task.post_id)?;
+        } else {
+            bail!("独立网盘任务缺少命名快照");
+        }
     }
     let raw: String = conn.query_row(
         "SELECT snapshot FROM netdisk_task_naming WHERE task_id=?1",
@@ -229,13 +353,16 @@ fn destination(
                     )
                     .optional()?;
                 let (name, path) = row.unwrap_or((artist_name.clone(), artist_path.clone()));
-                let sub_target: Option<String> = conn
-                    .query_row(
+                let sub_target: Option<String> = if task.post_id > 0 {
+                    conn.query_row(
                         "SELECT s.target_dir FROM kemono_posts p JOIN kemono_subscriptions s ON s.id=p.subscription_id WHERE p.id=?1",
                         [task.post_id],
                         |r| r.get(0),
                     )
-                    .optional()?;
+                    .optional()?
+                } else {
+                    Some(path.clone())
+                };
                 (id, name, path, sub_target.unwrap_or(target_dir))
             }
             None => {
@@ -392,27 +519,27 @@ pub fn import_task_with_mode(
     }
     ensure_schema(conn)?;
     let result = import_inner(conn, task, roots, control, automatic);
+    let (linked, total) = task_import_state(conn, task).unwrap_or((0, 0));
+    let all_done = total > 0 && linked >= total;
+    if all_done {
+        conn.execute(
+            "INSERT INTO netdisk_import_status(task_id,error,updated_at,retry_count) VALUES(?1,'',strftime('%s','now'),0)
+            ON CONFLICT(task_id) DO UPDATE SET error='',updated_at=excluded.updated_at,retry_count=0",
+            params![task.task_id],
+        )?;
+        return Ok(linked);
+    }
     let message = result
         .as_ref()
         .err()
         .map(ToString::to_string)
         .unwrap_or_default();
     if message.is_empty() {
-        let (linked, total) = task_import_state(conn, task).unwrap_or((0, 0));
-        let all_done = total > 0 && linked == total;
-        if all_done {
-            conn.execute(
-                "INSERT INTO netdisk_import_status(task_id,error,updated_at,retry_count) VALUES(?1,'',strftime('%s','now'),0)
-                ON CONFLICT(task_id) DO UPDATE SET error='',updated_at=excluded.updated_at,retry_count=0",
-                params![task.task_id],
-            )?;
-        } else {
-            conn.execute(
-                "INSERT INTO netdisk_import_status(task_id,error,updated_at,retry_count) VALUES(?1,'',strftime('%s','now'),1)
-                ON CONFLICT(task_id) DO UPDATE SET error='',updated_at=excluded.updated_at,retry_count=COALESCE(netdisk_import_status.retry_count,0)+1",
-                params![task.task_id],
-            )?;
-        }
+        conn.execute(
+            "INSERT INTO netdisk_import_status(task_id,error,updated_at,retry_count) VALUES(?1,'',strftime('%s','now'),1)
+            ON CONFLICT(task_id) DO UPDATE SET error='',updated_at=excluded.updated_at,retry_count=COALESCE(netdisk_import_status.retry_count,0)+1",
+            params![task.task_id],
+        )?;
     } else {
         conn.execute(
             "INSERT INTO netdisk_import_status(task_id,error,updated_at,retry_count) VALUES(?1,?2,strftime('%s','now'),1)
@@ -431,7 +558,7 @@ fn import_inner(
     automatic: bool,
 ) -> Result<i64> {
     let (linked, total) = task_import_state(conn, task)?;
-    if total > 0 && linked == total {
+    if total > 0 && linked >= total {
         let settings = load_netdisk_settings(conn)?;
         if settings.cleanup_after_import {
             let _ = cleanup_imported_task(conn, task, roots);
@@ -509,7 +636,14 @@ fn import_inner(
         if already_ingested {
             continue;
         }
-        if !path_under_authorized_roots(&source, roots) {
+        let authorized = path_under_authorized_roots(&source, roots)
+            || crate::netdisk::path_in_task_staging_dir(
+                conn,
+                &task.task_id,
+                Some(&task.bridge_id),
+                &source,
+            )?;
+        if !authorized {
             bail!("暂存文件不在授权目录内");
         }
         let meta = std::fs::symlink_metadata(&source)?;
@@ -555,8 +689,7 @@ fn import_inner(
         if target.parent() != Some(folder.as_path()) {
             bail!("入库目标已变化，请核对原发布记录");
         }
-        let hash = digest(&source)?;
-        let result = publish_completed_file(
+        let result = publish_completed_file_computing_hash(
             conn,
             &IngestPublishRequest {
                 engine: "netdisk",
@@ -565,18 +698,21 @@ fn import_inner(
                 source_identity: &identity,
                 source_path: &source,
                 expected_length: meta.len(),
-                expected_blake3: &hash,
+                expected_blake3: "",
                 target_path: &target,
             },
             roots,
         )?;
-        published.push((result.job_id, target, hash));
+        let stat = published_stat_fingerprint(&target).ok();
+        published.push((result.job_id, target, result.blake3_hash, stat));
     }
     if !published.is_empty() {
-        index_published_files(conn, roots, control, artist_id, &artist, &folder, published)?;
+        index_published_files_with_stats(
+            conn, roots, control, artist_id, &artist, &folder, published,
+        )?;
     }
     let (linked, total) = task_import_state(conn, task)?;
-    if total > 0 && linked == total {
+    if total > 0 && linked >= total {
         let settings = load_netdisk_settings(conn)?;
         if settings.cleanup_after_import {
             let _ = cleanup_imported_task(conn, task, roots);
@@ -584,6 +720,46 @@ fn import_inner(
     }
     Ok(linked)
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PublishedFileStat {
+    len: u64,
+    mtime_ns: i128,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_ns: i128,
+}
+
+fn published_stat_fingerprint(path: &Path) -> Result<PublishedFileStat> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        bail!("归位文件不是有效普通文件");
+    }
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0);
+    Ok(PublishedFileStat {
+        len: meta.len(),
+        mtime_ns,
+        #[cfg(unix)]
+        dev: std::os::unix::fs::MetadataExt::dev(&meta),
+        #[cfg(unix)]
+        ino: std::os::unix::fs::MetadataExt::ino(&meta),
+        #[cfg(unix)]
+        ctime_ns: (std::os::unix::fs::MetadataExt::ctime(&meta) as i128) * 1_000_000_000
+            + (std::os::unix::fs::MetadataExt::ctime_nsec(&meta) as i128),
+    })
+}
+
+/// Large files whose `(len, mtime, dev, ino, ctime)` match the freshly
+/// published stat skip redundant post-scan full-file BLAKE3 re-reads.
+const SKIP_POST_SCAN_REHASH_MIN_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Index a verified publication through the real folder scan and candidate API.
 pub(crate) fn index_published_files(
@@ -595,9 +771,27 @@ pub(crate) fn index_published_files(
     folder: &Path,
     published: Vec<(i64, PathBuf, String)>,
 ) -> Result<()> {
+    let entries = published
+        .into_iter()
+        .map(|(job_id, path, hash)| (job_id, path, hash, None))
+        .collect();
+    index_published_files_with_stats(conn, roots, control, artist_id, artist, folder, entries)
+}
+
+fn index_published_files_with_stats(
+    conn: &Connection,
+    roots: &MediaRoots,
+    control: &ScanControl,
+    artist_id: i64,
+    artist: &Path,
+    folder: &Path,
+    published: Vec<(i64, PathBuf, String, Option<PublishedFileStat>)>,
+) -> Result<()> {
     // Refuse modified publications before scanning can index them.
-    for (_, path, hash) in &published {
-        if digest(path)? != *hash {
+    // Files freshly published by `import_inner` already carry a verified stat
+    // from the streaming copy + atomic rename and do not need a duplicate read.
+    for (_, path, hash, pre_verified) in &published {
+        if pre_verified.is_none() && digest(path)? != *hash {
             bail!("归位文件校验失败");
         }
     }
@@ -613,9 +807,13 @@ pub(crate) fn index_published_files(
     {
         bail!("文件已归位，目录扫描尚未完成");
     }
-    for (job_id, path, hash) in published {
+    for (job_id, path, hash, pre_verified) in published {
         let target = path.to_string_lossy().replace('\\', "/");
-        if digest(&path)? != hash {
+        let stat_unchanged = pre_verified.is_some_and(|prev| {
+            prev.len >= SKIP_POST_SCAN_REHASH_MIN_BYTES
+                && published_stat_fingerprint(&path).ok() == Some(prev)
+        });
+        if !stat_unchanged && digest(&path)? != hash {
             bail!("归位文件校验失败");
         }
         let mut item: Option<i64> = conn
@@ -689,17 +887,45 @@ pub fn cleanup_imported_task(
     }
 
     // 2. Resolve and canonicalize staging directory.
+    // Prefer the task's submitted per-task staging folder over current
+    // `settings.staging_dir` so changing staging settings later does not strand
+    // older tasks' files.
     let settings = load_netdisk_settings(conn)?;
-    let staging_dir = if !settings.staging_dir.trim().is_empty() {
-        PathBuf::from(settings.staging_dir.trim())
+    let (staging_dir, is_task_folder) = if let Some(submitted_dir) =
+        crate::netdisk::task_submitted_staging_dir(conn, &task.task_id)?
+    {
+        (submitted_dir, true)
+    } else if !settings.staging_dir.trim().is_empty() {
+        (PathBuf::from(settings.staging_dir.trim()), false)
     } else if let Some(default_staging) = resolve_netdisk_staging_directory(roots) {
-        default_staging
+        (default_staging, false)
     } else {
         bail!("无法确定暂存目录");
     };
     let staging_dir_canon = match crate::fs_util::safe_canonicalize(&staging_dir) {
         Ok(c) => c,
         Err(_) => return Ok(()),
+    };
+    // Shared roots that must never be removed even if empty.
+    let protected_roots: Vec<PathBuf> = {
+        let mut protected = Vec::new();
+        if !settings.staging_dir.trim().is_empty() {
+            if let Ok(c) = crate::fs_util::safe_canonicalize(Path::new(settings.staging_dir.trim()))
+            {
+                protected.push(c);
+            }
+        }
+        if let Some(default_staging) = resolve_netdisk_staging_directory(roots) {
+            if let Ok(c) = crate::fs_util::safe_canonicalize(&default_staging) {
+                protected.push(c);
+            }
+        }
+        for root in roots.allowed_roots() {
+            if let Ok(c) = crate::fs_util::safe_canonicalize(Path::new(&root)) {
+                protected.push(c);
+            }
+        }
+        protected
     };
 
     // 3. Query all successfully ingested files for this task.
@@ -751,21 +977,24 @@ pub fn cleanup_imported_task(
             continue;
         }
 
-        // Safety: source and target must not be the same file or share an inode
-        if let Ok(target_canon) = crate::fs_util::safe_canonicalize(&target) {
-            if source_canon == target_canon {
+        // Safety (fail-closed): source and target must canonicalize cleanly and
+        // must not be the same file or share an inode.
+        let Ok(target_canon) = crate::fs_util::safe_canonicalize(&target) else {
+            continue;
+        };
+        if source_canon == target_canon {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(target_meta) = std::fs::metadata(&target) else {
                 continue;
-            }
-            #[cfg(unix)]
+            };
+            if target_meta.dev() == source_sym_meta.dev()
+                && target_meta.ino() == source_sym_meta.ino()
             {
-                use std::os::unix::fs::MetadataExt;
-                if let Ok(target_meta) = std::fs::metadata(&target) {
-                    if target_meta.dev() == source_sym_meta.dev()
-                        && target_meta.ino() == source_sym_meta.ino()
-                    {
-                        continue;
-                    }
-                }
+                continue;
             }
         }
 
@@ -776,12 +1005,34 @@ pub fn cleanup_imported_task(
         let _ = std::fs::remove_file(&source);
     }
 
-    // Safely attempt to remove empty task subdirectories inside staging
-    for parent in parent_dirs {
-        if let Ok(parent_canon) = crate::fs_util::safe_canonicalize(&parent) {
-            if parent_canon.starts_with(&staging_dir_canon) && parent_canon != staging_dir_canon {
-                let _ = std::fs::remove_dir(&parent);
+    // Safely attempt to remove empty task subdirectories inside staging.
+    // When `staging_dir` is the task's own submitted folder (`gallery-<id>`),
+    // also remove that empty task folder once its contents are cleaned up,
+    // while never touching any shared staging root or media root.
+    let mut dirs_to_prune: Vec<PathBuf> = parent_dirs.into_iter().collect();
+    dirs_to_prune.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for parent in dirs_to_prune {
+        let mut current = Some(parent);
+        while let Some(dir) = current {
+            let Ok(dir_canon) = crate::fs_util::safe_canonicalize(&dir) else {
+                break;
+            };
+            if !dir_canon.starts_with(&staging_dir_canon) {
+                break;
             }
+            let at_staging_root = dir_canon == staging_dir_canon;
+            if at_staging_root
+                && (!is_task_folder || protected_roots.iter().any(|p| p == &dir_canon))
+            {
+                break;
+            }
+            if std::fs::remove_dir(&dir).is_err() {
+                break;
+            }
+            if at_staging_root {
+                break;
+            }
+            current = dir.parent().map(Path::to_path_buf);
         }
     }
 

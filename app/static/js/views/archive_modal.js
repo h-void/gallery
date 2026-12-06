@@ -5,10 +5,12 @@ import { state } from '../store.js';
 import { API, scheduleFolderRenamesRefresh } from '../api.js';
 import { toast, logUiAction, collectUiLogContext } from '../logging.js';
 import { t } from '../i18n.js';
+import { bindModalDialog } from '../overlays.js';
 import { refreshCurrentView, applyMode } from '../events.js';
 
 let currentItemId = null;
 let currentArchiveData = null;
+let currentArchivePassword = '';
 let archiveDialogOpener = null;
 // Bumped whenever the dialog opens, closes, or re-inspects. The inspect request
 // can take a minute (its own timeout is 120s), so a response for archive A that
@@ -16,6 +18,72 @@ let archiveDialogOpener = null;
 // and name into B's dialog, and extraction then used B's item id with A's
 // listing on screen.
 let inspectionToken = 0;
+let activeExtractionSeq = 0;
+let batchModalToken = 0;
+
+const ARCHIVE_TARGET_MODE_KEY = 'gallery_archive_target_mode';
+const BATCH_ARCHIVE_TARGET_MODE_KEY = 'gallery_batch_archive_target_mode';
+
+function readStoredArchiveTargetMode(key, fallback) {
+  try {
+    const val = typeof localStorage !== 'undefined' && localStorage ? localStorage.getItem(key) : null;
+    if (val === 'current_folder' || val === 'new_folder') return val;
+  } catch (_) {}
+  return fallback;
+}
+
+function writeStoredArchiveTargetMode(key, mode) {
+  if (mode !== 'current_folder' && mode !== 'new_folder') return;
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage) {
+      localStorage.setItem(key, mode);
+    }
+  } catch (_) {}
+}
+
+function resolveArchiveArtistId(itemId) {
+  if (itemId != null && Array.isArray(state.allItems)) {
+    const found = state.allItems.find(it => Number(it?.id) === Number(itemId));
+    if (found && Number(found.artist_id) > 0) return Number(found.artist_id);
+  }
+  return state.currentArtist?.id ? Number(state.currentArtist.id) : null;
+}
+
+async function renderArchivePasswordSuggestions(artistId, containerEl, onPick, extraCandidates = [], isCurrent = null) {
+  if (!containerEl) return;
+  const merged = [];
+  const push = pwd => {
+    const clean = String(pwd || '').trim();
+    if (clean && !merged.includes(clean)) merged.push(clean);
+  };
+  (Array.isArray(extraCandidates) ? extraCandidates : []).forEach(push);
+  if (artistId) {
+    try {
+      const res = await API.get(`/api/artists/${encodeURIComponent(artistId)}/archive-passwords`);
+      if (typeof isCurrent === 'function' && !isCurrent()) return;
+      const rows = Array.isArray(res?.passwords) ? res.passwords : [];
+      rows.forEach(r => push(r?.password));
+    } catch (_) {
+      if (typeof isCurrent === 'function' && !isCurrent()) return;
+    }
+  }
+  if (typeof isCurrent === 'function' && !isCurrent()) return;
+  if (!merged.length) {
+    containerEl.hidden = true;
+    containerEl.replaceChildren();
+    return;
+  }
+  containerEl.hidden = false;
+  containerEl.innerHTML = `<span class="archive-saved-pwd-label">${escHtml(t('常用密码'))}</span>` + merged.slice(0, 12).map(pwd => (
+    `<button type="button" class="btn btn-ghost btn-sm archive-pwd-chip" data-pick-archive-pwd="${escHtml(pwd)}" data-i18n-skip>${escHtml(pwd)}</button>`
+  )).join('');
+  containerEl.querySelectorAll('[data-pick-archive-pwd]')?.forEach?.(btn => {
+    btn.addEventListener('click', () => {
+      const picked = btn.dataset.pickArchivePwd || '';
+      if (picked && typeof onPick === 'function') onPick(picked);
+    });
+  });
+}
 
 export function stripArchiveVolumeSuffix(filename) {
   const name = String(filename || '');
@@ -53,21 +121,51 @@ export function bindArchiveModal() {
     cancelBtn.addEventListener('click', closeArchiveModal);
   }
 
-  dialog.addEventListener('cancel', e => {
-    e.preventDefault();
-    closeArchiveModal();
-  });
-
-  dialog.addEventListener('click', e => {
-    if (e.target === dialog) closeArchiveModal();
-  });
+  bindModalDialog(dialog, { onClose: closeArchiveModal });
 
   // Password retry button
   const retryBtn = $('#archivePasswordRetryBtn');
   if (retryBtn) {
     retryBtn.addEventListener('click', () => {
       const pwd = $('#archivePasswordInput')?.value || '';
-      if (currentItemId) loadArchiveInspection(currentItemId, pwd, inspectionToken);
+      if (currentItemId) loadArchiveInspection(currentItemId, pwd);
+    });
+  }
+
+  const savePwdBtn = $('#archivePasswordSaveBtn');
+  if (savePwdBtn) {
+    savePwdBtn.addEventListener('click', async () => {
+      const pwd = String($('#archivePasswordInput')?.value || '').trim();
+      const activeItemId = currentItemId;
+      const activeToken = inspectionToken;
+      const artistId = resolveArchiveArtistId(activeItemId);
+      if (!pwd) {
+        toast(t('请先输入解压密码'), 'warn');
+        return;
+      }
+      if (!artistId) {
+        toast(t('未关联画师，无法保存密码'), 'warn');
+        return;
+      }
+      try {
+        await API.postJson(`/api/artists/${encodeURIComponent(artistId)}/archive-passwords`, { password: pwd });
+        toast(t('已存入画师密码库'), 'success');
+        const isCurrent = () => activeToken === inspectionToken && currentItemId === activeItemId;
+        if (!isCurrent()) return;
+        await renderArchivePasswordSuggestions(
+          artistId,
+          $('#archiveSavedPasswords'),
+          picked => {
+            const inp = $('#archivePasswordInput');
+            if (inp) inp.value = picked;
+            if (currentItemId) loadArchiveInspection(currentItemId, picked);
+          },
+          currentArchiveData?.candidate_passwords || [],
+          isCurrent,
+        );
+      } catch (err) {
+        toast(err?.message || String(err), 'error');
+      }
     });
   }
 
@@ -76,8 +174,9 @@ export function bindArchiveModal() {
     pwdInput.addEventListener('keydown', e => {
       if (e.key === 'Enter') {
         e.preventDefault();
+        if (e.isComposing || e.keyCode === 229) return;
         const pwd = pwdInput.value || '';
-        if (currentItemId) loadArchiveInspection(currentItemId, pwd, inspectionToken);
+        if (currentItemId) loadArchiveInspection(currentItemId, pwd);
       }
     });
   }
@@ -85,6 +184,7 @@ export function bindArchiveModal() {
   // Radio button toggle for custom folder name
   $$('input[name="archiveTargetMode"]').forEach(radio => {
     radio.addEventListener('change', () => {
+      writeStoredArchiveTargetMode(ARCHIVE_TARGET_MODE_KEY, radio.value);
       const customInput = $('#archiveCustomFolderName');
       if (customInput) {
         customInput.style.display = radio.value === 'new_folder' ? 'block' : 'none';
@@ -101,6 +201,8 @@ export function bindArchiveModal() {
   if (extractBtn) {
     extractBtn.addEventListener('click', executeArchiveExtraction);
   }
+
+  bindArchiveEntriesTree($('#archiveEntriesTree'));
 
   dialog.addEventListener('keydown', e => {
     const inlinePreview = $('#archiveInlinePreview');
@@ -131,21 +233,33 @@ export function openArchiveModal(itemId, opener = null) {
   archiveDialogOpener = opener;
   currentItemId = itemId;
   currentArchiveData = null;
+  currentArchivePassword = '';
 
   // Reset inputs
   const pwdInput = $('#archivePasswordInput');
   if (pwdInput) pwdInput.value = '';
   const pwdRow = $('#archivePasswordRow');
   if (pwdRow) pwdRow.style.display = 'none';
+  const savedPwdBox = $('#archiveSavedPasswords');
+  if (savedPwdBox) {
+    savedPwdBox.hidden = true;
+    savedPwdBox.replaceChildren();
+  }
 
+  const preferredMode = readStoredArchiveTargetMode(ARCHIVE_TARGET_MODE_KEY, 'current_folder');
   const customFolderInput = $('#archiveCustomFolderName');
   if (customFolderInput) {
-    customFolderInput.style.display = 'none';
+    customFolderInput.style.display = preferredMode === 'new_folder' ? 'block' : 'none';
     customFolderInput.value = '';
   }
 
+  const preferredRadio = $(`input[name="archiveTargetMode"][value="${preferredMode}"]`);
   const currentFolderRadio = $('input[name="archiveTargetMode"][value="current_folder"]');
-  if (currentFolderRadio) currentFolderRadio.checked = true;
+  if (preferredRadio) {
+    preferredRadio.checked = true;
+  } else if (currentFolderRadio) {
+    currentFolderRadio.checked = true;
+  }
 
   const recycleCheckbox = $('#archiveRecycleSource');
   if (recycleCheckbox) recycleCheckbox.checked = true;
@@ -155,21 +269,32 @@ export function openArchiveModal(itemId, opener = null) {
   const autoArchiveInput = $('#archiveAutoArchive');
   if (autoArchiveInput) autoArchiveInput.checked = false;
 
+  const extractBtn = $('#archiveExtractBtn');
+  if (extractBtn) {
+    extractBtn.disabled = false;
+    extractBtn.textContent = '立即解压';
+  }
+
   const statusMsg = $('#archiveStatusMsg');
   if (statusMsg) {
     statusMsg.textContent = '';
     statusMsg.className = 'archive-status-msg';
   }
 
+  const titleEl = $('#archiveDialogTitle');
+  if (titleEl) {
+    titleEl.removeAttribute?.('data-i18n-skip');
+    titleEl.textContent = '压缩包预览与解压';
+  }
+
   const tree = $('#archiveEntriesTree');
   if (tree) tree.innerHTML = '<div class="archive-loading">读取中</div>';
 
   const summary = $('#archiveInfoSummary');
-  if (summary) summary.innerHTML = '';
+  if (summary) summary.replaceChildren();
 
   dialog.showModal();
-  inspectionToken += 1;
-  loadArchiveInspection(itemId, '', inspectionToken);
+  loadArchiveInspection(itemId, '');
 }
 
 export function closeArchiveModal() {
@@ -183,12 +308,14 @@ export function closeArchiveModal() {
   archiveDialogOpener = null;
   currentItemId = null;
   currentArchiveData = null;
+  currentArchivePassword = '';
   // Invalidate an inspect request still in flight: its response must not
   // repopulate a dialog the user has already closed.
   inspectionToken += 1;
 }
 
-async function loadArchiveInspection(itemId, password = '', token = null) {
+async function loadArchiveInspection(itemId, password = '') {
+  const token = ++inspectionToken;
   const summary = $('#archiveInfoSummary');
   const tree = $('#archiveEntriesTree');
   const pwdRow = $('#archivePasswordRow');
@@ -203,9 +330,9 @@ async function loadArchiveInspection(itemId, password = '', token = null) {
       password: password || undefined,
     }, {timeoutMs: 120000});
 
-    // A response for another archive, or for a dialog already closed, is not
-    // about what the user is looking at any more.
-    if (token !== null && (token !== inspectionToken || currentItemId !== itemId)) return;
+    // A response for another archive, a superseded retry, or a dialog already
+    // closed is not about what the user is looking at any more.
+    if (token !== inspectionToken || currentItemId !== itemId) return;
     currentArchiveData = data;
     const effectivePassword = password || data.matched_password || '';
     const pwdInput = $('#archivePasswordInput');
@@ -214,9 +341,9 @@ async function loadArchiveInspection(itemId, password = '', token = null) {
     }
     renderArchiveInspection(data, effectivePassword);
   } catch (err) {
-    if (token !== null && token !== inspectionToken) return;
+    if (token !== inspectionToken) return;
     const msg = err.message || String(err);
-    if (tree) tree.innerHTML = '';
+    if (tree) tree.replaceChildren();
     if (statusMsg) {
       statusMsg.textContent = msg;
       statusMsg.className = 'archive-status-msg error';
@@ -224,7 +351,46 @@ async function loadArchiveInspection(itemId, password = '', token = null) {
   }
 }
 
+function bindArchiveEntriesTree(tree) {
+  if (!tree || tree.dataset.entriesDelegated === '1') return;
+  tree.dataset.entriesDelegated = '1';
+  const resolveEntry = target => {
+    if (!(target instanceof Element)) return null;
+    const entryEl = target.closest('[data-preview-entry]');
+    if (!entryEl) return null;
+    if (typeof tree.contains === 'function' && !tree.contains(entryEl)) return null;
+    return entryEl;
+  };
+  tree.addEventListener('click', e => {
+    const entryEl = resolveEntry(e.target);
+    if (!entryEl) return;
+    const entryPath = entryEl.dataset.previewEntry;
+    if (entryPath) showInlineEntryPreview(entryPath, currentArchivePassword);
+  });
+  tree.addEventListener('keydown', e => {
+    const entryEl = resolveEntry(e.target);
+    if (!entryEl) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const entryPath = entryEl.dataset.previewEntry;
+      if (entryPath) showInlineEntryPreview(entryPath, currentArchivePassword);
+    } else if (e.key === ' ' || e.code === 'Space') {
+      e.preventDefault();
+    }
+  });
+  tree.addEventListener('keyup', e => {
+    const entryEl = resolveEntry(e.target);
+    if (!entryEl) return;
+    if (e.key === ' ' || e.code === 'Space') {
+      e.preventDefault();
+      const entryPath = entryEl.dataset.previewEntry;
+      if (entryPath) showInlineEntryPreview(entryPath, currentArchivePassword);
+    }
+  });
+}
+
 function renderArchiveInspection(data, currentPassword) {
+  currentArchivePassword = currentPassword || '';
   const summary = $('#archiveInfoSummary');
   const tree = $('#archiveEntriesTree');
   const pwdRow = $('#archivePasswordRow');
@@ -232,13 +398,44 @@ function renderArchiveInspection(data, currentPassword) {
 
   const titleEl = $('#archiveDialogTitle');
   if (titleEl) {
-    titleEl.textContent = data.archive_name || '压缩包预览与解压';
+    if (data.archive_name) {
+      titleEl.setAttribute?.('data-i18n-skip', '');
+      titleEl.textContent = data.archive_name;
+    } else {
+      titleEl.removeAttribute?.('data-i18n-skip');
+      titleEl.textContent = '压缩包预览与解压';
+    }
   }
 
   // Pre-fill folder name if empty
-  if (customFolderInput && !customFolderInput.value) {
+  if (customFolderInput) {
     const stem = stripArchiveVolumeSuffix(data.archive_name || '');
-    customFolderInput.value = stem;
+    customFolderInput.placeholder = stem || t('新建文件夹名称');
+    if (!customFolderInput.value) {
+      customFolderInput.value = stem;
+    }
+  }
+
+  const savedPwdBox = $('#archiveSavedPasswords');
+  const activeItemId = currentItemId;
+  const activeToken = inspectionToken;
+  const artistId = resolveArchiveArtistId(activeItemId);
+  const needsPasswordUi = Boolean(data.header_encrypted || data.is_encrypted || currentPassword);
+  if (needsPasswordUi) {
+    renderArchivePasswordSuggestions(
+      artistId,
+      savedPwdBox,
+      picked => {
+        const inp = $('#archivePasswordInput');
+        if (inp) inp.value = picked;
+        if (currentItemId) loadArchiveInspection(currentItemId, picked);
+      },
+      data.candidate_passwords || [],
+      () => activeToken === inspectionToken && currentItemId === activeItemId,
+    );
+  } else if (savedPwdBox) {
+    savedPwdBox.hidden = true;
+    savedPwdBox.replaceChildren();
   }
 
   // Handle encryption
@@ -246,7 +443,7 @@ function renderArchiveInspection(data, currentPassword) {
     if (pwdRow) pwdRow.style.display = 'flex';
     $('#archivePasswordInput')?.focus?.();
     if (summary) {
-      summary.innerHTML = `<div class="archive-meta-line"><b>${escHtml(data.archive_name)}</b> (${formatSize(data.archive_size)}) \u00b7 <span>${t('压缩包已加密')}</span></div>`;
+      summary.innerHTML = `<div class="archive-meta-line"><b data-i18n-skip>${escHtml(data.archive_name)}</b> (${formatSize(data.archive_size)}) \u00b7 <span>${t('压缩包已加密')}</span></div>`;
     }
     if (tree) {
       tree.innerHTML = '<div class="archive-notice">文件名已加密，请输入密码后点击“解锁预览”。</div>';
@@ -254,7 +451,7 @@ function renderArchiveInspection(data, currentPassword) {
     return;
   }
 
-  if (data.is_encrypted && pwdRow) {
+  if (needsPasswordUi && pwdRow) {
     pwdRow.style.display = 'flex';
     if (!currentPassword) $('#archivePasswordInput')?.focus?.();
   } else if (pwdRow) {
@@ -273,7 +470,7 @@ function renderArchiveInspection(data, currentPassword) {
 
     summary.innerHTML = `
       <div class="archive-meta-line">
-        <span class="archive-meta-badge">${escHtml(data.archive_name)}</span>
+        <span class="archive-meta-badge" data-i18n-skip>${escHtml(data.archive_name)}</span>
         <span class="archive-meta-sub">${formatSize(data.archive_size)} \u00b7 ${t('共 {total} 个文件', {total: s.total_files || 0})}${detailsStr} \u00b7 ${t('解压后约 {size}', {size: formatSize(s.total_uncompressed_bytes || 0)})}</span>
       </div>
     `;
@@ -295,12 +492,12 @@ function renderArchiveInspection(data, currentPassword) {
 
       const sizeStr = entry.is_dir ? '' : formatSize(entry.size);
       const entryClass = isImg ? 'archive-entry-item clickable' : 'archive-entry-item';
-      const previewAttr = isImg ? `data-preview-entry="${escHtml(entry.path)}"` : '';
+      const previewAttr = isImg ? `data-preview-entry="${escHtml(entry.path)}" role="button" tabindex="0"` : '';
 
       return `
-        <div class="${entryClass}" ${previewAttr} title="${escHtml(entry.path)}">
+        <div class="${entryClass}" ${previewAttr} data-i18n-skip title="${escHtml(entry.path)}">
           <span class="archive-entry-icon">${icon}</span>
-          <span class="archive-entry-path">${escHtml(entry.path)}</span>
+          <span class="archive-entry-path" data-i18n-skip>${escHtml(entry.path)}</span>
           <span class="archive-entry-size">${sizeStr}</span>
         </div>
       `;
@@ -311,14 +508,7 @@ function renderArchiveInspection(data, currentPassword) {
       : '';
 
     tree.innerHTML = `<div class="archive-list-container">${rows}</div>${moreNotice}<div id="archiveInlinePreview" class="archive-inline-preview" style="display:none"></div>`;
-
-    // Click image entry to preview inline
-    tree.querySelectorAll('[data-preview-entry]').forEach(el => {
-      el.addEventListener('click', () => {
-        const entryPath = el.dataset.previewEntry;
-        showInlineEntryPreview(entryPath, currentPassword);
-      });
-    });
+    bindArchiveEntriesTree(tree);
   }
 }
 
@@ -349,7 +539,7 @@ function showInlineEntryPreview(entryPath, password) {
         </div>
       </div>
       <div class="archive-preview-img-wrap">
-        <img id="archiveInlinePreviewImg" src="${url}" alt="" loading="lazy">
+        <img id="archiveInlinePreviewImg" src="${url}" alt="" decoding="async" fetchpriority="high">
       </div>
     </div>
   `;
@@ -370,7 +560,7 @@ function showInlineEntryPreview(entryPath, password) {
   $('#archiveClosePreviewBtn')?.addEventListener('click', () => {
     previewableEls.forEach(el => el.classList.remove('active'));
     container.style.display = 'none';
-    container.innerHTML = '';
+    container.replaceChildren();
   });
   container.scrollIntoView?.({behavior: 'smooth', block: 'nearest'});
 }
@@ -390,8 +580,11 @@ export function showExtractionProgress(info = {}) {
   const titleEl = $('#progressTitle');
   if (titleEl) titleEl.textContent = t('正在解压');
   const pct = total > 0 ? Math.round((current / total) * 100) : (info.indeterminate ? 100 : 0);
+  const clampedPct = Math.min(Math.max(pct, 0), 100);
   const fillEl = $('#progressFill');
-  if (fillEl) fillEl.style.width = Math.min(Math.max(pct, 0), 100) + '%';
+  if (fillEl) {
+    fillEl.style.transform = `scaleX(${(clampedPct / 100).toFixed(4)})`;
+  }
   const countEl = $('#progressCount');
   if (countEl) countEl.textContent = total > 1 ? `${current} / ${total}` : (total === 1 ? '1 / 1' : '');
   const pathEl = $('#progressPath');
@@ -415,7 +608,12 @@ export function hideExtractionProgress() {
 }
 
 async function executeArchiveExtraction() {
-  if (!currentItemId) return;
+  const itemId = currentItemId;
+  if (!itemId) return;
+  const activeToken = inspectionToken;
+  const extractSeq = ++activeExtractionSeq;
+  const isSameModalSession = () => activeToken === inspectionToken && currentItemId === itemId;
+  let closedOwnModal = false;
 
   const extractBtn = $('#archiveExtractBtn');
   const statusMsg = $('#archiveStatusMsg');
@@ -451,7 +649,7 @@ async function executeArchiveExtraction() {
 
   try {
     const res = await API.postJson('/api/archives/extract', {
-      item_id: currentItemId,
+      item_id: itemId,
       password: password || undefined,
       target_mode: targetMode,
       custom_folder_name: customFolderName || undefined,
@@ -461,7 +659,15 @@ async function executeArchiveExtraction() {
     toast(res.recycled_source
       ? t('已解压 {count} 项文件，原压缩包已移入回收站', {count: res.extracted_count || 0})
       : t('已解压 {count} 项文件', {count: res.extracted_count || 0}));
-    closeArchiveModal();
+    if (res.recycled_source && itemId != null) {
+      state.selectedIds.delete(Number(itemId));
+      const { updateEditBar } = await import('./editbar.js');
+      updateEditBar();
+    }
+    if (isSameModalSession()) {
+      closeArchiveModal();
+      closedOwnModal = true;
+    }
 
     // Schedule before the view refresh: the scheduler debounces it anyway and
     // a failing refresh must not drop the plan update.
@@ -473,18 +679,24 @@ async function executeArchiveExtraction() {
     await refreshCurrentView();
   } catch (err) {
     const msg = err.message || String(err);
-    if (statusMsg) {
+    if (isSameModalSession() && statusMsg) {
       statusMsg.textContent = t('解压失败：{msg}', {msg});
       statusMsg.className = 'archive-status-msg error';
+    } else {
+      toast(t('解压失败：{msg}', {msg}), 'error');
     }
   } finally {
-    hideExtractionProgress();
-    // The plan-generation checkbox is a one-shot option for this extraction,
-    // success or failure alike.
-    if (autoArchiveInput) autoArchiveInput.checked = false;
-    if (extractBtn) {
-      extractBtn.disabled = false;
-      extractBtn.textContent = '立即解压';
+    if (extractSeq === activeExtractionSeq) {
+      hideExtractionProgress();
+    }
+    if (isSameModalSession() || (closedOwnModal && currentItemId === null)) {
+      // The plan-generation checkbox is a one-shot option for this extraction,
+      // success or failure alike.
+      if (autoArchiveInput) autoArchiveInput.checked = false;
+      if (extractBtn) {
+        extractBtn.disabled = false;
+        extractBtn.textContent = '立即解压';
+      }
     }
   }
 }
@@ -536,16 +748,15 @@ export function bindBatchArchiveModal() {
   const cancelBtn = $('#batchArchiveCancelBtn');
   if (cancelBtn) cancelBtn.addEventListener('click', closeBatchArchiveModal);
 
-  dialog.addEventListener('cancel', e => {
-    e.preventDefault();
-    closeBatchArchiveModal();
-  });
-  dialog.addEventListener('click', e => {
-    if (e.target === dialog) closeBatchArchiveModal();
-  });
+  bindModalDialog(dialog, { onClose: closeBatchArchiveModal });
 
   dialog.querySelectorAll('input[name="batchArchiveScope"]').forEach(radio => {
     radio.addEventListener('change', updateBatchArchiveSummaryCount);
+  });
+  dialog.querySelectorAll('input[name="batchArchiveTargetMode"]').forEach(radio => {
+    radio.addEventListener('change', () => {
+      writeStoredArchiveTargetMode(BATCH_ARCHIVE_TARGET_MODE_KEY, radio.value);
+    });
   });
 
   const extractBtn = $('#batchArchiveExtractBtn');
@@ -556,6 +767,7 @@ export function openBatchArchiveModal(options = {}) {
   const dialog = $('#batchArchiveDialog');
   if (!dialog) return;
 
+  bindBatchArchiveModal();
   batchArchiveOptions = options;
   const selectedArchives = Array.isArray(options.selectedArchives)
     ? options.selectedArchives.filter(isBatchExtractableArchiveItem)
@@ -590,8 +802,22 @@ export function openBatchArchiveModal(options = {}) {
 
   const pwdInput = $('#batchArchivePasswordInput');
   if (pwdInput) pwdInput.value = lastBatchArchivePassword || '';
+  batchModalToken += 1;
+  const activeBatchToken = batchModalToken;
+  renderArchivePasswordSuggestions(
+    artistId,
+    $('#batchArchiveSavedPasswords'),
+    picked => {
+      const inp = $('#batchArchivePasswordInput');
+      if (inp) inp.value = picked;
+    },
+    [],
+    () => activeBatchToken === batchModalToken,
+  );
 
-  const targetRadio = dialog.querySelector('input[name="batchArchiveTargetMode"][value="new_folder"]');
+  const preferredBatchMode = readStoredArchiveTargetMode(BATCH_ARCHIVE_TARGET_MODE_KEY, 'new_folder');
+  const targetRadio = dialog.querySelector(`input[name="batchArchiveTargetMode"][value="${preferredBatchMode}"]`)
+    || dialog.querySelector('input[name="batchArchiveTargetMode"][value="new_folder"]');
   if (targetRadio) targetRadio.checked = true;
 
   const recycleCheckbox = $('#batchArchiveRecycleSource');
@@ -612,12 +838,14 @@ export function openBatchArchiveModal(options = {}) {
 export function closeBatchArchiveModal() {
   const dialog = $('#batchArchiveDialog');
   if (dialog?.open) dialog.close();
+  batchModalToken += 1;
 }
 
 export async function executeBatchArchiveExtraction() {
   if (isBatchExtracting) return;
   const dialog = $('#batchArchiveDialog');
   const statusMsg = $('#batchArchiveStatusMsg');
+  const extractBtn = $('#batchArchiveExtractBtn');
 
   const pwdInput = $('#batchArchivePasswordInput');
   const targetModeRadio = dialog ? dialog.querySelector('input[name="batchArchiveTargetMode"]:checked') : null;
@@ -632,66 +860,76 @@ export async function executeBatchArchiveExtraction() {
   const recycleSource = recycleCheckbox ? recycleCheckbox.checked : true;
   const autoArchive = Boolean(autoArchiveInput && autoArchiveInput.checked);
 
-  let targetArchives = [];
   const artistId = batchArchiveOptions?.artistId || (state.currentArtist ? state.currentArtist.id : null);
+  const artistLoadSeqAtStart = Number(state.artistLoadSeq || 0);
+  const isSameArtistContext = () =>
+    (state.currentArtist ? Number(state.currentArtist.id) : null) === (artistId != null ? Number(artistId) : null)
+    && Number(state.artistLoadSeq || 0) === artistLoadSeqAtStart;
 
-  if (scope === 'all_artist' && artistId) {
-    if (statusMsg) {
-      statusMsg.textContent = t('正在准备批量解压');
-      statusMsg.className = 'archive-status-msg';
-    }
-    try {
-      const pageSize = 500;
-      let offset = 0;
-      const allItems = [];
-      while (true) {
-        const res = await API.get(
-          `/api/items?artist_id=${artistId}&archive_only=true&limit=${pageSize}&offset=${offset}`,
-        );
-        const batch = Array.isArray(res?.items) ? res.items : [];
-        allItems.push(
-          ...batch.filter(item => item && (item.media_type === 'archive' || item.is_archive)),
-        );
-        if (batch.length < pageSize) break;
-        offset += batch.length;
-      }
-      targetArchives = allItems.filter(isBatchExtractableArchiveItem);
-    } catch (e) {
-      toast('获取画师压缩包列表失败：' + (e.message || e), 'error');
-      return;
-    }
-  } else {
-    targetArchives = (
-      Array.isArray(batchArchiveOptions?.selectedArchives)
-        ? batchArchiveOptions.selectedArchives
-        : []
-    ).filter(isBatchExtractableArchiveItem);
-  }
-
-  if (targetArchives.length === 0) {
-    toast(t('没有需要解压的压缩包'), 'warn');
-    closeBatchArchiveModal();
-    return;
-  }
-
-  closeBatchArchiveModal();
   isBatchExtracting = true;
   batchExtractCancelled = false;
-  const total = targetArchives.length;
+  if (extractBtn) extractBtn.disabled = true;
+
+  let targetArchives = [];
+  let total = 0;
   let succeeded = 0;
   let skippedPwd = 0;
   let failed = 0;
-
+  let startedExtraction = false;
   const stopBtn = $('#stopScanBtn');
-  if (total > 1 && stopBtn) stopBtn.style.display = '';
-
-  showExtractionProgress({
-    current: 0,
-    total,
-    currentFile: targetArchives[0]?.file_name || targetArchives[0]?.file_path || '',
-  });
 
   try {
+    if (scope === 'all_artist' && artistId) {
+      if (statusMsg) {
+        statusMsg.textContent = t('正在准备批量解压');
+        statusMsg.className = 'archive-status-msg';
+      }
+      try {
+        const pageSize = 500;
+        let offset = 0;
+        const allItems = [];
+        while (true) {
+          const res = await API.get(
+            `/api/items?artist_id=${artistId}&archive_only=true&limit=${pageSize}&offset=${offset}`,
+          );
+          const batch = Array.isArray(res?.items) ? res.items : [];
+          allItems.push(
+            ...batch.filter(item => item && (item.media_type === 'archive' || item.is_archive)),
+          );
+          if (batch.length < pageSize) break;
+          offset += batch.length;
+        }
+        targetArchives = allItems.filter(isBatchExtractableArchiveItem);
+      } catch (e) {
+        toast('获取画师压缩包列表失败：' + (e.message || e), 'error');
+        return;
+      }
+    } else {
+      targetArchives = (
+        Array.isArray(batchArchiveOptions?.selectedArchives)
+          ? batchArchiveOptions.selectedArchives
+          : []
+      ).filter(isBatchExtractableArchiveItem);
+    }
+
+    if (targetArchives.length === 0) {
+      toast(t('没有需要解压的压缩包'), 'warn');
+      closeBatchArchiveModal();
+      return;
+    }
+
+    closeBatchArchiveModal();
+    startedExtraction = true;
+    total = targetArchives.length;
+
+    if (total > 1 && stopBtn) stopBtn.style.display = '';
+
+    showExtractionProgress({
+      current: 0,
+      total,
+      currentFile: targetArchives[0]?.file_name || targetArchives[0]?.file_path || '',
+    });
+
     for (let i = 0; i < total; i++) {
       if (batchExtractCancelled) break;
       const archive = targetArchives[i];
@@ -729,17 +967,25 @@ export async function executeBatchArchiveExtraction() {
     }
   } finally {
     isBatchExtracting = false;
-    if (stopBtn && !state.scanRunning) stopBtn.style.display = 'none';
-    hideExtractionProgress();
+    if (extractBtn) extractBtn.disabled = false;
+    if (startedExtraction) {
+      if (stopBtn && !state.scanRunning) stopBtn.style.display = 'none';
+      hideExtractionProgress();
+    }
   }
 
   if (autoArchive && artistId) {
     scheduleFolderRenamesRefresh(artistId);
   }
 
-  // Clear selections and refresh views
-  const { applySelectionChange } = await import('./editbar.js');
-  applySelectionChange([], {reason: 'batch_extract', schedule: false});
+  // Only clear selections when the user is still viewing the same artist;
+  // switching artists mid-batch must not wipe the new artist's selection.
+  if (isSameArtistContext()) {
+    const { applySelectionChange } = await import('./editbar.js');
+    if (isSameArtistContext()) {
+      applySelectionChange([], {reason: 'batch_extract', schedule: false});
+    }
+  }
   await refreshCurrentView();
 
   if (batchExtractCancelled) {

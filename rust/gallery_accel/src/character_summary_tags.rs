@@ -27,36 +27,41 @@ pub(crate) fn list_character_summary_tags(
         .iter()
         .map(|row| (row.name.clone(), (row.id, row.reference_count)))
         .collect();
+    let (cte_artist_filter, outer_artist_filter) = if artist_id.is_some() {
+        (
+            "AND i.id IN (SELECT it2.item_id FROM item_tags it2 JOIN tags t2 ON t2.id = it2.tag_id WHERE t2.artist_id = ?1)",
+            "WHERE t.artist_id = ?1",
+        )
+    } else {
+        ("", "")
+    };
     let sql = format!(
         "
+        WITH single_tag_items AS (
+            SELECT it.item_id, MIN(it.tag_id) AS tag_id
+            FROM item_tags it
+            JOIN items i ON i.id = it.item_id
+            WHERE i.missing = 0
+              AND i.media_type = 'image'
+              AND i.is_archive = 0
+              {cte_artist_filter}
+            GROUP BY it.item_id
+            HAVING COUNT(*) = 1
+        )
         SELECT
             MIN(t.id) AS id,
             t.name,
             GROUP_CONCAT(DISTINCT t.id) AS tag_ids,
             COUNT(DISTINCT t.artist_id) AS artist_count,
-            COUNT(DISTINCT i.id) AS single_tag_image_count
+            COUNT(DISTINCT sti.item_id) AS single_tag_image_count
         FROM tags t
         JOIN artists a ON a.id = t.artist_id
-        LEFT JOIN item_tags it ON it.tag_id = t.id
-        LEFT JOIN items i ON i.id = it.item_id
-            AND i.missing = 0
-            AND i.media_type = 'image'
-            AND i.is_archive = 0
-            AND (
-                SELECT COUNT(*)
-                FROM item_tags only_it
-                WHERE only_it.item_id = i.id
-            ) = 1
-        {}
+        LEFT JOIN single_tag_items sti ON sti.tag_id = t.id
+        {outer_artist_filter}
         GROUP BY t.name
-        ",
-        if artist_id.is_some() {
-            "WHERE t.artist_id = ?"
-        } else {
-            ""
-        }
+        "
     );
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let rows = if let Some(artist_id) = artist_id {
         stmt.query_map([artist_id], |row| {
             character_summary_tag_from_row(row, &characters_by_name)

@@ -1,3 +1,5 @@
+extern crate self as gallery_accel;
+
 use serde_json::{json, Value};
 
 #[macro_use]
@@ -71,6 +73,8 @@ pub mod pinyin_search;
 pub mod product_ui;
 pub mod recognition_status;
 mod recycle;
+pub mod route_params;
+pub mod routes;
 pub mod runtime_prepare;
 pub mod scan;
 mod scan_candidates_write;
@@ -148,35 +152,40 @@ pub use move_groups::move_candidate_groups_response;
 pub use move_history::move_history_response;
 pub use moves::move_candidates_response;
 pub use netdisk::{
-    bridge_move_is_isolated, bridge_task_view, create_bridge_task, default_bridge_identity,
-    ensure_netdisk_bridge_schema, ensure_netdisk_staging_directory, generate_event_scripter_script,
-    latest_bridge_session, list_bridge_tasks, load_bridge_task, load_netdisk_settings,
-    netdisk_is_disconnected, post_evidence_state, process_bridge_exchange, queue_bridge_command,
-    remember_bridge_token, resolve_netdisk_staging_directory, rotate_bridge_token,
-    save_netdisk_settings, saved_bridge_token, set_netdisk_disconnected, submit_bridge_task,
-    verify_bridge_token, BridgeCapabilities, BridgeCommand, BridgeCommandResult, BridgeConflict,
-    BridgeExchangePayload, BridgeExchangeResponse, BridgeInvalid, BridgeLinkStatus,
-    BridgeSnapshotPage, BridgeTask, NetdiskSettings, BRIDGE_TASK_REGISTERED, BRIDGE_TASK_SETTLED,
-    BRIDGE_TASK_SUBMITTED, NETDISK_BRIDGE_PAYLOAD_MAX_BYTES, NETDISK_PROTOCOL_VERSION,
+    bridge_move_is_isolated, bridge_script_revision, bridge_task_view, create_adhoc_bridge_task,
+    create_bridge_task, default_bridge_identity, ensure_netdisk_bridge_schema,
+    ensure_netdisk_staging_directory, generate_event_scripter_loader,
+    generate_event_scripter_script, hmac_sha256_hex, latest_bridge_session, list_bridge_tasks,
+    load_bridge_task, load_netdisk_settings, netdisk_is_disconnected, normalize_loopback_base_url,
+    post_evidence_state, process_bridge_exchange, queue_bridge_command, remember_bridge_token,
+    remove_bridge_task, resolve_netdisk_staging_directory, rotate_bridge_token,
+    save_netdisk_settings, saved_bridge_token, set_netdisk_disconnected, sha256_hex,
+    signed_bridge_script_bundle, submit_bridge_task, verify_bridge_token, BridgeCapabilities,
+    BridgeCommand, BridgeCommandResult, BridgeConflict, BridgeExchangePayload,
+    BridgeExchangeResponse, BridgeInvalid, BridgeLinkStatus, BridgeSnapshotPage, BridgeTask,
+    NetdiskSettings, RemoveBridgeTaskOutcome, SignedBridgeScriptBundle, BRIDGE_TASK_REGISTERED,
+    BRIDGE_TASK_REMOVED, BRIDGE_TASK_SETTLED, BRIDGE_TASK_SUBMITTED,
+    NETDISK_BRIDGE_PAYLOAD_MAX_BYTES, NETDISK_LOADER_VERSION, NETDISK_PROTOCOL_VERSION,
     NETDISK_SCRIPT_VERSION,
 };
 pub use operations::operation_history_response;
 pub use pawchive::{
-    accept_legacy_scope, add_subscription_from_url, assess_post, assess_work_from_ledger,
-    cancel_attempt, create_attempt, delete_subscription, demand_set, demand_set_for_work,
-    finish_pawchive_sync, get_pawchive_settings, get_subscription, link_evidence_to_items,
-    list_artist_posts_page, list_filtered_post_ids, list_pawchive_events, list_post_attempts,
-    list_post_candidates, list_subscription_posts, list_subscriptions, pawchive_http_client,
-    pawchive_redirect_policy, pawchive_round_due, pawchive_sync_status, plan_manual_post,
-    record_external_receipt, record_post_decision, record_selection, record_selection_for_filter,
-    required_resources, run_manual_attempt, run_pawchive_reconcile, run_pawchive_sync,
-    save_pawchive_settings, schedule_round_order, set_subscription_mode, subscription_summary,
-    toggle_subscription, try_begin_pawchive_sync, verify_post_files, AttemptError, AttemptOutcome,
-    CancelOutcome, DecisionOutcome, DemandSet, ExternalReceipt, FilterSelectionOutcome,
-    LegacyScopeOutcome, ManualPostPlan, PawchiveSettings, PawchiveSyncStatus, PostAssessment,
-    PostAttemptSummary, PostDecisionAction, PostListFilter, PostState, ReceiptOutcome, RoundQueue,
-    ScheduledPost, SelectionError, SelectionOutcome, StablePostPage, StablePostRow,
-    SubscriptionMode, SyncTrigger, LEDGER_REASON_UNKNOWN_WORK, PAWCHIVE_FILTER_SELECTION_MAX_POSTS,
+    accept_legacy_scope, add_subscription_from_url, add_subscription_from_url_with_parent,
+    assess_post, assess_work_from_ledger, cancel_attempt, create_attempt, delete_subscription,
+    demand_set, demand_set_for_work, finish_pawchive_sync, get_pawchive_settings, get_subscription,
+    link_evidence_to_items, list_artist_posts_page, list_filtered_post_ids, list_pawchive_events,
+    list_post_attempts, list_post_candidates, list_subscription_posts, list_subscriptions,
+    pawchive_http_client, pawchive_redirect_policy, pawchive_round_due, pawchive_sync_status,
+    plan_manual_post, record_external_receipt, record_post_decision, record_selection,
+    record_selection_for_filter, required_resources, run_manual_attempt, run_pawchive_reconcile,
+    run_pawchive_sync, save_pawchive_settings, schedule_round_order, set_subscription_mode,
+    subscription_summary, toggle_subscription, try_begin_pawchive_sync, verify_post_files,
+    AttemptError, AttemptOutcome, CancelOutcome, DecisionOutcome, DemandSet, ExternalReceipt,
+    FilterSelectionOutcome, LegacyScopeOutcome, ManualPostPlan, PawchiveSettings,
+    PawchiveSyncStatus, PostAssessment, PostAttemptSummary, PostDecisionAction, PostListFilter,
+    PostState, ReceiptOutcome, RoundQueue, ScheduledPost, SelectionError, SelectionOutcome,
+    StablePostPage, StablePostRow, SubscriptionMode, SyncTrigger, LEDGER_REASON_UNKNOWN_WORK,
+    PAWCHIVE_FILTER_SELECTION_MAX_POSTS,
 };
 pub use pawchive_groups::{
     apply_grouping, begin_group_move_intent, claim_publish_reservation, content_group_locations,

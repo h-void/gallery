@@ -81,14 +81,14 @@ fn list_move_candidates(
 }
 
 fn count_waiting_hash_candidates(conn: &Connection) -> Result<i64> {
-    conn.query_row(
+    conn.prepare_cached(
         "
         SELECT COUNT(*)
         FROM (
             SELECT 's' || id AS key
             FROM scan_candidates
             WHERE status IN ('pending', 'candidate')
-              AND COALESCE(hash_status, '') != 'done'
+              AND hash_status IN ('pending', '', 'error', 'processing')
             UNION
             SELECT
                 CASE
@@ -100,8 +100,7 @@ fn count_waiting_hash_candidates(conn: &Connection) -> Result<i64> {
               AND reason='missing_hash_not_ready'
         )
         ",
-        [],
-        |row| row.get(0),
-    )
+    )?
+    .query_row([], |row| row.get(0))
     .context("count waiting hash candidates")
 }

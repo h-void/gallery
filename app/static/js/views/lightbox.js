@@ -4,12 +4,13 @@
 import { API, scheduleFolderRenamesRefresh } from '../api.js';
 import { state, isActionBusy, setActionBusy } from '../store.js';
 import {
-  $, $$, escHtml, formatSize, copyText, downloadFileName, renderTagNamesHtml, joinUiMeta,
+  $, $$, escHtml, formatSize, copyText, downloadFileName, renderTagNamesHtml, joinUiMeta, fileExtensionLabel,
 } from '../utils.js';
 import { toast, logUiAction, collectUiLogContext, frontendErrorText } from '../logging.js';
 import { t } from '../i18n.js';
-import { syncFavoriteButtons, toggleItemFavorite, isGifItem, fileVersionParam, renderGrid, jumpToTag } from './grid.js';
+import { syncFavoriteButtons, toggleItemFavorite, isGifItem, fileVersionParam, renderGrid, patchGridCard, jumpToTag } from './grid.js';
 import { renderSidebar, renderToolbar, renderFolderTree, selectFolder, isGlobalSearchActive, syncClearSearch, loadItems } from './sidebar.js';
+import { updateEditBar, invalidateDefaultGlobalEditTagCache } from './editbar.js';
 import { selectArtist, syncBrowseUrl } from '../router.js';
 
 const LIGHTBOX_ZOOM_MIN = 0.5;
@@ -19,6 +20,9 @@ export const LIGHTBOX_DOUBLE_CLICK_ZOOM = 2.5;
 export const LIGHTBOX_DOUBLE_TAP_ZOOM = LIGHTBOX_DOUBLE_CLICK_ZOOM;
 const LIGHTBOX_DOUBLE_TAP_DELAY_MS = 320;
 const LIGHTBOX_DOUBLE_TAP_DISTANCE_PX = 36;
+const LIGHTBOX_SWIPE_LOCK_PX = 14;
+const LIGHTBOX_SWIPE_THRESHOLD_PX = 64;
+const LIGHTBOX_SWIPE_VELOCITY_PX_MS = 0.45;
 const LIGHTBOX_WHEEL_NAV_DELAY = 180;
 const LIGHTBOX_VIDEO_FALLBACK_DELAY_MS = 12000;
 const VIDEO_TRANSCODE_POLL_INTERVAL_MS = 1000;
@@ -31,6 +35,32 @@ const LIGHTBOX_OPEN_FALLBACK_MS = 120;
 let lightboxCloseTimer = 0;
 let lightboxOpenRaf = 0;
 let lightboxOpenFallbackTimer = 0;
+let lightboxTextAbortController = null;
+let activeLightboxImageLoader = null;
+let lightboxSwipe = null;
+const lightboxArtistTagsById = new Map();
+
+function cancelActiveLightboxImageLoader() {
+  if (!activeLightboxImageLoader) return;
+  const loader = activeLightboxImageLoader;
+  activeLightboxImageLoader = null;
+  loader.onload = null;
+  loader.onerror = null;
+  try { loader.src = ''; } catch (e) {}
+}
+
+function clearActiveLightboxImageLoader(loader) {
+  if (activeLightboxImageLoader === loader) {
+    activeLightboxImageLoader = null;
+  }
+}
+
+function abortLightboxTextFetch() {
+  if (lightboxTextAbortController) {
+    lightboxTextAbortController.abort();
+    lightboxTextAbortController = null;
+  }
+}
 
 function markLightboxOpen(lightbox) {
   if (lightboxOpenRaf) {
@@ -130,6 +160,7 @@ function setLightboxVideoStatus(text) {
 async function waitForVideoTranscode(video, token) {
   const deadline = performance.now() + VIDEO_TRANSCODE_WAIT_TIMEOUT_MS;
   while (performance.now() < deadline) {
+    if (token !== video.dataset.loadToken || !video.dataset.transcodeStatusSrc) return null;
     const status = await API.get(video.dataset.transcodeStatusSrc);
     if (token !== video.dataset.loadToken) return null;
     if (status.status === 'ready') return status;
@@ -138,11 +169,12 @@ async function waitForVideoTranscode(video, token) {
     }
     await new Promise(resolve => setTimeout(resolve, VIDEO_TRANSCODE_POLL_INTERVAL_MS));
   }
+  if (token !== video.dataset.loadToken) return null;
   throw new Error('video transcode timed out');
 }
 
 async function startLightboxVideoTranscode(video) {
-  if (!video || !video.dataset.filePath) return;
+  if (!video || !video.dataset.filePath || !video.dataset.transcodeStatusSrc) return;
   const token = video.dataset.loadToken || '';
   const transcodeStartedAt = performance.now();
   try {
@@ -400,6 +432,7 @@ function pumpLightboxPreloadQueue() {
     if (lightboxPreloadCache.has(entry.url)) continue;
     const img = new Image();
     img.decoding = 'async';
+    img.fetchPriority = 'low';
     lightboxPreloadActive = {url: entry.url, img};
     img.onload = () => finishLightboxPreload(entry, img, true);
     img.onerror = () => finishLightboxPreload(entry, img, false);
@@ -428,18 +461,7 @@ export function preloadAdjacentLightboxMedia(items, currentIndex) {
     if (lightboxPreloadQueue.some(queued => queued.url === url)) continue;
     lightboxPreloadQueue.push({url, generation});
   }
-  const kick = () => {
-    if (generation === lightboxPreloadGeneration) pumpLightboxPreloadQueue();
-  };
-  const current = $('#lightboxImg');
-  if (current && current.complete === false && typeof current.addEventListener === 'function') {
-    current.addEventListener('load', kick, {once: true});
-    current.addEventListener('error', kick, {once: true});
-  } else if (current && typeof current.decode === 'function' && current.complete) {
-    current.decode().then(kick, kick);
-  } else {
-    kick();
-  }
+  if (generation === lightboxPreloadGeneration) pumpLightboxPreloadQueue();
 }
 
 export function showLightboxImage(items) {
@@ -447,6 +469,13 @@ export function showLightboxImage(items) {
   if (!item) return;
   syncLightboxAccessibleName(item);
   const loadToken = ++state.lightboxLoadToken;
+  const activeIndex = state.lightboxIndex;
+  cancelActiveLightboxImageLoader();
+  cancelLightboxPreloadWork();
+  const scheduleAdjacentPreload = () => {
+    if (loadToken !== state.lightboxLoadToken) return;
+    preloadAdjacentLightboxMedia(items, activeIndex);
+  };
   const mediaType = item.media_type || 'image';
   const lightbox = $('#lightbox');
   lightbox.classList.toggle('text-mode', mediaType === 'text');
@@ -473,7 +502,8 @@ export function showLightboxImage(items) {
   video.style.display = 'none';
   file.style.display = 'none';
   const textEl = $('#lightboxText');
-  if (textEl) { textEl.style.display = 'none'; textEl.innerHTML = ''; }
+  if (textEl) { textEl.style.display = 'none'; textEl.replaceChildren(); }
+  abortLightboxTextFetch();
   clearLightboxVideoFallbackTimer(video);
   video.pause();
   video.removeAttribute('src');
@@ -492,6 +522,7 @@ export function showLightboxImage(items) {
   delete video.dataset.loadToken;
   video.load();
 
+  let preloadDeferredToLoader = false;
   if (mediaType === 'video') {
     img.classList.remove('loading');
     video.dataset.itemId = String(item.id);
@@ -522,14 +553,53 @@ export function showLightboxImage(items) {
     video.style.display = '';
   } else if (mediaType === 'source') {
     img.classList.remove('loading');
-    file.innerHTML = `<div class="source-mark">SRC</div><div data-i18n-skip>${escHtml(item.file_name)}</div><small>${formatSize(item.file_size)}</small>`;
+    const sourceExt = fileExtensionLabel(item.file_name || item.file_path, 'SRC');
+    file.innerHTML = `<div class="source-mark" data-i18n-skip>${escHtml(sourceExt)}</div><div data-i18n-skip>${escHtml(item.file_name)}</div><small>${formatSize(item.file_size)}</small>`;
     file.style.display = 'flex';
+    if (typeof Image === 'function' && /\.(psd|psb|clip)$/i.test(item.file_name || item.file_path || '')) {
+      preloadDeferredToLoader = true;
+      const sourcePreviewUrl = API.previewUrl(item.file_path, fileVersionParam(item), 2048);
+      const sourceLoader = new Image();
+      sourceLoader.decoding = 'async';
+      sourceLoader.fetchPriority = 'high';
+      activeLightboxImageLoader = sourceLoader;
+      sourceLoader.onload = () => {
+        clearActiveLightboxImageLoader(sourceLoader);
+        if (loadToken !== state.lightboxLoadToken) return;
+        file.style.display = 'none';
+        img.src = sourcePreviewUrl;
+        img.classList.remove('loading', 'failed', 'placeholder');
+        img.classList.add('ready');
+        img.style.display = '';
+        if (sourceLoader.naturalWidth > 0 && sourceLoader.naturalHeight > 0) {
+          item.width = item.width || sourceLoader.naturalWidth;
+          item.height = item.height || sourceLoader.naturalHeight;
+          const specsEl = $('#lightboxMetaSpecs');
+          if (specsEl) {
+            const nextSpecs = formatLightboxSpecs(item, sourceLoader.naturalWidth, sourceLoader.naturalHeight);
+            specsEl.textContent = nextSpecs;
+            specsEl.hidden = !nextSpecs;
+          }
+        }
+        scheduleAdjacentPreload();
+      };
+      sourceLoader.onerror = () => {
+        clearActiveLightboxImageLoader(sourceLoader);
+        scheduleAdjacentPreload();
+      };
+      sourceLoader.src = sourcePreviewUrl;
+    }
   } else if (mediaType === 'text') {
     img.classList.remove('loading');
     const textEl = $('#lightboxText');
     textEl.innerHTML = `<div class="lightbox-text-loading">读取中</div>`;
     textEl.style.display = 'flex';
-    API.get(API.textUrl(item.file_path))
+    if (lightboxTextAbortController) {
+      lightboxTextAbortController.abort();
+    }
+    lightboxTextAbortController = typeof AbortController === 'function' ? new AbortController() : null;
+    const textFetchOptions = lightboxTextAbortController ? {signal: lightboxTextAbortController.signal} : {};
+    API.get(API.textUrl(item.file_path), textFetchOptions)
       .then(data => {
         if (loadToken !== state.lightboxLoadToken) return;
         const truncNote = data.truncated ? `<div class="lightbox-text-truncated">${t('仅显示部分内容，文件共 {size}', {size: formatSize(data.size)})}</div>` : '';
@@ -540,9 +610,11 @@ export function showLightboxImage(items) {
         textEl.innerHTML = `<div class="lightbox-text-loading">读取失败</div>`;
       });
   } else {
+    preloadDeferredToLoader = true;
     if (displayFileUrl !== fileUrl) img.dataset.fallbackSrc = fileUrl;
     const revealLoadedImage = (src) => {
       if (loadToken !== state.lightboxLoadToken) return;
+      activeLightboxImageLoader = null;
       img.src = src;
       const reveal = () => {
         if (loadToken !== state.lightboxLoadToken) return;
@@ -559,6 +631,7 @@ export function showLightboxImage(items) {
             specsEl.hidden = !nextSpecs;
           }
         }
+        scheduleAdjacentPreload();
       };
       if (img.decode) {
         img.decode().then(reveal).catch(reveal);
@@ -568,14 +641,19 @@ export function showLightboxImage(items) {
     };
     const loadFallbackImage = (fallbackSrc) => {
       if (loadToken !== state.lightboxLoadToken) return;
+      cancelActiveLightboxImageLoader();
       const fallbackLoader = new Image();
       fallbackLoader.decoding = 'async';
+      fallbackLoader.fetchPriority = 'high';
+      activeLightboxImageLoader = fallbackLoader;
       fallbackLoader.onload = () => revealLoadedImage(fallbackSrc);
       fallbackLoader.onerror = () => {
+        clearActiveLightboxImageLoader(fallbackLoader);
         if (loadToken !== state.lightboxLoadToken) return;
         img.classList.remove('loading', 'ready', 'placeholder');
         img.classList.add('failed');
         if (!placeholderUrl) img.style.display = '';
+        scheduleAdjacentPreload();
       };
       fallbackLoader.src = fallbackSrc;
     };
@@ -585,8 +663,11 @@ export function showLightboxImage(items) {
     } else {
       const loader = new Image();
       loader.decoding = 'async';
+      loader.fetchPriority = 'high';
+      activeLightboxImageLoader = loader;
       loader.onload = () => revealLoadedImage(displayFileUrl);
       loader.onerror = () => {
+        clearActiveLightboxImageLoader(loader);
         if (loadToken !== state.lightboxLoadToken) return;
         if (img.dataset.fallbackSrc) {
           const fallbackSrc = img.dataset.fallbackSrc;
@@ -597,6 +678,7 @@ export function showLightboxImage(items) {
         img.classList.remove('loading', 'ready', 'placeholder');
         img.classList.add('failed');
         if (!placeholderUrl) img.style.display = '';
+        scheduleAdjacentPreload();
       };
       if (placeholderUrl) {
         img.src = placeholderUrl;
@@ -674,16 +756,28 @@ export function showLightboxImage(items) {
       const targetFolder = jumpFolderBtn.dataset.jumpFolder || '';
       const targetArtistId = Number(jumpFolderBtn.dataset.jumpArtist || 0);
       if (!targetFolder) return;
+      const wasGlobalSearch = isGlobalSearchActive();
       closeLightbox();
+      if (wasGlobalSearch) state.searchScope = 'auto';
       if (targetArtistId > 0 && (!state.currentArtist || Number(state.currentArtist.id) !== targetArtistId)) {
-        await selectArtist(targetArtistId, {loadItems: false});
+        const switched = await selectArtist(targetArtistId, {loadItems: false});
+        if (!switched) return;
+      } else if (wasGlobalSearch) {
+        state.activeRole = null;
+        state.activeMedia = null;
+        state.duplicatesOnly = false;
+        state.globalTagName = '';
+        renderSidebar();
+        renderToolbar();
       }
       selectFolder(targetFolder);
     });
   }
   bindLightboxInPlaceEditing(item);
   syncLightboxZoomBadge();
-  preloadAdjacentLightboxMedia(items, state.lightboxIndex);
+  if (!preloadDeferredToLoader) {
+    scheduleAdjacentPreload();
+  }
 }
 
 function formatLightboxSpecs(item, naturalW = 0, naturalH = 0) {
@@ -751,12 +845,36 @@ export function clampLightboxZoom(value) {
   return Math.max(LIGHTBOX_ZOOM_MIN, Math.min(LIGHTBOX_ZOOM_MAX, Number(parsed.toFixed(2))));
 }
 
+function clampLightboxPan() {
+  if (state.lightboxZoom <= 1) {
+    state.lightboxPanX = 0;
+    state.lightboxPanY = 0;
+    return;
+  }
+  const img = $('#lightboxImg');
+  const stage = $('#lightboxStage');
+  const viewW = (stage && stage.clientWidth) || (typeof window !== 'undefined' && window.innerWidth) || 0;
+  const viewH = (stage && stage.clientHeight) || (typeof window !== 'undefined' && window.innerHeight) || 0;
+  const baseW = (img && (img.clientWidth || img.offsetWidth)) || viewW;
+  const baseH = (img && (img.clientHeight || img.offsetHeight)) || viewH;
+  if (baseW > 0 && viewW > 0) {
+    const maxPanX = Math.max(0, Math.ceil((baseW * state.lightboxZoom - viewW) / 2));
+    state.lightboxPanX = Math.max(-maxPanX, Math.min(maxPanX, state.lightboxPanX));
+  }
+  if (baseH > 0 && viewH > 0) {
+    const maxPanY = Math.max(0, Math.ceil((baseH * state.lightboxZoom - viewH) / 2));
+    state.lightboxPanY = Math.max(-maxPanY, Math.min(maxPanY, state.lightboxPanY));
+  }
+}
+
 export function setLightboxZoom(value) {
   state.lightboxZoom = clampLightboxZoom(value);
   if (state.lightboxZoom <= 1) {
     state.lightboxPanX = 0;
     state.lightboxPanY = 0;
     state.lightboxPanActive = false;
+  } else {
+    clampLightboxPan();
   }
   applyLightboxZoom();
 }
@@ -773,6 +891,7 @@ export function resetLightboxTransform() {
   state.lightboxTapPointerId = null;
   state.lightboxTapMoved = false;
   state.lightboxLastTapAt = 0;
+  lightboxSwipe = null;
   applyLightboxZoom();
 }
 
@@ -794,6 +913,7 @@ function startLightboxPinch() {
   if (points.length < 2) return;
   const distance = lightboxPointerDistance(points[0], points[1]);
   if (distance <= 0) return;
+  lightboxSwipe = null;
   state.lightboxPinchActive = true;
   state.lightboxPinchStartDistance = distance;
   state.lightboxPinchStartZoom = state.lightboxZoom;
@@ -832,6 +952,15 @@ function handleLightboxDoubleTap(e) {
   return true;
 }
 
+function markLightboxJustPanned() {
+  lightboxJustPanned = true;
+  if (lightboxJustPannedTimer) clearTimeout(lightboxJustPannedTimer);
+  lightboxJustPannedTimer = setTimeout(() => {
+    lightboxJustPanned = false;
+    lightboxJustPannedTimer = 0;
+  }, 250);
+}
+
 export function startLightboxPan(e) {
   if (e.pointerType === 'mouse' && e.button !== 0) return;
   if (e.pointerId != null) {
@@ -852,6 +981,17 @@ export function startLightboxPan(e) {
     state.lightboxTapStartX = e.clientX;
     state.lightboxTapStartY = e.clientY;
     state.lightboxTapMoved = false;
+    if (state.lightboxZoom <= 1 && state.lightboxPointers.size <= 1) {
+      lightboxSwipe = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        startAt: Date.now(),
+        dx: 0,
+        dy: 0,
+        locked: null,
+      };
+    }
   }
   if (state.lightboxZoom <= 1) return;
   e.preventDefault();
@@ -876,21 +1016,46 @@ export function moveLightboxPan(e) {
     updateLightboxPinchZoom(e);
     return;
   }
+  if (lightboxSwipe && lightboxSwipe.pointerId === e.pointerId && state.lightboxZoom <= 1 && state.lightboxPointers.size <= 1) {
+    const dx = e.clientX - lightboxSwipe.startX;
+    const dy = e.clientY - lightboxSwipe.startY;
+    lightboxSwipe.dx = dx;
+    lightboxSwipe.dy = dy;
+    if (!lightboxSwipe.locked) {
+      if (Math.abs(dx) >= LIGHTBOX_SWIPE_LOCK_PX && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        lightboxSwipe.locked = 'x';
+        state.lightboxTapMoved = true;
+      } else if (Math.abs(dy) >= LIGHTBOX_SWIPE_LOCK_PX && Math.abs(dy) >= Math.abs(dx)) {
+        lightboxSwipe.locked = 'y';
+      }
+    }
+    if (lightboxSwipe.locked === 'x') {
+      e.preventDefault();
+      e.stopPropagation();
+      markLightboxJustPanned();
+      const items = lightboxItems();
+      const atStart = state.lightboxIndex <= 0 && dx > 0;
+      const atEnd = state.lightboxIndex >= items.length - 1 && !state.hasMoreItems && dx < 0;
+      const visualDx = (atStart || atEnd) ? dx * 0.3 : dx;
+      const img = $('#lightboxImg');
+      if (img) {
+        img.classList.add('panning');
+        img.style.transform = `translate(${Math.round(visualDx)}px, 0px) scale(${state.lightboxZoom})`;
+      }
+    }
+    return;
+  }
   if (!state.lightboxPanActive || state.lightboxZoom <= 1) return;
   e.preventDefault();
   e.stopPropagation();
   const dx = e.clientX - state.lightboxPanPointerX;
   const dy = e.clientY - state.lightboxPanPointerY;
   if (Math.hypot(dx, dy) > 3) {
-    lightboxJustPanned = true;
-    if (lightboxJustPannedTimer) clearTimeout(lightboxJustPannedTimer);
-    lightboxJustPannedTimer = setTimeout(() => {
-      lightboxJustPanned = false;
-      lightboxJustPannedTimer = 0;
-    }, 250);
+    markLightboxJustPanned();
   }
   state.lightboxPanX = state.lightboxPanStartX + (e.clientX - state.lightboxPanPointerX);
   state.lightboxPanY = state.lightboxPanStartY + (e.clientY - state.lightboxPanPointerY);
+  clampLightboxPan();
   applyLightboxZoom();
 }
 
@@ -905,6 +1070,29 @@ export function stopLightboxPan(e) {
   } else {
     state.lightboxPointers.clear();
   }
+  let swipedHorizontally = false;
+  if (lightboxSwipe && (!e || e.pointerId == null || lightboxSwipe.pointerId === e.pointerId)) {
+    const swipe = lightboxSwipe;
+    lightboxSwipe = null;
+    if (swipe.locked === 'x') {
+      swipedHorizontally = true;
+      if (!wasPinching && e?.type !== 'pointercancel') {
+        const elapsed = Math.max(1, Date.now() - swipe.startAt);
+        const velocity = Math.abs(swipe.dx) / elapsed;
+        const shouldNavigate = Math.abs(swipe.dx) >= LIGHTBOX_SWIPE_THRESHOLD_PX
+          || (Math.abs(swipe.dx) >= 30 && velocity >= LIGHTBOX_SWIPE_VELOCITY_PX_MS);
+        const prevIndex = state.lightboxIndex;
+        if (shouldNavigate) {
+          moveLightbox(swipe.dx < 0 ? 1 : -1);
+        }
+        if (!shouldNavigate || state.lightboxIndex === prevIndex) {
+          applyLightboxZoom();
+        }
+      } else {
+        applyLightboxZoom();
+      }
+    }
+  }
   if (state.lightboxPanActive) {
     state.lightboxPanActive = false;
     applyLightboxZoom();
@@ -914,7 +1102,7 @@ export function stopLightboxPan(e) {
     state.lightboxPinchStartDistance = 0;
     state.lightboxPinchStartZoom = state.lightboxZoom;
   }
-  if (!wasPinching && e && state.lightboxTapPointerId === e.pointerId) {
+  if (!wasPinching && !swipedHorizontally && e && state.lightboxTapPointerId === e.pointerId) {
     handleLightboxDoubleTap(e);
   }
   if (state.lightboxPointers.size === 0) {
@@ -988,10 +1176,6 @@ export function closeLightboxInlineEditors() {
       if (typeof dateBtn.focus === 'function') dateBtn.focus();
     }
     closed = true;
-  }
-  if (closed) {
-    const lightbox = $('#lightbox');
-    if (lightbox && typeof lightbox.focus === 'function') lightbox.focus();
   }
   return closed;
 }
@@ -1134,43 +1318,106 @@ export function onLightboxKey(e) {
   if (e.key === 'ArrowRight') moveLightbox(1);
 }
 
+let lightboxTagSuggestionsCache = null;
+let lightboxTagDatalistHtmlCache = '';
+let lightboxTagSuggestionsTagsRef = null;
+let lightboxTagSuggestionsStatsTagsRef = null;
+let lightboxTagSuggestionsItemsRef = null;
+let lightboxTagSuggestionsItemsLen = -1;
+let lightboxTagSuggestionsRevision = 0;
+let lightboxTagSuggestionsCachedRevision = -1;
+
+function invalidateLightboxTagSuggestions() {
+  lightboxTagSuggestionsRevision += 1;
+}
+
 function collectLightboxTagSuggestions() {
+  const tagsRef = Array.isArray(state.tags) ? state.tags : null;
+  const statsTagsRef = Array.isArray(state.stats?.tags) ? state.stats.tags : null;
+  const itemsRef = Array.isArray(state.allItems) ? state.allItems : null;
+  const itemsLen = itemsRef ? itemsRef.length : -1;
+  if (
+    lightboxTagSuggestionsCache !== null
+    && tagsRef === lightboxTagSuggestionsTagsRef
+    && statsTagsRef === lightboxTagSuggestionsStatsTagsRef
+    && itemsRef === lightboxTagSuggestionsItemsRef
+    && itemsLen === lightboxTagSuggestionsItemsLen
+    && lightboxTagSuggestionsRevision === lightboxTagSuggestionsCachedRevision
+  ) {
+    return lightboxTagSuggestionsCache;
+  }
   const suggestions = new Set();
-  if (Array.isArray(state.tags)) {
-    state.tags.forEach(tag => { if (tag && tag.name) suggestions.add(tag.name); });
+  if (tagsRef) {
+    tagsRef.forEach(tag => { if (tag && tag.name) suggestions.add(tag.name); });
   }
-  if (Array.isArray(state.stats?.tags)) {
-    state.stats.tags.forEach(tag => { if (tag && tag.name) suggestions.add(tag.name); });
+  if (statsTagsRef) {
+    statsTagsRef.forEach(tag => { if (tag && tag.name) suggestions.add(tag.name); });
   }
-  if (Array.isArray(state.allItems)) {
-    state.allItems.forEach(i => {
+  if (itemsRef) {
+    itemsRef.forEach(i => {
       if (Array.isArray(i.tags)) {
         i.tags.forEach(tag => { if (tag && tag.name) suggestions.add(tag.name); });
       }
     });
   }
-  return [...suggestions].sort();
+  lightboxArtistTagsById.forEach(tagList => {
+    if (Array.isArray(tagList)) {
+      tagList.forEach(tag => { if (tag && tag.name) suggestions.add(tag.name); });
+    }
+  });
+  const sorted = [...suggestions].sort();
+  lightboxTagSuggestionsTagsRef = tagsRef;
+  lightboxTagSuggestionsStatsTagsRef = statsTagsRef;
+  lightboxTagSuggestionsItemsRef = itemsRef;
+  lightboxTagSuggestionsItemsLen = itemsLen;
+  lightboxTagSuggestionsCachedRevision = lightboxTagSuggestionsRevision;
+  lightboxTagSuggestionsCache = sorted;
+  lightboxTagDatalistHtmlCache = sorted.map(s => `<option value="${escHtml(s)}">`).join('');
+  return sorted;
+}
+
+function collectLightboxTagDatalistHtml() {
+  collectLightboxTagSuggestions();
+  return lightboxTagDatalistHtmlCache;
 }
 
 function refreshLightboxArtistTagContext(artistId) {
   const targetArtistId = artistId || state.currentArtist?.id;
   if (!targetArtistId) return;
+  const numericArtistId = Number(targetArtistId);
   scheduleFolderRenamesRefresh(targetArtistId);
   Promise.all([
     API.get(`/api/artists/${targetArtistId}/stats`),
     API.get(`/api/tags?artist_id=${targetArtistId}`),
   ]).then(([stats, tags]) => {
     const tagList = Array.isArray(tags) ? tags : (Array.isArray(tags?.tags) ? tags.tags : null);
-    if (state.currentArtist && state.currentArtist.id === targetArtistId) {
+    if (tagList) {
+      lightboxArtistTagsById.set(numericArtistId, tagList);
+      const byName = new Map();
+      tagList.forEach(row => {
+        if (row && row.name && row.id) byName.set(row.name, row.id);
+      });
+      if (byName.size > 0 && Array.isArray(state.allItems)) {
+        state.allItems.forEach(row => {
+          if (row && Number(row.artist_id) === numericArtistId && Array.isArray(row.tags)) {
+            row.tags.forEach(tag => {
+              if (tag && !tag.id && byName.has(tag.name)) tag.id = byName.get(tag.name);
+            });
+          }
+        });
+      }
+    }
+    if (state.currentArtist && Number(state.currentArtist.id) === numericArtistId) {
       if (stats && typeof stats === 'object') state.stats = stats;
       if (tagList) state.tags = tagList;
       renderSidebar();
-    } else if (!state.currentArtist && tagList) {
+    } else if (tagList && state.editContextKey === String(numericArtistId)) {
       state.tags = tagList;
     }
+    invalidateLightboxTagSuggestions();
     const datalist = $('#lightboxTagDatalist');
     if (datalist) {
-      datalist.innerHTML = collectLightboxTagSuggestions().map(s => `<option value="${escHtml(s)}">`).join('');
+      datalist.innerHTML = collectLightboxTagDatalistHtml();
     }
   }).catch(() => {});
 }
@@ -1198,19 +1445,18 @@ function renderLightboxTags(item) {
   } else {
     html += tags.map(tag => `
       <span class="meta-tag meta-tag-editable" data-tag-name="${escHtml(tag.name)}">
-        <span data-i18n-skip>${escHtml(tag.name)}</span>
+        <button type="button" class="meta-tag-jump" data-i18n-skip title="${t('转到 {name}', {name: escHtml(tag.name)})}">${escHtml(tag.name)}</button>
         ${readOnly ? '' : `<button type="button" class="meta-tag-remove" data-remove-tag="${escHtml(tag.name)}" title="${t('移除角色')}" aria-label="${t('移除角色 {name}', {name: escHtml(tag.name)})}">×</button>`}
       </span>
     `).join('');
   }
-  const suggestions = collectLightboxTagSuggestions();
-  const datalistOptions = suggestions.map(s => `<option value="${escHtml(s)}">`).join('');
+  const datalistOptions = readOnly ? '' : collectLightboxTagDatalistHtml();
   if (!readOnly) {
     html += `
       <button type="button" class="btn btn-ghost btn-xs lightbox-btn-tag-add" id="lightboxTagAddBtn" title="添加角色 (快捷键 T)" aria-label="添加角色">+ 角色</button>
       <span class="lightbox-tag-input-wrap" id="lightboxTagInputWrap" style="display:none">
-        <input type="text" class="input input-sm lightbox-tag-input" id="lightboxTagInput" placeholder="输入角色名按回车" maxlength="50" autocomplete="off" list="lightboxTagDatalist">
-        <datalist id="lightboxTagDatalist">${datalistOptions}</datalist>
+        <input type="text" class="input input-sm lightbox-tag-input" id="lightboxTagInput" placeholder="输入角色名按回车" aria-label="${escHtml(t('输入角色名按回车'))}" maxlength="50" autocomplete="off" list="lightboxTagDatalist">
+        <datalist id="lightboxTagDatalist" data-i18n-skip>${datalistOptions}</datalist>
       </span>
     `;
   }
@@ -1222,10 +1468,20 @@ function renderLightboxTags(item) {
       e.stopPropagation();
       const tagName = (chip.dataset.tagName || '').trim();
       if (!tagName) return;
-      const matchedTag = (Array.isArray(state.tags) ? state.tags : []).find(row => row && row.name === tagName && row.id)
-        || (Array.isArray(state.stats?.tags) ? state.stats.tags : []).find(row => row && row.name === tagName && row.id)
-        || (Array.isArray(item.tags) ? item.tags : []).find(row => row && row.name === tagName && row.id);
       const artistId = item.artist_id || state.currentArtist?.id;
+      const numericArtistId = artistId ? Number(artistId) : null;
+      const cachedArtistTags = numericArtistId ? lightboxArtistTagsById.get(numericArtistId) : null;
+      const sameCurrentArtist = Boolean(
+        numericArtistId && state.currentArtist && Number(state.currentArtist.id) === numericArtistId
+      );
+      const matchedTag = (Array.isArray(item.tags) ? item.tags : []).find(row => row && row.name === tagName && row.id)
+        || (Array.isArray(cachedArtistTags) ? cachedArtistTags : []).find(row => row && row.name === tagName && row.id)
+        || (Array.isArray(state.tags) ? state.tags : []).find(
+          row => row && row.name === tagName && row.id && (sameCurrentArtist || Number(row.artist_id) === numericArtistId)
+        )
+        || (sameCurrentArtist && Array.isArray(state.stats?.tags) ? state.stats.tags : []).find(
+          row => row && row.name === tagName && row.id
+        );
       closeLightbox();
       if (matchedTag?.id && artistId) {
         jumpToTag(Number(artistId), Number(matchedTag.id));
@@ -1262,10 +1518,12 @@ function renderLightboxTags(item) {
           });
         }
         item.tags = (item.tags || []).filter(tag => tag.name !== tagName);
+        invalidateLightboxTagSuggestions();
+        invalidateDefaultGlobalEditTagCache();
         if (isCurrentLightboxItem(item)) {
           renderLightboxTags(item);
         }
-        renderGrid();
+        changedIds.forEach(id => patchGridCard(id));
         toast('已移除角色', 'success');
         refreshLightboxArtistTagContext(item.artist_id);
       } catch (err) {
@@ -1288,6 +1546,7 @@ function renderLightboxTags(item) {
 
     input.addEventListener('keydown', async e => {
       e.stopPropagation();
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         closeLightboxInlineEditors();
         return;
@@ -1325,12 +1584,14 @@ function renderLightboxTags(item) {
               if (row && changedIds.has(Number(row.id))) appendNames(row);
             });
           }
+          invalidateLightboxTagSuggestions();
+          invalidateDefaultGlobalEditTagCache();
           toast('已添加角色', 'success');
           if (isCurrentLightboxItem(item)) {
             renderLightboxTags(item);
             openLightboxTagInput();
           }
-          renderGrid();
+          changedIds.forEach(id => patchGridCard(id));
           refreshLightboxArtistTagContext(item.artist_id);
         } catch (err) {
           toast('添加角色失败', 'error');
@@ -1445,7 +1706,7 @@ function renderLightboxDate(item) {
       if (isCurrentLightboxItem(item)) {
         renderLightboxDate(item);
       }
-      renderGrid();
+      patchGridCard(item.id);
     } catch (err) {
       toast('设置日期失败', 'error');
       dateInput.style.display = 'none';
@@ -1468,6 +1729,7 @@ function renderLightboxDate(item) {
     }
     if (e.key === 'Enter') {
       e.preventDefault();
+      if (e.isComposing || e.keyCode === 229) return;
       await saveDate({fromEnter: true});
     }
   });
@@ -1528,13 +1790,13 @@ export async function onLightboxDelete(btn) {
     itemId: parseInt(btn.dataset.itemId),
     fileName: btn.dataset.fileName || '',
     button: btn,
-    closeLightboxAfter: true,
+    advanceLightboxAfter: true,
     onError: () => resetLightboxDeleteBtn(btn),
   });
   resetLightboxDeleteBtn(btn);
 }
 
-export async function deleteMediaItem({filePath, itemId, fileName = '', button = null, closeLightboxAfter = false, skipConfirm = false, onError = null, renderAfter = true, toastOnSuccess = true}) {
+export async function deleteMediaItem({filePath, itemId, fileName = '', button = null, closeLightboxAfter = false, advanceLightboxAfter = false, skipConfirm = false, onError = null, renderAfter = true, toastOnSuccess = true}) {
   if (!filePath || !itemId) return false;
   const busyId = String(itemId);
   if (isActionBusy('media-delete', busyId)) return false;
@@ -1543,37 +1805,38 @@ export async function deleteMediaItem({filePath, itemId, fileName = '', button =
   if (button) button.classList.add('deleting');
   try {
     await API.del(API.deleteFileUrl(filePath));
-    const removedItem = (state.allItems || []).find(i => i.id === itemId) || null;
-    state.allItems = state.allItems.filter(i => i.id !== itemId);
-    state.itemsOffset = state.allItems.length;
-    if (typeof state.itemsTotal === 'number' && state.itemsTotal > 0) {
-      state.itemsTotal = Math.max(0, state.itemsTotal - 1);
-    }
-    state.selectedIds.delete(itemId);
-    if (removedItem && state.stats) {
-      if (typeof state.stats.total === 'number') state.stats.total = Math.max(0, state.stats.total - 1);
-      if (removedItem.favorite && typeof state.stats.favorites === 'number') state.stats.favorites = Math.max(0, state.stats.favorites - 1);
-      const rType = removedItem.media_type || (removedItem.is_archive ? 'archive' : 'image');
-      if ((rType === 'archive' || removedItem.is_archive) && typeof state.stats.archives === 'number') state.stats.archives = Math.max(0, state.stats.archives - 1);
-      if (rType === 'video' && typeof state.stats.videos === 'number') state.stats.videos = Math.max(0, state.stats.videos - 1);
-      if (rType === 'source' && typeof state.stats.sources === 'number') state.stats.sources = Math.max(0, state.stats.sources - 1);
-      const rTags = Array.isArray(removedItem.tags) ? removedItem.tags : [];
-      if (rTags.length === 0 && typeof state.stats.untagged === 'number') state.stats.untagged = Math.max(0, state.stats.untagged - 1);
-      if (rTags.length > 0 && Array.isArray(state.stats.tags)) {
-        const tagNames = new Set(rTags.map(tag => tag && tag.name).filter(Boolean));
-        state.stats.tags.forEach(tag => {
-          if (tag && tagNames.has(tag.name) && typeof tag.count === 'number') {
-            tag.count = Math.max(0, tag.count - 1);
+    const prevLightboxIndex = state.lightboxIndex;
+    const viewingBeforeDelete = prevLightboxIndex >= 0 ? lightboxItems()[prevLightboxIndex] : null;
+    const {removedItem, wasSelected, targetArtistId} = applyLocalMediaDeletion(itemId);
+    if (advanceLightboxAfter) {
+      if (state.lightboxIndex >= 0) {
+        const remaining = lightboxItems();
+        if (remaining.length === 0) {
+          closeLightbox();
+        } else if (viewingBeforeDelete && Number(viewingBeforeDelete.id) !== Number(itemId)) {
+          const preservedIdx = remaining.findIndex(row => Number(row.id) === Number(viewingBeforeDelete.id));
+          state.lightboxIndex = preservedIdx >= 0
+            ? preservedIdx
+            : Math.min(Math.max(0, prevLightboxIndex), remaining.length - 1);
+          const indexEl = $('#lightboxInfo .lightbox-meta-index');
+          if (indexEl) {
+            const nonLightboxLoaded = Math.max(0, (state.allItems ? state.allItems.length : 0) - remaining.length);
+            const totalCount = state.hasMoreItems && Number(state.itemsTotal) > remaining.length
+              ? Math.max(remaining.length, Number(state.itemsTotal) - nonLightboxLoaded)
+              : remaining.length;
+            indexEl.textContent = `${state.lightboxIndex + 1} / ${totalCount}`;
           }
-        });
+        } else {
+          state.lightboxIndex = Math.min(Math.max(0, prevLightboxIndex), remaining.length - 1);
+          resetLightboxTransform();
+          showLightboxImage(remaining);
+        }
       }
+    } else if (closeLightboxAfter) {
+      closeLightbox();
     }
-    const targetArtistId = removedItem?.artist_id || state.currentArtist?.id;
-    if (targetArtistId) {
-      scheduleFolderRenamesRefresh(targetArtistId);
-    }
-    if (closeLightboxAfter) closeLightbox();
     if (renderAfter) {
+      if (wasSelected) updateEditBar();
       if (removedItem && state.stats) {
         renderSidebar();
         renderToolbar();
@@ -1606,8 +1869,44 @@ export async function deleteMediaItem({filePath, itemId, fileName = '', button =
   }
 }
 
+export function applyLocalMediaDeletion(rawItemId) {
+  const itemId = Number(rawItemId);
+  const removedItem = state.allItems.find(i => i.id === itemId) || null;
+  state.allItems = state.allItems.filter(i => i.id !== itemId);
+  state.itemsOffset = state.allItems.length;
+  if (typeof state.itemsTotal === 'number' && state.itemsTotal > 0) {
+    state.itemsTotal = Math.max(0, state.itemsTotal - 1);
+  }
+  const wasSelected = state.selectedIds.delete(itemId);
+  if (removedItem && state.stats) {
+    if (typeof state.stats.total === 'number') state.stats.total = Math.max(0, state.stats.total - 1);
+    if (removedItem.favorite && typeof state.stats.favorites === 'number') state.stats.favorites = Math.max(0, state.stats.favorites - 1);
+    const rType = removedItem.media_type || (removedItem.is_archive ? 'archive' : 'image');
+    if ((rType === 'archive' || removedItem.is_archive) && typeof state.stats.archives === 'number') state.stats.archives = Math.max(0, state.stats.archives - 1);
+    if (rType === 'video' && typeof state.stats.videos === 'number') state.stats.videos = Math.max(0, state.stats.videos - 1);
+    if (rType === 'source' && typeof state.stats.sources === 'number') state.stats.sources = Math.max(0, state.stats.sources - 1);
+    const rTags = Array.isArray(removedItem.tags) ? removedItem.tags : [];
+    if (rTags.length === 0 && typeof state.stats.untagged === 'number') state.stats.untagged = Math.max(0, state.stats.untagged - 1);
+    if (rTags.length > 0 && Array.isArray(state.stats.tags)) {
+      const tagNames = new Set(rTags.map(tag => tag && tag.name).filter(Boolean));
+      state.stats.tags.forEach(tag => {
+        if (tag && tagNames.has(tag.name) && typeof tag.count === 'number') {
+          tag.count = Math.max(0, tag.count - 1);
+        }
+      });
+    }
+  }
+  const targetArtistId = removedItem?.artist_id || state.currentArtist?.id;
+  if (targetArtistId) {
+    scheduleFolderRenamesRefresh(targetArtistId);
+  }
+  return {removedItem, wasSelected, targetArtistId};
+}
+
 export function closeLightbox() {
   const lightbox = $('#lightbox');
+  abortLightboxTextFetch();
+  cancelActiveLightboxImageLoader();
   if (lightboxOpenRaf) {
     cancelAnimationFrame(lightboxOpenRaf);
     lightboxOpenRaf = 0;

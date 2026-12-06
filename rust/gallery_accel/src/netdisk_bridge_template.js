@@ -48,11 +48,18 @@ var GALLERY_REQUEST_BUDGET_MS = 5000;
 
     function prop(name, fallback) {
         try {
-            var value = getProperty(name, false);
-            if (value === null || value === undefined || value === "") {
+            if (typeof getProperty !== "function") {
                 return fallback;
             }
-            return value;
+            var value = getProperty(name, false);
+            if (value === null || value === undefined) {
+                return fallback;
+            }
+            var text = String(value);
+            if (!text) {
+                return fallback;
+            }
+            return text;
         } catch (e) {
             return fallback;
         }
@@ -60,7 +67,9 @@ var GALLERY_REQUEST_BUDGET_MS = 5000;
 
     function setProp(name, value) {
         try {
-            setProperty(name, value, false);
+            if (typeof setProperty === "function") {
+                setProperty(name, value, false);
+            }
         } catch (e) {
             // setProperty only survives until JD exits. Losing it means the
             // next tick re-handshakes, which Gallery treats as a new session
@@ -81,12 +90,12 @@ var GALLERY_REQUEST_BUDGET_MS = 5000;
     // order to re-adopt the tasks this run owns.
     function identity() {
         var device = "jd-local";
-        var session = prop("gallery_bridge_session_id", "");
+        var session = str(prop("gallery_bridge_session_id", ""));
         if (!session) {
             session = device + "-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6);
             setProp("gallery_bridge_session_id", session);
         }
-        return {device: device, session: session};
+        return {device: device, session: String(session)};
     }
 
     // JD serialises a Java long into a JS number before this script sees it, so
@@ -305,6 +314,34 @@ var GALLERY_REQUEST_BUDGET_MS = 5000;
         };
     }
 
+    // Narrow check for JDownloader cloud-folder crawlers (e.g. Google Drive)
+    // that emit a synthetic OFFLINE zero-byte placeholder for an empty folder.
+    // Real files never match, so a real OFFLINE/skipped file still keeps the
+    // snapshot open and blocks settlement.
+    function isEmptyFolderPlaceholder(record) {
+        if (!record || record.finished || record.running || record.unsafe_id || !record.link_id) {
+            return false;
+        }
+        if (record.bytes_loaded !== 0 || record.bytes_total !== 0 || record.bytes_total_verified !== 0) {
+            return false;
+        }
+        var status = str(record.status).toUpperCase();
+        if (status.indexOf("OFFLINE") < 0) {
+            return false;
+        }
+        var name = str(record.name).trim();
+        if (!name && record.download_path) {
+            var parts = str(record.download_path).split(/[\/\\]/);
+            name = parts.length ? str(parts[parts.length - 1]).trim() : "";
+        }
+        var lower = name.toLowerCase();
+        return name.indexOf("空文件夹!") === 0
+            || name.indexOf("空文件夹！") === 0
+            || name.indexOf("空資料夾!") === 0
+            || name.indexOf("空資料夾！") === 0
+            || lower.indexOf("empty folder!") === 0;
+    }
+
     // One page of one job's snapshot. The identity set travels on the first
     // page: Gallery freezes it, so a later tick that sees a different set is a
     // changed manifest rather than a silently re-scoped task.
@@ -313,14 +350,22 @@ var GALLERY_REQUEST_BUDGET_MS = 5000;
             GALLERY_MAX_PAGES, GALLERY_PAGE_SIZE * GALLERY_MAX_PAGES);
         var records = [];
         var identity = [];
+        var realCount = 0;
         var terminal = true;
         for (var i = 0; i < links.length; i++) {
             var record = recordOf(links[i]);
             records.push(record);
             identity.push(record.link_id);
-            if (!record.finished && !record.skipped) {
+            if (isEmptyFolderPlaceholder(record)) {
+                continue;
+            }
+            realCount++;
+            if (!record.finished || record.skipped) {
                 terminal = false;
             }
+        }
+        if (realCount === 0) {
+            terminal = false;
         }
         var totalPages = Math.max(1, Math.ceil(records.length / GALLERY_PAGE_SIZE));
         var pages = [];
@@ -537,6 +582,56 @@ var GALLERY_REQUEST_BUDGET_MS = 5000;
                 if (memberId !== null) { owned.push(memberId); }
             }
         }
+        if (command.action === "remove") {
+            var collectorPackageIds = [];
+            var collectorOwned = [];
+            var collectorPackages = paged("linkgrabberv2", "queryPackages",
+                {name: true, childCount: true}, 20, 2000);
+            for (var cp = 0; cp < collectorPackages.length; cp++) {
+                var cEntry = collectorPackages[cp];
+                var cName = str(cEntry.name);
+                if (cName.indexOf(GALLERY_PACKAGE_PREFIX) !== 0) { continue; }
+                if (cName.slice(GALLERY_PACKAGE_PREFIX.length) !== str(command.job_id)) { continue; }
+                var cPkgUuid = safeId(cEntry.uuid);
+                if (cPkgUuid === null) { continue; }
+                collectorPackageIds.push(cPkgUuid);
+                var cMembers = paged("linkgrabberv2", "queryLinks", {packageUUIDs: [cPkgUuid]},
+                    GALLERY_MAX_PAGES, GALLERY_PAGE_SIZE * GALLERY_MAX_PAGES);
+                for (var cm = 0; cm < cMembers.length; cm++) {
+                    var cMemberId = safeId(cMembers[cm].uuid);
+                    if (cMemberId !== null) { collectorOwned.push(cMemberId); }
+                }
+            }
+            var dlRemoveIds = [];
+            var lgRemoveIds = [];
+            var lgRemovePkgIds = [];
+            if (linkIds.length) {
+                for (var rq = 0; rq < linkIds.length; rq++) {
+                    var targetId = linkIds[rq];
+                    var inDownloads = owned.indexOf(targetId) >= 0;
+                    var inCollector = collectorOwned.indexOf(targetId) >= 0;
+                    if (!inDownloads && !inCollector) {
+                        return {command_id: command.command_id, ok: false, detail: "link does not belong to this task"};
+                    }
+                    if (inDownloads) { dlRemoveIds.push(targetId); }
+                    if (inCollector) { lgRemoveIds.push(targetId); }
+                }
+            } else {
+                dlRemoveIds = owned;
+                lgRemoveIds = collectorOwned;
+                lgRemovePkgIds = collectorPackageIds;
+            }
+            if (!dlRemoveIds.length && !lgRemoveIds.length && !lgRemovePkgIds.length) {
+                return {command_id: command.command_id, ok: true, detail: "already absent"};
+            }
+            if (dlRemoveIds.length) {
+                callAPI("downloadsV2", "removeLinks", dlRemoveIds, []);
+            }
+            if (lgRemoveIds.length || lgRemovePkgIds.length) {
+                callAPI("linkgrabberv2", "removeLinks", lgRemoveIds, lgRemovePkgIds);
+            }
+            return {command_id: command.command_id, ok: true, detail: ""};
+        }
         if (!linkIds.length) { linkIds = owned; }
         for (var q = 0; q < linkIds.length; q++) {
             if (owned.indexOf(linkIds[q]) < 0) {
@@ -554,8 +649,6 @@ var GALLERY_REQUEST_BUDGET_MS = 5000;
             }
             callAPI("downloadsV2", "setEnabled", true, linkIds, []);
             callAPI("downloadsV2", "forceDownload", linkIds, []);
-        } else if (command.action === "remove") {
-            callAPI("downloadsV2", "removeLinks", linkIds, []);
         } else {
             return {
                 command_id: command.command_id,
@@ -617,17 +710,52 @@ var GALLERY_REQUEST_BUDGET_MS = 5000;
 
     // The request budget in effect for this tick. JD's Event Scripter runs on
     // Rhino, where the Java runtime is reachable as `java`; that is what makes
-    // a hard timeout possible at all. Where it is not reachable the honest
-    // answer is 0: unbounded, and reported as unbounded.
-    function requestBudget() {
+    // a hard timeout possible at all. Where it is not reachable or blocked by
+    // Rhino ClassShutter the honest answer is 0: unbounded, and reported as
+    // unbounded.
+    function hasJavaHttp() {
         try {
-            if (typeof java === "undefined" || java === null || !java.net || !java.lang || !java.io) {
-                return 0;
-            }
+            return typeof java !== "undefined" && java !== null
+                && Boolean(java.net && java.net.URL)
+                && Boolean(java.lang && java.lang.String)
+                && Boolean(java.io && java.io.BufferedReader && java.io.InputStreamReader);
         } catch (e) {
+            return false;
+        }
+    }
+
+    function isJavaSandboxError(err) {
+        var name = err && err.name ? String(err.name) : "";
+        if (name === "SecurityException" || name === "AccessControlException"
+            || name === "TypeError" || name === "ReferenceError" || name === "EvaluatorException") {
+            return true;
+        }
+        var text = "";
+        try {
+            text = String(err);
+        } catch (ignored) {}
+        return text.indexOf("SecurityException") >= 0
+            || text.indexOf("AccessControlException") >= 0
+            || text.indexOf("ClassShutter") >= 0
+            || text.indexOf("Access to Java class") >= 0;
+    }
+
+    function requestBudget() {
+        if (str(prop("gallery_bridge_java_http_blocked", "")) === "1") {
             return 0;
         }
-        return GALLERY_REQUEST_BUDGET_MS;
+        return hasJavaHttp() ? GALLERY_REQUEST_BUDGET_MS : 0;
+    }
+
+    function coerceResponseText(raw) {
+        if (raw === null || raw === undefined) {
+            return null;
+        }
+        if (typeof raw !== "string" && typeof raw !== "object") {
+            return null;
+        }
+        var text = String(raw);
+        return text ? text : null;
     }
 
     // Read the whole response body, refusing to be kept busy past the deadline
@@ -652,8 +780,10 @@ var GALLERY_REQUEST_BUDGET_MS = 5000;
     // rest of the script's life.
     function javaPost(body, budget) {
         var deadline = new Date().getTime() + budget;
-        var conn = new java.net.URL(GALLERY_URL).openConnection();
+        var conn = null;
+        var reachedNetwork = false;
         try {
+            conn = new java.net.URL(GALLERY_URL).openConnection();
             conn.setConnectTimeout(budget);
             conn.setReadTimeout(budget);
             conn.setRequestMethod("POST");
@@ -661,6 +791,7 @@ var GALLERY_REQUEST_BUDGET_MS = 5000;
             conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
             var bytes = new java.lang.String(body).getBytes("UTF-8");
             conn.setFixedLengthStreamingMode(bytes.length);
+            reachedNetwork = true;
             var out = conn.getOutputStream();
             try {
                 out.write(bytes, 0, bytes.length);
@@ -670,34 +801,65 @@ var GALLERY_REQUEST_BUDGET_MS = 5000;
             var code = conn.getResponseCode();
             var stream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
             if (stream === null) {
-                return "";
+                return {fallback: false, body: ""};
             }
             try {
-                return readAll(new java.io.BufferedReader(new java.io.InputStreamReader(stream, "UTF-8")), deadline);
+                return {
+                    fallback: false,
+                    body: readAll(new java.io.BufferedReader(new java.io.InputStreamReader(stream, "UTF-8")), deadline)
+                };
             } finally {
                 try { stream.close(); } catch (ignored) {}
             }
+        } catch (e) {
+            if (e !== "request budget exhausted"
+                && (!reachedNetwork || isJavaSandboxError(e))
+                && typeof postPage === "function") {
+                return {fallback: true, body: null};
+            }
+            try {
+                log("Gallery bridge: request failed or exceeded the " + budget + " ms budget");
+            } catch (ignored) {}
+            return {fallback: false, body: null};
         } finally {
-            try { conn.disconnect(); } catch (ignored) {}
+            if (conn !== null) {
+                try { conn.disconnect(); } catch (ignored) {}
+            }
         }
+    }
+
+    function postViaPostPage(body) {
+        if (typeof postPage !== "function") {
+            return null;
+        }
+        return coerceResponseText(postPage(GALLERY_URL, body));
     }
 
     // One exchange request. A timeout or transport failure comes back as a
     // null response, which the callers already treat as "nothing arrived; keep
     // the ledger and try again next tick" — never as a delivered answer.
+    // A Rhino ClassShutter / sandbox failure before network access persists
+    // `gallery_bridge_java_http_blocked` and falls back to plain postPage.
     function exchangePost(body) {
+        var fallbackBodyFn = arguments.length > 1 ? arguments[1] : null;
         var budget = requestBudget();
         if (budget > 0) {
-            try {
-                return javaPost(body, budget);
-            } catch (e) {
-                try {
-                    log("Gallery bridge: request failed or exceeded the " + budget + " ms budget");
-                } catch (ignored) {}
-                return null;
+            var viaJava = javaPost(body, budget);
+            if (!viaJava.fallback) {
+                return coerceResponseText(viaJava.body);
             }
+            setProp("gallery_bridge_java_http_blocked", "1");
+            if (typeof fallbackBodyFn === "function") {
+                return postViaPostPage(fallbackBodyFn());
+            }
+            return postViaPostPage(body);
         }
-        return postPage(GALLERY_URL, body);
+        return postViaPostPage(body);
+    }
+
+    function buildExchangeBody(payload) {
+        return "token=" + encodeURIComponent(GALLERY_TOKEN) +
+            "&payload=" + encodeURIComponent(JSON.stringify(payload));
     }
 
     function exchange(identityInfo) {
@@ -708,7 +870,7 @@ var GALLERY_REQUEST_BUDGET_MS = 5000;
         var payload = {
             version: GALLERY_PROTOCOL,
             bridge_id: identityInfo.device,
-            session_id: identityInfo.session,
+            session_id: str(identityInfo.session),
             seq: state.seq,
             ack: state.seq > 1 ? state.seq - 1 : 0,
             command_acks: [],
@@ -740,9 +902,10 @@ var GALLERY_REQUEST_BUDGET_MS = 5000;
 
         payload.pages = collectPages();
 
-        var body = "token=" + encodeURIComponent(GALLERY_TOKEN) +
-            "&payload=" + encodeURIComponent(JSON.stringify(payload));
-        var response = exchangePost(body);
+        var response = exchangePost(buildExchangeBody(payload), function () {
+            payload.capabilities.request_timeout_ms = 0;
+            return buildExchangeBody(payload);
+        });
         if (!response) {
             try { log("Gallery bridge: postPage returned empty response"); } catch (ignored) {}
             saveState(state);
@@ -753,6 +916,9 @@ var GALLERY_REQUEST_BUDGET_MS = 5000;
             try { log("Gallery bridge: exchange was rejected; check connection and pairing"); } catch (ignored) {}
             saveState(state);
             return;
+        }
+        if (parsed.script_revision) {
+            setProp("gallery_bridge_server_revision", str(parsed.script_revision));
         }
         state.handshaked = true;
         var results = runCommands(state, parsed.commands);
@@ -765,8 +931,11 @@ var GALLERY_REQUEST_BUDGET_MS = 5000;
             state.seq = state.seq + 1;
             payload.seq = state.seq;
             payload.ack = state.seq - 1;
-            exchangePost("token=" + encodeURIComponent(GALLERY_TOKEN) +
-                "&payload=" + encodeURIComponent(JSON.stringify(payload)));
+            payload.capabilities.request_timeout_ms = requestBudget();
+            exchangePost(buildExchangeBody(payload), function () {
+                payload.capabilities.request_timeout_ms = 0;
+                return buildExchangeBody(payload);
+            });
         }
         saveState(state);
         advanceTasks(parsed.tasks);

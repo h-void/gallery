@@ -3,10 +3,11 @@
 import { API } from '../api.js';
 import { state, isCurrentRequestSeq, isActionBusy, setActionBusy } from '../store.js';
 import {
-  $, $$, escHtml, searchableTextMatches, UI_FIELD_SEPARATOR, copyText, folderTreeHasPath,
+  $, $$, escHtml, searchableTextMatches, UI_FIELD_SEPARATOR, copyText, folderTreeHasPath, debounce, isAbortError,
 } from '../utils.js';
 import { toast } from '../logging.js';
 import { t } from '../i18n.js';
+import { bindModalDialog } from '../overlays.js';
 import { selectFolder } from './sidebar.js';
 import { ensureNetdiskDispatchReady } from './maintenance/lazy.js';
 
@@ -14,6 +15,8 @@ const artistLinksDialogOpeners = new WeakMap();
 let artistLinksDialogChromeBound = false;
 let artistLinksDialogArtistId = null;
 let artistProfileLinksDialogArtistId = null;
+let renderedVisibleArtistLinks = [];
+let cancelPendingArtistLinksSearch = null;
 
 function artistLinksDialogElement(dialog) {
   if (typeof dialog === 'string') return document.getElementById(dialog);
@@ -48,12 +51,8 @@ function bindArtistLinksDialog(dialog) {
   if (!dialog || dialog.dataset.artistLinksDialogBound) return;
   dialog.dataset.artistLinksDialogBound = '1';
   dialog.addEventListener('close', restoreArtistLinksDialogFocus);
-  dialog.addEventListener('cancel', event => {
-    event.preventDefault();
-    closeArtistLinksDialog(dialog);
-  });
-  dialog.addEventListener('click', event => {
-    if (event.target === dialog) closeArtistLinksDialog(dialog);
+  bindModalDialog(dialog, {
+    onClose: () => closeArtistLinksDialog(dialog),
   });
 }
 
@@ -68,6 +67,8 @@ function bindArtistLinksDialogChrome() {
 }
 
 export function resetArtistLinks() {
+  if (cancelPendingArtistLinksSearch) cancelPendingArtistLinksSearch();
+  renderedVisibleArtistLinks = [];
   state.artistLinks = null;
   state.artistLinksLoading = false;
   state.artistLinksCategory = 'all';
@@ -86,16 +87,32 @@ function isCurrentArtistLinkRequest(artistId, artistSeq) {
     && isCurrentRequestSeq('artistLoadSeq', artistSeq);
 }
 
-export async function loadArtistLinks(artistId = state.currentArtist?.id, artistSeq = null) {
+let currentArtistLinksAbortSignal = undefined;
+
+export function setArtistLinksAbortSignal(signal = undefined) {
+  currentArtistLinksAbortSignal = signal || undefined;
+}
+
+function resolveArtistLinksSignal(signal) {
+  if (signal !== undefined) return signal || undefined;
+  return currentArtistLinksAbortSignal && !currentArtistLinksAbortSignal.aborted
+    ? currentArtistLinksAbortSignal
+    : undefined;
+}
+
+export async function loadArtistLinks(artistId = state.currentArtist?.id, artistSeq = null, signal = undefined) {
   if (!artistId || !state.currentArtist || Number(state.currentArtist.id) !== Number(artistId)) return;
   state.artistLinksLoading = true;
   renderArtistLinks();
   try {
-    const links = await API.get(API.artistLinksUrl(artistId));
+    const activeSignal = resolveArtistLinksSignal(signal);
+    const fetchOpts = activeSignal ? {signal: activeSignal, priority: 'low'} : {priority: 'low'};
+    const links = await API.get(API.artistLinksUrl(artistId), fetchOpts);
     if (!state.currentArtist || Number(state.currentArtist.id) !== Number(artistId)) return;
     if (artistSeq != null && !isCurrentRequestSeq('artistLoadSeq', artistSeq)) return;
     state.artistLinks = links && typeof links === 'object' ? links : {links: [], documents: [], summary: {}};
   } catch (error) {
+    if (isAbortError(error)) return;
     if (!state.currentArtist || Number(state.currentArtist.id) !== Number(artistId)) return;
     if (artistSeq != null && !isCurrentRequestSeq('artistLoadSeq', artistSeq)) return;
     state.artistLinks = {links: [], documents: [], summary: {}, error: error.message || String(error)};
@@ -175,6 +192,23 @@ function artistLinkSourceFolder(source) {
   return '';
 }
 
+function inferArtistLinkDeliveryMeta(link) {
+  const sources = Array.isArray(link?.sources) ? link.sources : [];
+  if (!sources.length) return {};
+  const activeFolder = String(state.activeFolder || '');
+  const preferred = (activeFolder && sources.find(s => artistLinkSourceFolder(s) === activeFolder)) || sources[0];
+  const relFolder = preferred ? artistLinkSourceFolder(preferred) : '';
+  const leaf = relFolder.includes('/') ? relFolder.slice(relFolder.lastIndexOf('/') + 1).trim() : relFolder.trim();
+  if (!leaf) return {};
+  const dateMatch = leaf.match(/^(\d{4})[-._]?(\d{2})[-._]?(\d{2})(?:[\s_-]+(.*))?$/);
+  if (dateMatch) {
+    const date = `${dateMatch[1]}-${dateMatch[2]}-${dateMatch[3]}`;
+    const rest = (dateMatch[4] || '').trim();
+    return {date, title: rest || leaf};
+  }
+  return {title: leaf};
+}
+
 function isCurrentFolderCloudLink(link) {
   const folder = String(state.activeFolder || '');
   return Boolean(folder && link.category === 'cloud_drive'
@@ -243,116 +277,51 @@ export function syncArtistLinksLauncher() {
   launcher.classList.toggle('has-visible-entry', visible);
 }
 
-export function renderArtistLinks() {
-  const opener = $('#artistLinksOpenBtn');
-  const dialog = $('#artistLinksDialog');
-  const summary = $('#artistLinksSummary');
-  const status = $('#artistLinksStatus');
-  const list = $('#artistLinksList');
-  if (!opener || !dialog || !summary || !status || !list) return;
-  if (!state.currentArtist || state.mode === 'moves') {
-    opener.hidden = true;
-    closeArtistLinksDialog(dialog);
-    artistLinksDialogArtistId = null;
-    syncArtistLinksLauncher();
-    return;
-  }
-  const data = state.artistLinks || {links: [], documents: [], summary: {}};
-  const links = Array.isArray(data.links) ? data.links : [];
-  const documents = Array.isArray(data.documents) ? data.documents : [];
-  const counts = data.summary || {};
-  // Entry stays hidden while loading, on error, and when the artist has no
-  // indexed content: the list is derived from scanned documents, so there is
-  // nothing to open and no manual add path behind this dialog.
-  const hasContent = !data.error
-    && (Number(counts.cloud_drives || 0) > 0 || Number(counts.links || 0) > 0 || links.length > 0);
-  if (!hasContent) {
-    opener.hidden = true;
-    syncArtistLinksLauncher();
-    return;
-  }
-  opener.hidden = false;
-  syncArtistLinksLauncher();
-  const reindex = $('#artistLinksReindexBtn');
-  const reindexBusy = isActionBusy('artist-links-reindex', state.currentArtist.id);
-  if (reindex) {
-    reindex.disabled = reindexBusy;
-    reindex.textContent = reindexBusy ? '提取中' : '重新提取链接';
-  }
-  if (dialog.open && artistLinksDialogArtistId !== Number(state.currentArtist.id)) {
-    closeArtistLinksDialog(dialog);
-  }
-  artistLinksDialogArtistId = Number(state.currentArtist.id);
-  updateArtistLinkFilters(links);
-  if (state.artistLinksLoading) {
-    summary.textContent = '读取中';
-    status.textContent = '正在读取画师说明文件与提取网盘链接';
-    list.innerHTML = '';
-    return;
-  }
-  if (data.error) {
-    summary.textContent = '读取失败';
-    status.textContent = data.error;
-    list.innerHTML = '';
-    return;
-  }
-  summary.textContent = t('{drives} 个网盘 \u00b7 {links} 条链接', {drives: counts.cloud_drives || 0, links: counts.links || 0});
-  const errors = Number(counts.errors || 0);
-  status.textContent = documents.length
-    ? (errors ? t('已扫描 {count} 个文本文件（{errors} 个文件未能解析）', {count: documents.length, errors}) : t('已扫描 {count} 个文本文件', {count: documents.length}))
-    : t('未找到已扫描的 .txt、.html 或 .htm 说明文件');
-  const visible = filteredArtistLinks(links);
-  if (!visible.length) {
-    list.innerHTML = `<div class="artist-links-empty">${links.length ? t('没有符合当前筛选条件的链接') : t('暂无已索引链接')}</div>`;
-    return;
-  }
-  visible.sort((left, right) => {
-    const leftCurrent = isCurrentFolderCloudLink(left) ? 0 : 1;
-    const rightCurrent = isCurrentFolderCloudLink(right) ? 0 : 1;
-    const leftCloud = left.category === 'cloud_drive' ? 0 : 1;
-    const rightCloud = right.category === 'cloud_drive' ? 0 : 1;
-    return leftCurrent - rightCurrent || leftCloud - rightCloud
-      || artistLinkProviderKey(left).localeCompare(artistLinkProviderKey(right));
-  });
-  const currentFolderCount = visible.filter(isCurrentFolderCloudLink).length;
-  list.innerHTML = visible.map((link, index) => {
-    const heading = index === 0 && currentFolderCount
-      ? `<h3 class="artist-links-group-title">${t('当前文件夹网盘 {count}', {count: currentFolderCount})}</h3>`
-      : index === currentFolderCount && currentFolderCount
-        ? '<h3 class="artist-links-group-title">其他链接</h3>' : '';
-    return heading + artistLinkMarkup(link, index);
-  }).join('');
-  $$('[data-artist-link-copy]').forEach(button => {
-    button.addEventListener('click', async () => {
-      const ok = await copyText(button.dataset.artistLinkCopy || '');
+function bindArtistLinksList(list) {
+  if (!list || list.dataset.linksDelegated === '1') return;
+  list.dataset.linksDelegated = '1';
+  list.addEventListener('click', async e => {
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target) return;
+
+    const copyBtn = target.closest('[data-artist-link-copy]');
+    if (copyBtn && (typeof list.contains !== 'function' || list.contains(copyBtn))) {
+      const ok = await copyText(copyBtn.dataset.artistLinkCopy || '');
       toast(ok ? '链接已复制' : '复制失败', ok ? 'success' : 'error');
-    });
-  });
-  $$('[data-artist-link-copy-code]').forEach(button => {
-    button.addEventListener('click', async () => {
-      const ok = await copyText(button.dataset.artistLinkCopyCode || '');
+      return;
+    }
+
+    const copyCodeBtn = target.closest('[data-artist-link-copy-code]');
+    if (copyCodeBtn && (typeof list.contains !== 'function' || list.contains(copyCodeBtn))) {
+      const ok = await copyText(copyCodeBtn.dataset.artistLinkCopyCode || '');
       toast(ok ? '链接和提取码已复制' : '复制失败', ok ? 'success' : 'error');
-    });
-  });
-  $$('[data-artist-link-deliver]').forEach(button => {
-    button.addEventListener('click', async () => {
-      if (button.disabled) return;
-      const idx = Number(button.dataset.artistLinkDeliver);
-      const link = visible[idx];
+      return;
+    }
+
+    const deliverBtn = target.closest('[data-artist-link-deliver]');
+    if (deliverBtn && (typeof list.contains !== 'function' || list.contains(deliverBtn))) {
+      if (deliverBtn.disabled) return;
+      const idx = Number(deliverBtn.dataset.artistLinkDeliver);
+      const link = renderedVisibleArtistLinks[idx];
       if (!link) return;
       const passcodes = Array.isArray(link.passcodes) ? link.passcodes.filter(Boolean) : [];
-      button.disabled = true;
-      const originalText = button.textContent;
-      button.textContent = '投递中';
+      deliverBtn.disabled = true;
+      const originalText = deliverBtn.textContent;
+      deliverBtn.textContent = '投递中';
       try {
-        if (!(await ensureNetdiskDispatchReady())) return null;
+        if (!(await ensureNetdiskDispatchReady())) return;
+        const artistId = state.currentArtist ? Number(state.currentArtist.id) : null;
+        const inferredMeta = inferArtistLinkDeliveryMeta(link);
         async function doDeliver(extra = {}) {
           try {
-            const res = await API.postJson('/api/netdisk/jobs', {
+            const payload = {
               link: link.url,
               password: passcodes[0] || '',
+              ...inferredMeta,
+              ...(Number.isFinite(artistId) && artistId > 0 ? {artist_id: artistId} : {}),
               ...extra,
-            });
+            };
+            const res = await API.postJson('/api/netdisk/jobs', payload);
             if (res.auto_start) {
               toast('已投递到 JDownloader，任务将自动开始', 'info');
             } else {
@@ -360,7 +329,8 @@ export function renderArtistLinks() {
             }
             return res;
           } catch (err) {
-            if (err.status === 409 || err.message?.includes('409') || err.message?.includes('已有活跃投递任务') || err.message?.includes('进行中')) {
+            const alreadyForced = Boolean(extra.force);
+            if (!alreadyForced && err?.status === 409 && err?.body?.existing_task_id) {
               const retry = window.confirm(t('该链接已有投递任务正在进行中，是否重新投递？'));
               if (retry) {
                 return doDeliver({ force: true });
@@ -376,28 +346,119 @@ export function renderArtistLinks() {
             return null;
           }
         }
-        return await doDeliver();
+        await doDeliver();
       } finally {
-        button.disabled = false;
-        button.textContent = originalText;
+        deliverBtn.disabled = false;
+        deliverBtn.textContent = originalText;
       }
-    });
-  });
-  $$('[data-artist-link-source-folder]').forEach(button => {
-    button.addEventListener('click', () => {
+      return;
+    }
+
+    const folderBtn = target.closest('[data-artist-link-source-folder]');
+    if (folderBtn && (typeof list.contains !== 'function' || list.contains(folderBtn))) {
       const artist = state.currentArtist;
       const dialog = $('#artistLinksDialog');
       if (!artist || state.mode === 'moves') return;
-      if (button.dataset.artistLinkSourceArtist && Number(button.dataset.artistLinkSourceArtist) !== Number(artist.id)) return;
-      const folder = button.dataset.artistLinkSourceFolder || '';
+      if (folderBtn.dataset.artistLinkSourceArtist && Number(folderBtn.dataset.artistLinkSourceArtist) !== Number(artist.id)) return;
+      const folder = folderBtn.dataset.artistLinkSourceFolder || '';
       if (!folderTreeHasPath(state.folders, folder)) {
         toast('未找到目标文件夹，无法定位', 'error');
         return;
       }
       closeArtistLinksDialog(dialog);
       selectFolder(folder);
-    });
+    }
   });
+}
+
+export function renderArtistLinks() {
+  const opener = $('#artistLinksOpenBtn');
+  const dialog = $('#artistLinksDialog');
+  const summary = $('#artistLinksSummary');
+  const status = $('#artistLinksStatus');
+  const list = $('#artistLinksList');
+  if (!opener || !dialog || !summary || !status || !list) return;
+  if (!state.currentArtist || state.mode === 'moves') {
+    renderedVisibleArtistLinks = [];
+    opener.hidden = true;
+    closeArtistLinksDialog(dialog);
+    artistLinksDialogArtistId = null;
+    syncArtistLinksLauncher();
+    return;
+  }
+  const currentArtistId = Number(state.currentArtist.id);
+  if (dialog.open && artistLinksDialogArtistId !== null && artistLinksDialogArtistId !== currentArtistId) {
+    closeArtistLinksDialog(dialog);
+  }
+  const data = state.artistLinks || {links: [], documents: [], summary: {}};
+  const links = Array.isArray(data.links) ? data.links : [];
+  const documents = Array.isArray(data.documents) ? data.documents : [];
+  const counts = data.summary || {};
+  // Entry stays hidden while loading, on error, and when the artist has no
+  // indexed content: the list is derived from scanned documents, so there is
+  // nothing to open and no manual add path behind this dialog. When the dialog
+  // is already open for this artist (e.g. reindexing in place), keep rendering
+  // its loading/error/empty state so it never stays frozen on "读取中".
+  const hasContent = !data.error
+    && (Number(counts.cloud_drives || 0) > 0 || Number(counts.links || 0) > 0 || links.length > 0);
+  opener.hidden = !hasContent;
+  syncArtistLinksLauncher();
+  if (!hasContent && !dialog.open) {
+    renderedVisibleArtistLinks = [];
+    artistLinksDialogArtistId = null;
+    return;
+  }
+  const reindex = $('#artistLinksReindexBtn');
+  const reindexBusy = isActionBusy('artist-links-reindex', state.currentArtist.id);
+  if (reindex) {
+    reindex.disabled = reindexBusy;
+    reindex.textContent = reindexBusy ? '提取中' : '重新提取链接';
+  }
+  artistLinksDialogArtistId = currentArtistId;
+  updateArtistLinkFilters(links);
+  if (state.artistLinksLoading) {
+    renderedVisibleArtistLinks = [];
+    summary.textContent = '读取中';
+    status.textContent = '正在读取画师说明文件与提取网盘链接';
+    list.replaceChildren();
+    return;
+  }
+  if (data.error) {
+    renderedVisibleArtistLinks = [];
+    summary.textContent = '读取失败';
+    status.textContent = data.error;
+    list.replaceChildren();
+    return;
+  }
+  summary.textContent = t('{drives} 个网盘 \u00b7 {links} 条链接', {drives: counts.cloud_drives || 0, links: counts.links || 0});
+  const errors = Number(counts.errors || 0);
+  status.textContent = documents.length
+    ? (errors ? t('已扫描 {count} 个文本文件（{errors} 个文件未能解析）', {count: documents.length, errors}) : t('已扫描 {count} 个文本文件', {count: documents.length}))
+    : t('未找到已扫描的 .txt、.html 或 .htm 说明文件');
+  const visible = filteredArtistLinks(links);
+  if (!visible.length) {
+    renderedVisibleArtistLinks = [];
+    list.innerHTML = `<div class="artist-links-empty">${links.length ? t('没有符合当前筛选条件的链接') : t('暂无已索引链接')}</div>`;
+    return;
+  }
+  visible.sort((left, right) => {
+    const leftCurrent = isCurrentFolderCloudLink(left) ? 0 : 1;
+    const rightCurrent = isCurrentFolderCloudLink(right) ? 0 : 1;
+    const leftCloud = left.category === 'cloud_drive' ? 0 : 1;
+    const rightCloud = right.category === 'cloud_drive' ? 0 : 1;
+    return leftCurrent - rightCurrent || leftCloud - rightCloud
+      || artistLinkProviderKey(left).localeCompare(artistLinkProviderKey(right));
+  });
+  renderedVisibleArtistLinks = visible;
+  const currentFolderCount = visible.filter(isCurrentFolderCloudLink).length;
+  list.innerHTML = visible.map((link, index) => {
+    const heading = index === 0 && currentFolderCount
+      ? `<h3 class="artist-links-group-title">${t('当前文件夹网盘 {count}', {count: currentFolderCount})}</h3>`
+      : index === currentFolderCount && currentFolderCount
+        ? '<h3 class="artist-links-group-title">其他链接</h3>' : '';
+    return heading + artistLinkMarkup(link, index);
+  }).join('');
+  bindArtistLinksList(list);
 }
 
 export function bindArtistLinks() {
@@ -411,16 +472,19 @@ export function bindArtistLinks() {
     });
     bindArtistLinksDialog(dialog);
   }
+  bindArtistLinksList($('#artistLinksList'));
   const search = $('#artistLinksSearch');
   const category = $('#artistLinksCategory');
   const provider = $('#artistLinksProvider');
   const availability = $('#artistLinksAvailability');
   const reindex = $('#artistLinksReindexBtn');
   if (search) {
-    search.addEventListener('input', () => {
+    const applyArtistLinksSearch = debounce(() => {
       state.artistLinksQuery = search.value;
       renderArtistLinks();
-    });
+    }, 150);
+    cancelPendingArtistLinksSearch = () => applyArtistLinksSearch.cancel();
+    search.addEventListener('input', applyArtistLinksSearch);
   }
   if (category) {
     category.addEventListener('change', () => {
@@ -469,28 +533,101 @@ export function bindArtistLinks() {
 export function resetArtistProfileLinks() {
   state.artistProfileLinks = null;
   state.artistProfileLinksLoading = false;
+  state.artistArchivePasswords = [];
   const kind = $('#artistProfileLinkKind');
   const platform = $('#artistProfileLinkPlatform');
   const url = $('#artistProfileLinkUrl');
+  const pwdInput = $('#artistArchivePasswordInput');
   if (kind) kind.value = 'social';
   if (platform) platform.value = '';
   if (url) url.value = '';
+  if (pwdInput) pwdInput.value = '';
   closeArtistLinksDialog($('#artistProfileLinksDialog'));
   renderArtistProfileLinks();
 }
 
-export async function loadArtistProfileLinks(artistId = state.currentArtist?.id, artistSeq = null) {
+export async function loadArtistArchivePasswords(artistId = state.currentArtist?.id) {
+  if (!artistId) return [];
+  try {
+    const res = await API.get(`/api/artists/${encodeURIComponent(artistId)}/archive-passwords`);
+    const rows = Array.isArray(res?.passwords) ? res.passwords : [];
+    if (state.currentArtist && Number(state.currentArtist.id) === Number(artistId)) {
+      state.artistArchivePasswords = rows;
+      renderArtistArchivePasswords();
+    }
+    return rows;
+  } catch (_) {
+    return [];
+  }
+}
+
+export function renderArtistArchivePasswords() {
+  const listEl = $('#artistArchivePasswordsList');
+  if (!listEl) return;
+  const rows = Array.isArray(state.artistArchivePasswords) ? state.artistArchivePasswords : [];
+  if (!rows.length) {
+    listEl.innerHTML = `<span class="health-subtitle">${escHtml(t('暂无保存的常用解压密码'))}</span>`;
+    return;
+  }
+  listEl.innerHTML = rows.map(row => {
+    const pwd = String(row?.password || '');
+    const hits = Number(row?.hit_count || 0);
+    return `
+      <span class="artist-archive-pwd-item">
+        <button type="button" class="btn btn-ghost btn-sm" data-artist-pwd-copy="${escHtml(pwd)}" title="${escHtml(t('点击复制密码'))}" data-i18n-skip>${escHtml(pwd)}${hits > 0 ? ` \u00b7 ${hits}` : ''}</button>
+        <button type="button" class="btn btn-ghost btn-sm artist-archive-pwd-del" data-artist-pwd-delete="${escHtml(pwd)}" title="${escHtml(t('删除密码'))}" aria-label="${escHtml(t('删除密码'))}" data-i18n-skip>\u00d7</button>
+      </span>
+    `;
+  }).join('');
+  listEl.querySelectorAll('[data-artist-pwd-copy]')?.forEach?.(btn => {
+    btn.addEventListener('click', async () => {
+      const ok = await copyText(btn.dataset.artistPwdCopy || '');
+      toast(ok ? t('密码已复制') : t('复制失败'), ok ? 'success' : 'error');
+    });
+  });
+  listEl.querySelectorAll('[data-artist-pwd-delete]')?.forEach?.(btn => {
+    btn.addEventListener('click', async () => {
+      const artistId = state.currentArtist?.id;
+      const pwd = btn.dataset.artistPwdDelete || '';
+      if (!artistId || !pwd) return;
+      const busyKey = `${artistId}:${pwd}`;
+      if (isActionBusy('artist-archive-password-delete', busyKey)) return;
+      const artistSeq = state.artistLoadSeq;
+      setActionBusy('artist-archive-password-delete', busyKey, true);
+      btn.disabled = true;
+      try {
+        const res = await API.del(`/api/artists/${encodeURIComponent(artistId)}/archive-passwords?password=${encodeURIComponent(pwd)}`);
+        if (!isCurrentArtistLinkRequest(artistId, artistSeq)) return;
+        state.artistArchivePasswords = Array.isArray(res?.passwords) ? res.passwords : [];
+        renderArtistArchivePasswords();
+        toast(t('密码已移除'), 'success');
+      } catch (err) {
+        if (isCurrentArtistLinkRequest(artistId, artistSeq)) {
+          toast(err?.message || String(err), 'error');
+        }
+      } finally {
+        setActionBusy('artist-archive-password-delete', busyKey, false);
+        btn.disabled = false;
+      }
+    });
+  });
+}
+
+export async function loadArtistProfileLinks(artistId = state.currentArtist?.id, artistSeq = null, signal = undefined) {
   if (!artistId || !state.currentArtist || Number(state.currentArtist.id) !== Number(artistId)) return;
   state.artistProfileLinksLoading = true;
   renderArtistProfileLinks();
   try {
-    const profileLinks = await API.get(API.artistProfileLinksUrl(artistId));
+    const activeSignal = resolveArtistLinksSignal(signal);
+    const fetchOpts = activeSignal ? {signal: activeSignal, priority: 'low'} : {priority: 'low'};
+    const profileLinks = await API.get(API.artistProfileLinksUrl(artistId), fetchOpts);
     if (!state.currentArtist || Number(state.currentArtist.id) !== Number(artistId)) return;
     if (artistSeq != null && !isCurrentRequestSeq('artistLoadSeq', artistSeq)) return;
     state.artistProfileLinks = profileLinks && typeof profileLinks === 'object'
       ? profileLinks
       : {links: [], summary: {social: 0, subscription: 0}};
   } catch (error) {
+    if (isAbortError(error)) return;
     if (!state.currentArtist || Number(state.currentArtist.id) !== Number(artistId)) return;
     if (artistSeq != null && !isCurrentRequestSeq('artistLoadSeq', artistSeq)) return;
     state.artistProfileLinks = {links: [], summary: {}, error: error.message || String(error)};
@@ -593,14 +730,14 @@ export function renderArtistProfileLinks() {
     summary.hidden = false;
     summary.textContent = '读取中';
     status.textContent = '正在读取社交主页与订阅链接';
-    list.innerHTML = '';
+    list.replaceChildren();
     return;
   }
   if (data.error) {
     summary.hidden = false;
     summary.textContent = '读取失败';
     status.textContent = data.error;
-    list.innerHTML = '';
+    list.replaceChildren();
     return;
   }
   const totalLinks = Math.max(links.length, Number(counts.social || 0) + Number(counts.subscription || 0));
@@ -614,6 +751,7 @@ export function renderArtistProfileLinks() {
     ? `${artistProfileLinkGroupMarkup('social', social)}${artistProfileLinkGroupMarkup('subscription', subscription)}`
     : '';
   bindArtistProfileLinkDeletes();
+  renderArtistArchivePasswords();
 }
 
 export function bindArtistProfileLinks() {
@@ -621,8 +759,51 @@ export function bindArtistProfileLinks() {
   const openBtn = $('#artistProfileLinksOpenBtn');
   const dialog = $('#artistProfileLinksDialog');
   if (openBtn && dialog) {
-    openBtn.addEventListener('click', () => openArtistLinksDialog(dialog.id, openBtn));
+    openBtn.addEventListener('click', () => {
+      openArtistLinksDialog(dialog.id, openBtn);
+      if (state.currentArtist?.id) loadArtistArchivePasswords(state.currentArtist.id);
+    });
     bindArtistLinksDialog(dialog);
+  }
+  const addPwdBtn = $('#artistArchivePasswordAddBtn');
+  const addPwdInput = $('#artistArchivePasswordInput');
+  const submitArtistPassword = async () => {
+    const artistId = state.currentArtist?.id;
+    const pwd = String(addPwdInput?.value || '').trim();
+    if (!artistId) return;
+    if (!pwd) {
+      toast(t('请先输入解压密码'), 'warn');
+      return;
+    }
+    if (isActionBusy('artist-archive-password-add', artistId)) return;
+    const artistSeq = state.artistLoadSeq;
+    setActionBusy('artist-archive-password-add', artistId, true);
+    if (addPwdBtn) addPwdBtn.disabled = true;
+    try {
+      const res = await API.postJson(`/api/artists/${encodeURIComponent(artistId)}/archive-passwords`, { password: pwd });
+      if (!isCurrentArtistLinkRequest(artistId, artistSeq)) return;
+      if (addPwdInput) addPwdInput.value = '';
+      state.artistArchivePasswords = Array.isArray(res?.passwords) ? res.passwords : [];
+      renderArtistArchivePasswords();
+      toast(t('已存入画师密码库'), 'success');
+    } catch (err) {
+      if (isCurrentArtistLinkRequest(artistId, artistSeq)) {
+        toast(err?.message || String(err), 'error');
+      }
+    } finally {
+      setActionBusy('artist-archive-password-add', artistId, false);
+      if (addPwdBtn) addPwdBtn.disabled = false;
+    }
+  };
+  if (addPwdBtn) addPwdBtn.addEventListener('click', submitArtistPassword);
+  if (addPwdInput) {
+    addPwdInput.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (e.isComposing || e.keyCode === 229) return;
+        submitArtistPassword();
+      }
+    });
   }
   const form = $('#artistProfileLinksForm');
   if (!form) return;

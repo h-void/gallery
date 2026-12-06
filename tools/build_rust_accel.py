@@ -159,15 +159,15 @@ def _build_clean_via_podman_wsl(wsl_root: str, output: Path) -> Path:
         "set -eu; "
         f"{clean_stale_cmd}; "
         f'trap "rm -rf {build_root}" EXIT; '
-        f"mkdir -p {shlex.quote(crate_wsl)} {target_cache}; "
-        f"tar -C {shlex.quote(f'{wsl_root}/rust/gallery_accel')} --exclude=target -cf - . "
+        f'mkdir -p {shlex.quote(crate_wsl)} "{target_cache}"; '
+        f"tar -C {shlex.quote(f'{wsl_root}/rust/gallery_accel')} --exclude=target --exclude=data -cf - . "
         f"| tar -xf - -C {shlex.quote(crate_wsl)}; "
         f"podman image exists {shlex.quote(image)} || podman pull {shlex.quote(image)}; "
         f"podman volume create {shlex.quote(CARGO_HOME_VOLUME)} >/dev/null 2>&1 || true; "
         "podman run --rm "
         f"-v {shlex.quote(f'{crate_wsl}:/src')} "
         f"-v {shlex.quote(f'{CARGO_HOME_VOLUME}:/cargo-home')} "
-        f"-v \"{target_cache}:/cargo-target\" "
+        f'-v "{target_cache}:/cargo-target" '
         "-w /src "
         f"-e {shlex.quote(CARGO_PATH_ENV)} "
         "-e CARGO_HOME=/cargo-home "
@@ -179,7 +179,7 @@ def _build_clean_via_podman_wsl(wsl_root: str, output: Path) -> Path:
         f"{shlex.quote(image)} "
         "cargo build --release --locked --target x86_64-unknown-linux-gnu; "
         f"mkdir -p {shlex.quote(output_parent_wsl)}; "
-        f"cp {target_cache}/x86_64-unknown-linux-gnu/release/gallery_accel {shlex.quote(output_wsl)}"
+        f'cp "{target_cache}/x86_64-unknown-linux-gnu/release/gallery_accel" {shlex.quote(output_wsl)}'
     )
     subprocess.run(["wsl", "bash", "-lc", command], check=True)
     return output
@@ -231,6 +231,8 @@ def _run_cargo_release_build() -> str:
                 "/src",
                 "-e",
                 CARGO_PATH_ENV,
+                "-e",
+                "RUST_MIN_STACK=67108864",
                 image,
                 "cargo",
                 "build",
@@ -290,26 +292,37 @@ def build_rust_accel(output: Path = DEFAULT_OUTPUT) -> Path:
         raise FileNotFoundError(f"missing Rust accel manifest: {MANIFEST}")
 
     _ensure_ort_libs()
-    if platform.system().lower() == "windows" and not os.environ.get(
-        "GALLERY_RUST_BUILD_HOST", ""
-    ).strip().lower() in ("1", "true", "yes") and _wsl_has_podman():
-        binary = _build_clean_via_podman_wsl(_windows_root_as_wsl_path(), output)
-        build_target = "x86_64-unknown-linux-gnu (clean WSL)"
-    else:
-        used_target = _run_cargo_release_build()
-        binary = _resolve_binary(used_target=used_target)
-        build_target = used_target
-    # Fail closed before copying/staging anything that is not the exact, valid
-    # Linux x86_64 ELF we intended to build.
-    _assert_linux_x86_64_elf(binary)
+    staged_output: Path | None = None
+    try:
+        if platform.system().lower() == "windows" and not os.environ.get(
+            "GALLERY_RUST_BUILD_HOST", ""
+        ).strip().lower() in ("1", "true", "yes") and _wsl_has_podman():
+            # Stage to a temporary sibling file so ELF validation runs before
+            # replacing any previously verified output artifact.
+            staged_output = output.parent / f".{output.name}.staging-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+            binary = _build_clean_via_podman_wsl(_windows_root_as_wsl_path(), staged_output)
+            build_target = "x86_64-unknown-linux-gnu (clean WSL)"
+        else:
+            used_target = _run_cargo_release_build()
+            binary = _resolve_binary(used_target=used_target)
+            build_target = used_target
+        # Fail closed before copying/staging anything that is not the exact, valid
+        # Linux x86_64 ELF we intended to build.
+        _assert_linux_x86_64_elf(binary)
 
-    if binary != output:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(binary, output)
-    output.chmod(output.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    _stage_ort_libs(output)
-    print(f"built artifact: {binary} (target={build_target}) -> {output}")
-    return output
+        if binary != output:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            if staged_output is not None and binary == staged_output:
+                os.replace(binary, output)
+            else:
+                shutil.copy2(binary, output)
+        output.chmod(output.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        _stage_ort_libs(output)
+        print(f"built artifact: {binary} (target={build_target}) -> {output}")
+        return output
+    finally:
+        if staged_output is not None and staged_output.exists():
+            staged_output.unlink()
 
 
 def main() -> int:

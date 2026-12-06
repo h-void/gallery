@@ -108,6 +108,16 @@ fn folder_db_path(artist_path: &str, folder: &str) -> String {
         .replace('\\', "/")
 }
 
+fn prefix_upper_bound(prefix: &str) -> String {
+    debug_assert!(prefix.ends_with('/'));
+    let mut upper = String::with_capacity(prefix.len());
+    upper.push_str(&prefix[..prefix.len() - 1]);
+    // ASCII '0' (0x30) is the byte immediately after '/' (0x2F), giving an
+    // exact sargable range `[prefix, upper)` under SQLite BINARY collation.
+    upper.push('0');
+    upper
+}
+
 fn update_folder_item_paths(
     tx: &rusqlite::Transaction<'_>,
     artist_id: i64,
@@ -118,6 +128,7 @@ fn update_folder_item_paths(
 ) -> Result<i64> {
     let logical_prefix = format!("{}/", logical_source.trim_end_matches('/'));
     let real_prefix = format!("{}/", real_source.trim_end_matches('/'));
+    let real_upper = prefix_upper_bound(&real_prefix);
     // `folder_name` is the leaf folder a card and the search read, not the
     // relative path. Updating only `file_path` left it naming the folder the
     // rename just moved away: searching the new name missed the items and the
@@ -128,39 +139,38 @@ fn update_folder_item_paths(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    let logical_folder_name = Path::new(logical_target)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    Ok(tx.execute(
-        "UPDATE items SET file_path=CASE
-           WHEN file_path=?1 OR instr(file_path, ?2)=1
-             THEN ?3 || substr(file_path, length(?1) + 1)
-           ELSE ?4 || substr(file_path, length(?5) + 1)
-         END,
-         folder_name=CASE
-           WHEN (file_path=?1 OR instr(file_path, ?2)=1)
-                AND instr(substr(file_path, length(?2) + 1), '/') = 0 THEN ?8
-           WHEN (file_path=?5 OR instr(file_path, ?7)=1)
-                AND instr(substr(file_path, length(?7) + 1), '/') = 0 THEN ?9
+    let mut stmt = tx.prepare_cached(
+        "UPDATE items SET file_path = ?3 || substr(file_path, length(?1) + 1),
+         folder_name = CASE
+           WHEN instr(substr(file_path, length(?2) + 1), '/') = 0 THEN ?5
            ELSE folder_name
          END
-         WHERE artist_id=?6 AND (
-           file_path=?1 OR instr(file_path, ?2)=1 OR
-           file_path=?5 OR instr(file_path, ?7)=1
-         )",
-        params![
-            real_source,
-            real_prefix,
-            real_target,
-            logical_target,
+         WHERE artist_id=?4 AND (file_path=?1 OR (file_path >= ?2 AND file_path < ?6))",
+    )?;
+    let mut updated = stmt.execute(params![
+        real_source,
+        &real_prefix,
+        real_target,
+        artist_id,
+        folder_name,
+        &real_upper,
+    ])? as i64;
+    if logical_source != real_source {
+        let logical_upper = prefix_upper_bound(&logical_prefix);
+        let logical_folder_name = Path::new(logical_target)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        updated += stmt.execute(params![
             logical_source,
+            &logical_prefix,
+            logical_target,
             artist_id,
-            logical_prefix,
-            folder_name,
             logical_folder_name,
-        ],
-    )? as i64)
+            &logical_upper,
+        ])? as i64;
+    }
+    Ok(updated)
 }
 
 /// Prove that `adopted_dir` really is `src` after a rename, before the ledger is
@@ -284,6 +294,9 @@ pub fn ensure_folder_schema(conn: &Connection) -> Result<()> {
             split_actions TEXT NOT NULL DEFAULT '[]',
             UNIQUE(artist_id, source_folder)
         );
+        CREATE INDEX IF NOT EXISTS idx_folder_rename_plans_active_log
+            ON folder_rename_plans(id DESC)
+            WHERE execution_log != '[]' OR status = 'manual_review';
         CREATE TABLE IF NOT EXISTS app_settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL,
@@ -308,7 +321,8 @@ pub fn ensure_folder_schema(conn: &Connection) -> Result<()> {
         // Do not override a later manual reconfirmation from its historical log.
         "UPDATE folder_rename_plans
          SET status='manual_review', confirmed_at=NULL, confirmation_source='', updated_at=?
-         WHERE status='ready'
+         WHERE (execution_log != '[]' OR status = 'manual_review')
+           AND status='ready'
            AND (
              execution_log LIKE '%failed%'
              OR execution_log LIKE '%source_missing%'
@@ -323,7 +337,8 @@ pub fn ensure_folder_schema(conn: &Connection) -> Result<()> {
     conn.execute(
         "UPDATE folder_rename_plans
          SET execution_log='[]', updated_at=?
-         WHERE status IN ('needs_tags', 'aligned', 'stale')
+         WHERE (execution_log != '[]' OR status = 'manual_review')
+           AND status IN ('needs_tags', 'aligned', 'stale')
            AND execution_log != '[]'
            AND execution_log NOT LIKE '%\"reason\":\"rollback_failed\"%'",
         params![now()],
@@ -429,9 +444,10 @@ pub fn folder_archive_failed_plans_count(conn: &Connection) -> Result<i64> {
     if exists == 0 {
         return Ok(0);
     }
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT status, execution_log FROM folder_rename_plans
-         WHERE status NOT IN ('executed','reverted','stale','aligned')
+         WHERE (execution_log != '[]' OR status = 'manual_review')
+           AND status NOT IN ('executed','reverted','stale','aligned')
            AND (status='manual_review' OR execution_log LIKE '%failed%'
              OR execution_log LIKE '%error%' OR execution_log LIKE '%blocked%'
              OR execution_log LIKE '%target_exists%' OR execution_log LIKE '%source_missing%'
@@ -466,7 +482,8 @@ pub fn folder_error_artists(
         "SELECT p.id, p.artist_id, p.status, p.execution_log, p.created_at, p.updated_at,
                 a.name, a.path
          FROM folder_rename_plans p JOIN artists a ON a.id=p.artist_id
-         WHERE COALESCE(a.missing,0)=0 AND p.status NOT IN ('executed','reverted','stale','aligned')
+         WHERE (p.execution_log != '[]' OR p.status = 'manual_review')
+           AND COALESCE(a.missing,0)=0 AND p.status NOT IN ('executed','reverted','stale','aligned')
            AND (p.status='manual_review' OR p.execution_log LIKE '%failed%'
              OR p.execution_log LIKE '%error%' OR p.execution_log LIKE '%blocked%'
              OR p.execution_log LIKE '%target_exists%' OR p.execution_log LIKE '%source_missing%'
@@ -714,7 +731,7 @@ fn record_undo_reconciliation_failure(
     error: &anyhow::Error,
     rollback_error: &std::io::Error,
 ) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let (status, execution_log): (String, String) = tx.query_row(
         "SELECT status, execution_log FROM folder_rename_plans WHERE id=?",
         params![plan_id],
@@ -868,7 +885,7 @@ impl ItemDatesByFolder {
         let artist_path = artist_plan_path(conn, artist_id)?;
         let mut stmt = conn.prepare_cached(
             "SELECT file_path, folder_name, manual_date, COALESCE(detected_date, ''), COALESCE(date, '') FROM items
-             WHERE artist_id=? AND COALESCE(missing, 0)=0",
+             WHERE artist_id=? AND missing=0",
         )?;
         let rows = stmt.query_map(params![artist_id], |row| {
             Ok((
@@ -905,6 +922,33 @@ impl ItemDatesByFolder {
     pub(crate) fn get(&self, folder: &str) -> Vec<String> {
         self.by_folder.get(folder).cloned().unwrap_or_default()
     }
+
+    /// Incrementally update the folder map after `source` is renamed to `target`
+    /// without rescanning every item of the artist.
+    pub(crate) fn relocate_folder(&mut self, source: &str, target: &str) {
+        let source_prefix = format!("{source}/");
+        let moved_keys: Vec<String> = self
+            .by_folder
+            .keys()
+            .filter(|key| key.as_str() == source || key.starts_with(&source_prefix))
+            .cloned()
+            .collect();
+        for old_key in moved_keys {
+            if let Some(dates) = self.by_folder.remove(&old_key) {
+                let new_key = if old_key == source {
+                    target.to_string()
+                } else {
+                    format!("{target}{}", &old_key[source.len()..])
+                };
+                let dst = self.by_folder.entry(new_key).or_default();
+                for date in dates {
+                    if !dst.contains(&date) {
+                        dst.push(date);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(crate) struct FolderTagsByArtist {
@@ -920,44 +964,52 @@ impl FolderTagsByArtist {
         }
     }
     pub(crate) fn build(conn: &Connection, artist_id: i64) -> Result<Self> {
-        let tag_cache = TagNameCache::for_artist(conn, artist_id).unwrap_or_default();
-        let table_exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_tags')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
-        if !table_exists {
+        let has_tags: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='tags')",
+            [],
+            |row| row.get(0),
+        )?;
+        let tag_cache = if has_tags {
+            TagNameCache::for_artist(conn, artist_id)?
+        } else {
+            TagNameCache::default()
+        };
+        let has_item_tags: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_tags')",
+            [],
+            |row| row.get(0),
+        )?;
+        let has_items: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='items')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_tags || !has_item_tags || !has_items {
             return Ok(Self {
                 tag_cache,
                 by_folder: HashMap::new(),
             });
         }
-        let artist_path = artist_plan_path(conn, artist_id).unwrap_or_default();
+        let artist_path = artist_plan_path(conn, artist_id)?;
         let mut by_folder_sets: HashMap<String, BTreeSet<String>> = HashMap::new();
-        if let Ok(mut stmt) = conn.prepare_cached(
+        let mut stmt = conn.prepare_cached(
             "SELECT i.file_path, i.folder_name, t.name FROM items i
              JOIN item_tags it ON it.item_id=i.id
              JOIN tags t ON t.id=it.tag_id
-             WHERE i.artist_id=? AND COALESCE(i.missing, 0)=0
+             WHERE i.artist_id=? AND i.missing=0
              ORDER BY t.name",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![artist_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            }) {
-                for row in rows.flatten() {
-                    let (file_path, folder_name, name) = row;
-                    if let Some(folder) =
-                        source_folder_for_item(&artist_path, &file_path, &folder_name)
-                    {
-                        by_folder_sets.entry(folder).or_default().insert(name);
-                    }
-                }
+        )?;
+        let rows = stmt.query_map(params![artist_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (file_path, folder_name, name) = row?;
+            if let Some(folder) = source_folder_for_item(&artist_path, &file_path, &folder_name) {
+                by_folder_sets.entry(folder).or_default().insert(name);
             }
         }
         let by_folder = by_folder_sets
@@ -981,6 +1033,32 @@ impl FolderTagsByArtist {
             return self.tag_cache.names_for(artist_id, &ids);
         }
         self.by_folder.get(folder).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn relocate_folder(&mut self, source: &str, target: &str) {
+        let source_prefix = format!("{source}/");
+        let moved_keys: Vec<String> = self
+            .by_folder
+            .keys()
+            .filter(|key| key.as_str() == source || key.starts_with(&source_prefix))
+            .cloned()
+            .collect();
+        for old_key in moved_keys {
+            if let Some(tags) = self.by_folder.remove(&old_key) {
+                let new_key = if old_key == source {
+                    target.to_string()
+                } else {
+                    format!("{target}{}", &old_key[source.len()..])
+                };
+                let dst = self.by_folder.entry(new_key).or_default();
+                for tag in tags {
+                    if !dst.contains(&tag) {
+                        dst.push(tag);
+                    }
+                }
+                dst.sort();
+            }
+        }
     }
 }
 
@@ -1940,21 +2018,26 @@ pub fn recompute_artist_plan_targets(
     roots: Option<&MediaRoots>,
     artist_id: i64,
 ) -> Result<usize> {
-    ensure_folder_schema(conn)?;
+    recompute_artist_plan_targets_inner(conn, roots, artist_id, true)
+}
+
+fn recompute_artist_plan_targets_inner(
+    conn: &Connection,
+    roots: Option<&MediaRoots>,
+    artist_id: i64,
+    ensure_schema: bool,
+) -> Result<usize> {
+    if ensure_schema {
+        ensure_folder_schema(conn)?;
+    }
     let artist_path: Option<String> = conn
-        .query_row(
-            "SELECT path FROM artists WHERE id=?",
-            params![artist_id],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT path FROM artists WHERE id=?")?
+        .query_row(params![artist_id], |row| row.get(0))
         .optional()?;
     let artist_path = artist_path.unwrap_or_default();
     let artist_name: String = conn
-        .query_row(
-            "SELECT name FROM artists WHERE id=?",
-            params![artist_id],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT name FROM artists WHERE id=?")?
+        .query_row(params![artist_id], |row| row.get(0))
         .optional()?
         .unwrap_or_default();
     let (archive_profile, profile_source) = archive_profile_for_artist(conn, artist_id)?;
@@ -1980,32 +2063,59 @@ pub fn recompute_artist_plan_targets(
     let suffix_collisions = archive_profile["collision_strategy"].as_str() == Some("suffix");
     let merge_targets = archive_profile["collision_strategy"].as_str() == Some("merge");
     let mut seen_targets = HashSet::new();
-    let mut stmt = conn.prepare(
-        "SELECT id, source_folder, original_title, selected_tag_ids, status, plan_kind, split_actions, format_snapshot, parsed_date
-         FROM folder_rename_plans
-         WHERE artist_id=? AND status NOT IN ('confirmed','executed','reverted')
-         ORDER BY id",
-    )?;
-    let plans = stmt
-        .query_map(params![artist_id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, String>(8)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let plans = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, source_folder, original_title, selected_tag_ids, status, plan_kind, split_actions, format_snapshot, parsed_date
+             FROM folder_rename_plans
+             WHERE artist_id=? AND status NOT IN ('confirmed','executed','reverted')
+             ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map(params![artist_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    if plans.is_empty() {
+        return Ok(0);
+    }
     // One items pass for every plan: recompute only rewrites plan targets,
     // never item paths, so the grouping stays valid across the loop.
     let item_dates = ItemDatesByFolder::build(conn, artist_id)?;
     let folder_tags = FolderTagsByArtist::build(conn, artist_id)?;
-    let mut changed = 0usize;
+
+    enum PlanRecomputeWrite {
+        Split {
+            plan_id: i64,
+            status: &'static str,
+            format_snapshot: String,
+        },
+        Merge {
+            plan_id: i64,
+            status: &'static str,
+            merge_actions: String,
+            format_snapshot: String,
+        },
+        Standard {
+            plan_id: i64,
+            target: String,
+            status: &'static str,
+            format_snapshot: String,
+        },
+    }
+
+    let mut pending_writes: Vec<PlanRecomputeWrite> = Vec::with_capacity(plans.len());
     for (
         plan_id,
         source_folder,
@@ -2050,13 +2160,11 @@ pub fn recompute_artist_plan_targets(
             } else {
                 "ready"
             };
-            changed += conn.execute(
-                "UPDATE folder_rename_plans
-                 SET target_folder='', status=?, confirmed_at=NULL, confirmation_source='',
-                     format_snapshot=?, updated_at=?
-                 WHERE id=? AND status NOT IN ('confirmed','executed','reverted')",
-                params![new_status, row_format_snapshot, now(), plan_id],
-            )? as usize;
+            pending_writes.push(PlanRecomputeWrite::Split {
+                plan_id,
+                status: new_status,
+                format_snapshot: row_format_snapshot,
+            });
             continue;
         }
         let mut dates = item_dates.get(&source_folder);
@@ -2130,19 +2238,12 @@ pub fn recompute_artist_plan_targets(
             } else {
                 "ready"
             };
-            changed += conn.execute(
-                "UPDATE folder_rename_plans
-                 SET target_folder='', status=?, plan_kind='split_by_tag', split_actions=?,
-                     confirmed_at=NULL, confirmation_source='', format_snapshot=?, updated_at=?
-                 WHERE id=? AND status NOT IN ('confirmed','executed','reverted')",
-                params![
-                    new_status,
-                    merge_actions,
-                    row_format_snapshot,
-                    now(),
-                    plan_id,
-                ],
-            )? as usize;
+            pending_writes.push(PlanRecomputeWrite::Merge {
+                plan_id,
+                status: new_status,
+                merge_actions,
+                format_snapshot: row_format_snapshot,
+            });
             continue;
         }
         if !target.is_empty() {
@@ -2187,34 +2288,97 @@ pub fn recompute_artist_plan_targets(
         } else {
             "ready"
         };
-        let n = conn.execute(
-            "UPDATE folder_rename_plans
-             SET target_folder=?, status=?, confirmed_at=NULL, confirmation_source='',
-                 format_snapshot=?,
-                 execution_log=CASE
-                     WHEN ? IN ('needs_tags','aligned','stale')
-                      AND execution_log NOT LIKE '%\"reason\":\"rollback_failed\"%'
-                     THEN '[]'
-                     ELSE execution_log
-                 END,
-                 updated_at=?
-             WHERE id=? AND status NOT IN ('confirmed','executed','reverted')",
-            params![
-                target,
-                new_status,
-                row_format_snapshot,
-                new_status,
-                now(),
-                plan_id
-            ],
-        )?;
-        changed += n as usize;
+        pending_writes.push(PlanRecomputeWrite::Standard {
+            plan_id,
+            target,
+            status: new_status,
+            format_snapshot: row_format_snapshot,
+        });
+    }
+
+    let mut changed = 0usize;
+    if !pending_writes.is_empty() {
+        let ts = now();
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt_split = tx.prepare_cached(
+                "UPDATE folder_rename_plans
+                 SET target_folder='', status=?, confirmed_at=NULL, confirmation_source='',
+                     format_snapshot=?, updated_at=?
+                 WHERE id=? AND status NOT IN ('confirmed','executed','reverted')",
+            )?;
+            let mut stmt_merge = tx.prepare_cached(
+                "UPDATE folder_rename_plans
+                 SET target_folder='', status=?, plan_kind='split_by_tag', split_actions=?,
+                     confirmed_at=NULL, confirmation_source='', format_snapshot=?, updated_at=?
+                 WHERE id=? AND status NOT IN ('confirmed','executed','reverted')",
+            )?;
+            let mut stmt_standard = tx.prepare_cached(
+                "UPDATE folder_rename_plans
+                 SET target_folder=?, status=?, confirmed_at=NULL, confirmation_source='',
+                     format_snapshot=?,
+                     execution_log=CASE
+                         WHEN ? IN ('needs_tags','aligned','stale')
+                          AND execution_log NOT LIKE '%\"reason\":\"rollback_failed\"%'
+                         THEN '[]'
+                         ELSE execution_log
+                     END,
+                     updated_at=?
+                 WHERE id=? AND status NOT IN ('confirmed','executed','reverted')",
+            )?;
+            for write in pending_writes {
+                let n = match write {
+                    PlanRecomputeWrite::Split {
+                        plan_id,
+                        status,
+                        format_snapshot,
+                    } => stmt_split.execute(params![status, format_snapshot, ts, plan_id])?,
+                    PlanRecomputeWrite::Merge {
+                        plan_id,
+                        status,
+                        merge_actions,
+                        format_snapshot,
+                    } => stmt_merge.execute(params![
+                        status,
+                        merge_actions,
+                        format_snapshot,
+                        ts,
+                        plan_id,
+                    ])?,
+                    PlanRecomputeWrite::Standard {
+                        plan_id,
+                        target,
+                        status,
+                        format_snapshot,
+                    } => stmt_standard.execute(params![
+                        target,
+                        status,
+                        format_snapshot,
+                        status,
+                        ts,
+                        plan_id,
+                    ])?,
+                };
+                changed += n;
+            }
+        }
+        tx.commit()?;
     }
     Ok(changed)
 }
 
 pub fn auto_discover_artist_folder_plans(conn: &Connection, artist_id: i64) -> Result<()> {
-    ensure_folder_schema(conn)?;
+    auto_discover_artist_folder_plans_inner(conn, artist_id, true)
+}
+
+fn auto_discover_artist_folder_plans_inner(
+    conn: &Connection,
+    artist_id: i64,
+    ensure_schema: bool,
+) -> Result<()> {
+    if ensure_schema {
+        ensure_folder_schema(conn)?;
+    }
     let query_only = conn
         .query_row("PRAGMA query_only", [], |row| row.get::<_, i64>(0))
         .unwrap_or(0)
@@ -2232,45 +2396,65 @@ pub fn auto_discover_artist_folder_plans(conn: &Connection, artist_id: i64) -> R
         return Ok(());
     }
     let artist_path = artist_plan_path(conn, artist_id)?;
-    let artist_name: String = conn.query_row(
-        "SELECT name FROM artists WHERE id=?",
-        params![artist_id],
-        |row| row.get(0),
-    )?;
+    let artist_name: String = conn
+        .prepare_cached("SELECT name FROM artists WHERE id=?")?
+        .query_row(params![artist_id], |row| row.get(0))?;
     let (archive_profile, _) = archive_profile_for_artist(conn, artist_id)?;
-    let mut stmt = conn.prepare(
-        "SELECT i.file_path, i.folder_name, i.id, i.file_name, i.manual_date,
-                COALESCE(i.detected_date, ''), COALESCE(i.date, ''), (
-             SELECT json_group_array(it.tag_id)
-             FROM (SELECT it.tag_id FROM item_tags it WHERE it.item_id=i.id ORDER BY it.tag_id) it
-         )
-         FROM items i
-         WHERE i.artist_id=? AND COALESCE(i.missing, 0)=0
-         ORDER BY i.id",
-    )?;
-    let discovered_items: Vec<(String, DiscoveredFolderItem)> = stmt
-        .query_map(params![artist_id], |row| {
-            let raw: Option<String> = row.get(7)?;
-            let tags: Vec<i64> = raw
-                .and_then(|value| serde_json::from_str::<Vec<i64>>(&value).ok())
-                .unwrap_or_default();
-            Ok((
-                row.get(1)?,
-                DiscoveredFolderItem {
-                    id: row.get(2)?,
-                    file_path: row.get(0)?,
-                    file_name: row.get(3)?,
-                    folder_name: row.get(1)?,
-                    manual_date: row.get(4)?,
-                    detected_date: row.get(5)?,
-                    legacy_date: row.get(6)?,
-                    tags,
-                },
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    // Batch-load all tag IDs for active items of this artist in a single join
+    // instead of running a correlated `json_group_array` subquery + JSON parse
+    // per item.
+    let mut tags_by_item: HashMap<i64, Vec<i64>> = HashMap::new();
+    {
+        let mut tag_stmt = conn.prepare_cached(
+            "SELECT it.item_id, it.tag_id
+             FROM item_tags it
+             JOIN items i ON i.id = it.item_id
+             WHERE i.artist_id=? AND i.missing=0
+             ORDER BY it.item_id, it.tag_id",
+        )?;
+        let rows = tag_stmt.query_map(params![artist_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (item_id, tag_id) = row?;
+            tags_by_item.entry(item_id).or_default().push(tag_id);
+        }
+    }
+
+    let discovered_items: Vec<(String, DiscoveredFolderItem)> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT i.file_path, i.folder_name, i.id, i.file_name, i.manual_date,
+                    COALESCE(i.detected_date, ''), COALESCE(i.date, '')
+             FROM items i
+             WHERE i.artist_id=? AND i.missing=0
+             ORDER BY i.id",
+        )?;
+        let rows = stmt
+            .query_map(params![artist_id], |row| {
+                let id: i64 = row.get(2)?;
+                Ok((
+                    row.get(1)?,
+                    DiscoveredFolderItem {
+                        id,
+                        file_path: row.get(0)?,
+                        file_name: row.get(3)?,
+                        folder_name: row.get(1)?,
+                        manual_date: row.get(4)?,
+                        detected_date: row.get(5)?,
+                        legacy_date: row.get(6)?,
+                        tags: Vec::new(),
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
     let mut folders = BTreeMap::<String, (String, Vec<DiscoveredFolderItem>)>::new();
-    for (folder_name, item) in discovered_items {
+    for (folder_name, mut item) in discovered_items {
+        if let Some(tags) = tags_by_item.remove(&item.id) {
+            item.tags = tags;
+        }
         let Some(folder) = source_folder_for_item(&artist_path, &item.file_path, &folder_name)
         else {
             continue;
@@ -2284,28 +2468,67 @@ pub fn auto_discover_artist_folder_plans(conn: &Connection, artist_id: i64) -> R
         entry.1.push(item);
     }
 
-    for folder in folders.keys().filter(|folder| folder.contains('/')) {
-        let legacy_folder = folder.rsplit('/').next().unwrap_or(folder);
-        // A legacy plan stored the bare folder name, and the upsert below keys
-        // the same folder by its full relative path; only that exact legacy key
-        // may be replaced. The old predicate had two arms that both overreached:
-        // `source_folder=?2` (the bare leaf) also matched the *top-level* plan of
-        // that name, and `LIKE '%/leaf'` matched every nested `x/leaf`, so two
-        // nested folders deleted each other's plan on every discovery and the
-        // insert recreated it as a bare draft — losing the chosen target, the
-        // status and the execution_log.
-        if folders.contains_key(legacy_folder) {
-            // A top-level folder of that name exists and owns the bare key.
-            continue;
-        }
-        conn.execute(
-            "DELETE FROM folder_rename_plans
-             WHERE artist_id=?1 AND status NOT IN ('confirmed', 'executed', 'reverted')
-               AND source_folder=?2",
-            params![artist_id, legacy_folder],
+    let legacy_to_delete: Vec<String> = folders
+        .keys()
+        .filter(|folder| folder.contains('/'))
+        .filter_map(|folder| {
+            let legacy_folder = folder.rsplit('/').next().unwrap_or(folder);
+            if folders.contains_key(legacy_folder) {
+                None
+            } else {
+                Some(legacy_folder.to_string())
+            }
+        })
+        .collect();
+
+    // Preload existing plans for this artist in one query rather than doing
+    // one point SELECT per folder.
+    let mut existing_plans: HashMap<String, (i64, String, String, String)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT source_folder, id, status, parsed_date, format_snapshot
+             FROM folder_rename_plans
+             WHERE artist_id=?",
         )?;
+        let rows = stmt.query_map(params![artist_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ),
+            ))
+        })?;
+        for row in rows {
+            let (source_folder, info) = row?;
+            existing_plans.insert(source_folder, info);
+        }
     }
 
+    enum DiscoverPlanWrite {
+        Insert {
+            folder: String,
+            parsed_date: String,
+            selected_tag_ids_json: String,
+            initial_status: &'static str,
+            total_items: i64,
+            plan_kind: &'static str,
+            split_actions: String,
+        },
+        Update {
+            plan_id: i64,
+            final_date: String,
+            selected_tag_ids_json: String,
+            initial_status: &'static str,
+            total_items: i64,
+            plan_kind: &'static str,
+            split_actions: String,
+        },
+    }
+
+    let mut plan_writes: Vec<DiscoverPlanWrite> = Vec::with_capacity(folders.len());
     for (folder, (min_date, items)) in folders {
         if folder.trim().is_empty() {
             continue;
@@ -2341,29 +2564,10 @@ pub fn auto_discover_artist_folder_plans(conn: &Connection, artist_id: i64) -> R
             continue;
         }
 
-        let existing: Option<(i64, String, String, String, i64, String, String)> = conn
-            .query_row(
-                "SELECT id, status, parsed_date, selected_tag_ids, file_count, target_folder, format_snapshot
-                 FROM folder_rename_plans
-                 WHERE artist_id=? AND source_folder=?",
-                params![artist_id, folder],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ))
-                },
-            )
-            .optional()?;
+        let existing = existing_plans.get(&folder);
 
         let is_locked_keep_together = existing
-            .as_ref()
-            .map(|(_, _, _, _, _, _, snapshot)| {
+            .map(|(_, _, _, snapshot)| {
                 serde_json::from_str::<Value>(snapshot)
                     .ok()
                     .and_then(|v| v.get("keep_together").and_then(|k| k.as_bool()))
@@ -2429,28 +2633,17 @@ pub fn auto_discover_artist_folder_plans(conn: &Connection, artist_id: i64) -> R
 
         match existing {
             None => {
-                let _ = conn.execute(
-                    "INSERT INTO folder_rename_plans
-                     (artist_id, source_folder, original_folder_name, original_title, parsed_date,
-                     selected_tag_ids, status, file_count, target_folder, execution_log, plan_kind,
-                     split_actions, confirmation_source, updated_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '[]', ?, ?, '', ?)",
-                    params![
-                        artist_id,
-                        folder,
-                        folder,
-                        folder,
-                        parsed_date,
-                        selected_tag_ids_json,
-                        initial_status,
-                        total_items as i64,
-                        plan_kind,
-                        split_actions,
-                        now()
-                    ],
-                );
+                plan_writes.push(DiscoverPlanWrite::Insert {
+                    folder,
+                    parsed_date,
+                    selected_tag_ids_json,
+                    initial_status,
+                    total_items: total_items as i64,
+                    plan_kind,
+                    split_actions,
+                });
             }
-            Some((plan_id, status, old_date, _old_tags, _old_count, _old_target, _)) => {
+            Some((plan_id, status, old_date, _)) => {
                 // `reverted` is terminal: undo recorded it, and the recompute and
                 // delete paths both exclude it. Rewriting it to a draft here let
                 // the very next auto-run re-confirm and re-execute the rename the
@@ -2459,35 +2652,106 @@ pub fn auto_discover_artist_folder_plans(conn: &Connection, artist_id: i64) -> R
                     let final_date = if old_date.is_empty() {
                         parsed_date
                     } else {
-                        old_date
+                        old_date.clone()
                     };
-                    let _ = conn.execute(
-                        "UPDATE folder_rename_plans
-                         SET selected_tag_ids=?, parsed_date=?, file_count=?, status=?, target_folder='',
-                             plan_kind=?, split_actions=?,
-                             execution_log=CASE
-                                 WHEN ?='needs_tags'
-                                  AND execution_log NOT LIKE '%\"reason\":\"rollback_failed\"%'
-                                 THEN '[]'
-                                 ELSE execution_log
-                             END,
-                             updated_at=?
-                         WHERE id=?",
-                        params![
+                    plan_writes.push(DiscoverPlanWrite::Update {
+                        plan_id: *plan_id,
+                        final_date,
+                        selected_tag_ids_json,
+                        initial_status,
+                        total_items: total_items as i64,
+                        plan_kind,
+                        split_actions,
+                    });
+                }
+            }
+        }
+    }
+
+    if !legacy_to_delete.is_empty() || !plan_writes.is_empty() {
+        let ts = now();
+        let tx = conn.unchecked_transaction()?;
+        {
+            if !legacy_to_delete.is_empty() {
+                let mut del_stmt = tx.prepare_cached(
+                    "DELETE FROM folder_rename_plans
+                     WHERE artist_id=?1 AND status NOT IN ('confirmed', 'executed', 'reverted')
+                       AND source_folder=?2",
+                )?;
+                for legacy_folder in &legacy_to_delete {
+                    del_stmt.execute(params![artist_id, legacy_folder])?;
+                }
+            }
+            let mut ins_stmt = tx.prepare_cached(
+                "INSERT INTO folder_rename_plans
+                 (artist_id, source_folder, original_folder_name, original_title, parsed_date,
+                 selected_tag_ids, status, file_count, target_folder, execution_log, plan_kind,
+                 split_actions, confirmation_source, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '[]', ?, ?, '', ?)",
+            )?;
+            let mut upd_stmt = tx.prepare_cached(
+                "UPDATE folder_rename_plans
+                 SET selected_tag_ids=?, parsed_date=?, file_count=?, status=?, target_folder='',
+                     plan_kind=?, split_actions=?,
+                     execution_log=CASE
+                         WHEN ?='needs_tags'
+                          AND execution_log NOT LIKE '%\"reason\":\"rollback_failed\"%'
+                         THEN '[]'
+                         ELSE execution_log
+                     END,
+                     updated_at=?
+                 WHERE id=?",
+            )?;
+            for write in plan_writes {
+                match write {
+                    DiscoverPlanWrite::Insert {
+                        folder,
+                        parsed_date,
+                        selected_tag_ids_json,
+                        initial_status,
+                        total_items,
+                        plan_kind,
+                        split_actions,
+                    } => {
+                        let _ = ins_stmt.execute(params![
+                            artist_id,
+                            folder,
+                            folder,
+                            folder,
+                            parsed_date,
+                            selected_tag_ids_json,
+                            initial_status,
+                            total_items,
+                            plan_kind,
+                            split_actions,
+                            ts
+                        ]);
+                    }
+                    DiscoverPlanWrite::Update {
+                        plan_id,
+                        final_date,
+                        selected_tag_ids_json,
+                        initial_status,
+                        total_items,
+                        plan_kind,
+                        split_actions,
+                    } => {
+                        let _ = upd_stmt.execute(params![
                             selected_tag_ids_json,
                             final_date,
-                            total_items as i64,
+                            total_items,
                             initial_status,
                             plan_kind,
                             split_actions,
                             initial_status,
-                            now(),
+                            ts,
                             plan_id,
-                        ],
-                    );
+                        ]);
+                    }
                 }
             }
         }
+        tx.commit()?;
     }
     Ok(())
 }
@@ -2523,23 +2787,18 @@ pub fn list_folder_renames(
     let mut plans = Vec::new();
     let (total, truncated) = if let Some(aid) = artist_id {
         sql.push_str(" WHERE artist_id=? AND status!='stale' ORDER BY id DESC");
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params![aid], map_plan)?;
         for row in rows {
             plans.push(row?);
         }
-        let total: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM folder_rename_plans WHERE artist_id=? AND status!='stale'",
-            params![aid],
-            |row| row.get(0),
-        )?;
-        (total, false)
+        (plans.len() as i64, false)
     } else {
         sql.push_str(&format!(
             " WHERE status!='stale' ORDER BY id DESC LIMIT {}",
             crate::MAX_PAGINATION_LIMIT
         ));
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map([], map_plan)?;
         for row in rows {
             plans.push(row?);
@@ -2555,7 +2814,7 @@ pub fn list_folder_renames(
         )?;
         (total, total > plans.len() as i64)
     };
-    attach_candidate_dates_to_plans(conn, &mut plans);
+    attach_candidate_dates_to_plans(conn, &mut plans)?;
     Ok(json!({
         "plans": plans,
         "total": total,
@@ -2564,17 +2823,84 @@ pub fn list_folder_renames(
     }))
 }
 
-fn attach_candidate_dates_to_plans(conn: &Connection, plans: &mut [Value]) {
-    let mut artist_paths: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
-    let Ok(mut stmt) = conn.prepare(
+/// Populate `candidate_dates` for `date_conflict` / `needs_date` plans using a
+/// single pass over `items` per affected artist (O(items) instead of
+/// O(plans × items) non-sargable scans).
+fn attach_candidate_dates_to_plans(conn: &Connection, plans: &mut [Value]) -> Result<()> {
+    let mut needed_by_artist: HashMap<i64, HashSet<String>> = HashMap::new();
+    for plan in plans.iter() {
+        let status = plan["status"].as_str().unwrap_or("");
+        if status != "date_conflict" && status != "needs_date" {
+            continue;
+        }
+        let Some(artist_id) = plan["artist_id"].as_i64() else {
+            continue;
+        };
+        let Some(source_folder) = plan["source_folder"].as_str() else {
+            continue;
+        };
+        if !source_folder.is_empty() {
+            needed_by_artist
+                .entry(artist_id)
+                .or_default()
+                .insert(source_folder.to_string());
+        }
+    }
+    if needed_by_artist.is_empty() {
+        return Ok(());
+    }
+
+    let has_items: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='items')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_items {
+        return Ok(());
+    }
+
+    let mut stmt = conn.prepare_cached(
         "SELECT i.file_path, i.folder_name, i.manual_date,
                 COALESCE(i.detected_date, ''), COALESCE(i.date, '')
          FROM items i
-         WHERE i.artist_id=? AND COALESCE(i.missing, 0)=0
-           AND (instr(REPLACE(i.file_path, '\\', '/'), ?)=1 OR i.folder_name=?)",
-    ) else {
-        return;
-    };
+         WHERE i.artist_id=? AND i.missing=0",
+    )?;
+
+    let mut counts_by_artist_folder: HashMap<
+        (i64, String),
+        std::collections::BTreeMap<String, usize>,
+    > = HashMap::new();
+    for (artist_id, target_folders) in needed_by_artist {
+        let artist_path = artist_plan_path(conn, artist_id)?;
+        let rows = stmt.query_map(params![artist_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (file_path, folder_name, manual_date, detected_date, legacy_date) = row?;
+            let Some(folder) = source_folder_for_item(&artist_path, &file_path, &folder_name)
+            else {
+                continue;
+            };
+            if !target_folders.contains(&folder) {
+                continue;
+            }
+            let raw_date =
+                effective_display_date(&detected_date, manual_date.as_deref(), &legacy_date);
+            if let Some(key) = effective_date_key(&raw_date) {
+                *counts_by_artist_folder
+                    .entry((artist_id, folder))
+                    .or_default()
+                    .entry(key)
+                    .or_insert(0) += 1;
+            }
+        }
+    }
 
     for plan in plans.iter_mut() {
         let status = plan["status"].as_str().unwrap_or("");
@@ -2590,38 +2916,9 @@ fn attach_candidate_dates_to_plans(conn: &Connection, plans: &mut [Value]) {
         if source_folder.is_empty() {
             continue;
         }
-        let artist_path = artist_paths
-            .entry(artist_id)
-            .or_insert_with(|| artist_plan_path(conn, artist_id).unwrap_or_default())
-            .clone();
-        let prefix = format!("{}/", folder_db_path(&artist_path, &source_folder));
-
-        let mut counts: std::collections::BTreeMap<String, usize> =
-            std::collections::BTreeMap::new();
-        if let Ok(rows) = stmt.query_map(params![artist_id, prefix, source_folder], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        }) {
-            for row in rows.flatten() {
-                let (file_path, folder_name, manual_date, detected_date, legacy_date) = row;
-                if source_folder_for_item(&artist_path, &file_path, &folder_name).as_deref()
-                    != Some(source_folder.as_str())
-                {
-                    continue;
-                }
-                let raw_date =
-                    effective_display_date(&detected_date, manual_date.as_deref(), &legacy_date);
-                if let Some(key) = effective_date_key(&raw_date) {
-                    *counts.entry(key).or_insert(0) += 1;
-                }
-            }
-        }
-
+        let mut counts = counts_by_artist_folder
+            .remove(&(artist_id, source_folder))
+            .unwrap_or_default();
         if let Some(parsed_key) = plan["parsed_date"].as_str().and_then(effective_date_key) {
             counts.entry(parsed_key).or_insert(0);
         }
@@ -2637,14 +2934,17 @@ fn attach_candidate_dates_to_plans(conn: &Connection, plans: &mut [Value]) {
             obj.insert("candidate_dates".to_string(), Value::Array(candidate_json));
         }
     }
+    Ok(())
 }
 
 fn map_plan(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let split_actions = r.get::<_, String>(12)?;
-    let target_folders = serde_json::from_str::<Value>(&split_actions)
+    let parsed_actions = serde_json::from_str::<Value>(&split_actions)
         .ok()
         .and_then(|value| value.as_array().cloned())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let split_action_count = parsed_actions.len();
+    let target_folders = parsed_actions
         .into_iter()
         .filter_map(|action| action["target_folder"].as_str().map(str::to_string))
         .collect::<BTreeSet<_>>();
@@ -2662,10 +2962,7 @@ fn map_plan(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "confirmed_at": r.get::<_, Option<f64>>(10)?,
         "executed_at": r.get::<_, Option<f64>>(11)?,
         "target_folders": target_folders,
-        "split_action_count": serde_json::from_str::<Value>(&split_actions)
-            .ok()
-            .and_then(|value| value.as_array().map(Vec::len))
-            .unwrap_or(0),
+        "split_action_count": split_action_count,
     }))
 }
 
@@ -2675,7 +2972,7 @@ pub fn upsert_folder_rename_plans(
     plans: &[Value],
 ) -> Result<Value> {
     ensure_folder_schema(conn)?;
-    let tx = conn.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let artist_exists = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM artists WHERE id=?)",
         [artist_id],
@@ -2923,13 +3220,42 @@ pub fn execute_folder_renames(
     artist_id: i64,
     dry_run: bool,
 ) -> Result<Value> {
-    execute_folder_renames_with_backup(conn, roots, artist_id, dry_run, None)
+    execute_folder_renames_with_backup_and_filter(conn, roots, artist_id, None, dry_run, None)
+}
+
+/// Execute confirmed plans for an artist, optionally restricted to `plan_ids`.
+pub fn execute_folder_renames_selected(
+    conn: &Connection,
+    roots: &MediaRoots,
+    artist_id: i64,
+    plan_ids: Option<&[i64]>,
+    dry_run: bool,
+) -> Result<Value> {
+    execute_folder_renames_with_backup_and_filter(conn, roots, artist_id, plan_ids, dry_run, None)
 }
 
 pub fn execute_folder_renames_with_backup(
     conn: &Connection,
     roots: &MediaRoots,
     artist_id: i64,
+    dry_run: bool,
+    backup_override: Option<&str>,
+) -> Result<Value> {
+    execute_folder_renames_with_backup_and_filter(
+        conn,
+        roots,
+        artist_id,
+        None,
+        dry_run,
+        backup_override,
+    )
+}
+
+fn execute_folder_renames_with_backup_and_filter(
+    conn: &Connection,
+    roots: &MediaRoots,
+    artist_id: i64,
+    plan_ids: Option<&[i64]>,
     dry_run: bool,
     backup_override: Option<&str>,
 ) -> Result<Value> {
@@ -2945,7 +3271,7 @@ pub fn execute_folder_renames_with_backup(
         |r| r.get(0),
     )?;
     let artist_root = roots.map_to_real(&artist_path)?;
-    let plans: Vec<(i64, String, String, String, String, i64)> = conn
+    let mut plans: Vec<(i64, String, String, String, String, i64)> = conn
         .prepare(
             "SELECT id, source_folder, target_folder, plan_kind, split_actions, file_count
              FROM folder_rename_plans
@@ -2963,6 +3289,10 @@ pub fn execute_folder_renames_with_backup(
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
+    if let Some(ids) = plan_ids {
+        let allowed: HashSet<i64> = ids.iter().copied().collect();
+        plans.retain(|(id, ..)| allowed.contains(id));
+    }
 
     if !path_under_authorized_roots(&artist_root, roots) {
         let results = plans
@@ -3024,6 +3354,7 @@ pub fn execute_folder_renames_with_backup(
     // Lazily built per-artist item-date grouping; executed plans rewrite item
     // paths, so the cache is dropped after every plan that moved files.
     let mut item_dates_cache: Option<ItemDatesByFolder> = None;
+    let mut folder_tags_cache: Option<FolderTagsByArtist> = None;
     // The commit gate now decides on leftover rows, not the plan's stored
     // `file_count` (manual upserts carry the schema default 0).
     for (id, source_raw, target_raw, plan_kind, split_actions, _file_count) in plans {
@@ -3069,6 +3400,7 @@ pub fn execute_folder_renames_with_backup(
             ) {
                 Ok(result) => {
                     item_dates_cache = None;
+                    folder_tags_cache = None;
                     executed.push(result);
                 }
                 Err(error) => {
@@ -3193,12 +3525,18 @@ pub fn execute_folder_renames_with_backup(
                     .ok()
                     .and_then(|snapshot| snapshot.get("profile").cloned());
                 if let Some(profile) = profile {
-                    let tags = plan_tag_names(conn, artist_id, &source_raw, &selected)?;
-                    let original_title: String = conn.query_row(
-                        "SELECT original_title FROM folder_rename_plans WHERE id=?",
-                        params![id],
-                        |row| row.get(0),
-                    )?;
+                    if folder_tags_cache.is_none() {
+                        folder_tags_cache = Some(FolderTagsByArtist::build(conn, artist_id)?);
+                    }
+                    let tags = folder_tags_cache
+                        .as_ref()
+                        .map(|cache| cache.plan_tags(artist_id, &source_raw, &selected))
+                        .unwrap_or_default();
+                    let original_title: String = conn
+                        .prepare_cached(
+                            "SELECT original_title FROM folder_rename_plans WHERE id=?",
+                        )?
+                        .query_row(params![id], |row| row.get(0))?;
                     match render_archive_target(
                         &profile,
                         &ArchiveRenderParams {
@@ -3456,22 +3794,29 @@ pub fn execute_folder_renames_with_backup(
             // means either every row was rewritten or the folder was empty —
             // both are safe to commit; a leftover row is not.
             let src_prefix = format!("{}/", src_s.trim_end_matches('/'));
-            let src_logical_prefix = format!("{}/", src_logical.trim_end_matches('/'));
-            let leftovers: i64 = tx.query_row(
+            let src_upper = prefix_upper_bound(&src_prefix);
+            let mut leftover_stmt = tx.prepare_cached(
                 "SELECT COUNT(*) FROM items
-                 WHERE artist_id=?1 AND (
-                   file_path=?2 OR instr(file_path, ?3)=1 OR
-                   file_path=?4 OR instr(file_path, ?5)=1
-                 )",
-                params![
-                    artist_id,
-                    &src_s,
-                    &src_prefix,
-                    &src_logical,
-                    &src_logical_prefix
-                ],
-                |row| row.get(0),
+                 WHERE artist_id=?1 AND (file_path=?2 OR (file_path >= ?3 AND file_path < ?4))",
             )?;
+            let mut leftovers: i64 = leftover_stmt
+                .query_row(params![artist_id, &src_s, &src_prefix, &src_upper], |row| {
+                    row.get(0)
+                })?;
+            if leftovers == 0 && src_logical != src_s {
+                let src_logical_prefix = format!("{}/", src_logical.trim_end_matches('/'));
+                let src_logical_upper = prefix_upper_bound(&src_logical_prefix);
+                leftovers = leftover_stmt.query_row(
+                    params![
+                        artist_id,
+                        &src_logical,
+                        &src_logical_prefix,
+                        &src_logical_upper
+                    ],
+                    |row| row.get(0),
+                )?;
+            }
+            drop(leftover_stmt);
             if leftovers > 0 {
                 bail!("path rewrite matched no items for a non-empty plan");
             }
@@ -3582,9 +3927,14 @@ pub fn execute_folder_renames_with_backup(
         ));
         intent_guard.finish(crate::pawchive_groups::GROUP_MOVE_INTENT_APPLIED, "");
         remove_empty_parents(Some(src), &artist_root);
-        // The executed plan rewrote item paths; rebuild the grouping before
-        // the next plan's recheck.
-        item_dates_cache = None;
+        // Incrementally relocate the executed folder inside the artist caches
+        // instead of rescanning every item of the artist after each plan.
+        if let Some(cache) = item_dates_cache.as_mut() {
+            cache.relocate_folder(&source_raw, &target);
+        }
+        if let Some(cache) = folder_tags_cache.as_mut() {
+            cache.relocate_folder(&source_raw, &target);
+        }
     }
     Ok(json!({
         "ok": true,
@@ -3669,21 +4019,30 @@ pub fn undo_folder_rename_plan(
     // Precheck: the executed plan must still own items under the executed
     // target prefix. Reverting with zero matching rows would move the folder
     // on disk while no database row follows it back.
-    let expected_items: i64 = conn.query_row(
+    let target_prefix = format!("{}/", target_db.trim_end_matches('/'));
+    let target_upper = prefix_upper_bound(&target_prefix);
+    let mut expected_stmt = conn.prepare_cached(
         "SELECT COUNT(*) FROM items
-         WHERE artist_id=? AND (
-           file_path=? OR instr(file_path, ?)=1 OR
-           file_path=? OR instr(file_path, ?)=1
-         )",
-        params![
-            artist_id,
-            &target_db,
-            format!("{target_db}/"),
-            &target_logical,
-            format!("{target_logical}/"),
-        ],
+         WHERE artist_id=?1 AND (file_path=?2 OR (file_path >= ?3 AND file_path < ?4))",
+    )?;
+    let mut expected_items: i64 = expected_stmt.query_row(
+        params![artist_id, &target_db, &target_prefix, &target_upper],
         |row| row.get(0),
     )?;
+    if expected_items == 0 && target_logical != target_db {
+        let target_logical_prefix = format!("{}/", target_logical.trim_end_matches('/'));
+        let target_logical_upper = prefix_upper_bound(&target_logical_prefix);
+        expected_items = expected_stmt.query_row(
+            params![
+                artist_id,
+                &target_logical,
+                &target_logical_prefix,
+                &target_logical_upper
+            ],
+            |row| row.get(0),
+        )?;
+    }
+    drop(expected_stmt);
     if expected_items == 0 {
         bail!("no_items_under_target");
     }
@@ -3822,10 +4181,14 @@ pub fn auto_name_artist_draft_plans(
     roots: &MediaRoots,
     artists: &[i64],
 ) -> Result<usize> {
+    if artists.is_empty() {
+        return Ok(0);
+    }
+    ensure_folder_schema(conn)?;
     let mut recomputed = 0usize;
     for artist_id in artists {
-        auto_discover_artist_folder_plans(conn, *artist_id)?;
-        recomputed += recompute_artist_plan_targets(conn, Some(roots), *artist_id)?;
+        auto_discover_artist_folder_plans_inner(conn, *artist_id, false)?;
+        recomputed += recompute_artist_plan_targets_inner(conn, Some(roots), *artist_id, false)?;
     }
     Ok(recomputed)
 }
@@ -3937,16 +4300,17 @@ fn run_folder_rename_all(
            )",
         params![now(), confirmation_source, now()],
     )?;
+    let confirmed_artist_ids: HashSet<i64> = conn
+        .prepare_cached(
+            "SELECT DISTINCT artist_id FROM folder_rename_plans
+             WHERE status='confirmed'
+               AND (target_folder != '' OR (plan_kind='split_by_tag' AND split_actions != '[]'))",
+        )?
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
     let mut executable = Vec::new();
     for artist_id in artists {
-        let plans: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM folder_rename_plans
-             WHERE artist_id=? AND status='confirmed'
-               AND (target_folder != '' OR (plan_kind='split_by_tag' AND split_actions != '[]'))",
-            params![artist_id],
-            |row| row.get(0),
-        )?;
-        if plans == 0 {
+        if !confirmed_artist_ids.contains(&artist_id) {
             skipped_count += 1;
             continue;
         }
@@ -4243,4 +4607,3 @@ pub fn recheck_plan(conn: &Connection, roots: &MediaRoots, plan_id: i64) -> Resu
         "rechecked": true
     }))
 }
-

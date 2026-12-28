@@ -29,8 +29,50 @@ export function buttonIcon(name) {
 export function escHtml(s) {
   if (s === null || s === undefined || s === '') return '';
   const text = typeof s === 'string' ? s : String(s);
-  if (!/[&<>"]/.test(text)) return text;
-  return text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  if (!/[&<>"']/.test(text)) return text;
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+class RawHtml {
+  constructor(value) {
+    this.value = String(value ?? '');
+  }
+  toString() {
+    return this.value;
+  }
+}
+
+export function rawHtml(value) {
+  return value instanceof RawHtml ? value : new RawHtml(value);
+}
+
+function appendHtmlValue(parts, value) {
+  if (value === null || value === undefined || value === false || value === true) return;
+  if (value instanceof RawHtml) {
+    parts.push(value.value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      appendHtmlValue(parts, value[i]);
+    }
+    return;
+  }
+  parts.push(escHtml(value));
+}
+
+export function html(strings, ...values) {
+  const parts = [];
+  for (let i = 0; i < strings.length; i += 1) {
+    parts.push(strings[i]);
+    if (i < values.length) appendHtmlValue(parts, values[i]);
+  }
+  return new RawHtml(parts.join(''));
 }
 
 export const mergeTagsByNameCollator = new Intl.Collator(undefined, {numeric: true, sensitivity: 'base'});
@@ -152,9 +194,9 @@ export function searchableTextMatches(query, ...values) {
   return preparedSearchMatches(prepared, ...values);
 }
 
-export function setHtmlIfChanged(el, html) {
+export function setHtmlIfChanged(el, htmlVal) {
   if (!el) return false;
-  const next = String(html ?? '');
+  const next = String(htmlVal ?? '');
   const hasChildren = el.childNodes ? el.childNodes.length > 0 : (el.innerHTML !== '');
   if (el.__lastRenderedHtml === next && (next === '' ? !hasChildren : hasChildren)) {
     return false;

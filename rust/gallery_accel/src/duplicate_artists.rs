@@ -5,9 +5,10 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::db::{query_vec_cached, sql_placeholders};
+use crate::fs_util::display_path;
 use crate::media_roots::MediaRoots;
 use crate::natural_sort::natural_compare;
-use crate::path_display::display_path;
 
 #[derive(Clone, Debug)]
 struct DuplicateArtistSourceRow {
@@ -45,23 +46,19 @@ fn list_duplicate_artists(
     conn: &Connection,
     roots: &MediaRoots,
 ) -> Result<Vec<DuplicateArtistGroup>> {
-    let mut stmt = conn.prepare_cached(
-        "
-        SELECT id, name, path
-        FROM artists
-        WHERE missing = 0
-        ",
-    )?;
-    let rows = stmt
-        .query_map([], |row| {
+    let rows = query_vec_cached(
+        conn,
+        "SELECT id, name, path FROM artists WHERE missing = 0",
+        [],
+        |row| {
             Ok(DuplicateArtistSourceRow {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 path: row.get(2)?,
                 item_count: 0,
             })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        },
+    )?;
     let mut by_name: HashMap<String, Vec<DuplicateArtistSourceRow>> = HashMap::new();
     for row in rows {
         let name = row.name.trim();
@@ -86,9 +83,7 @@ fn list_duplicate_artists(
 
     let mut counts: HashMap<i64, i64> = HashMap::with_capacity(dup_artist_ids.len());
     for chunk in dup_artist_ids.chunks(500) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
-            .collect::<Vec<_>>()
-            .join(",");
+        let placeholders = sql_placeholders(chunk.len());
         let sql = format!(
             "
             SELECT artist_id, COUNT(id)

@@ -107,7 +107,7 @@ fn run_housekeeping_batch_inner(
                 .context("backup before expired missing-item deletion failed; batch skipped")?,
         );
     }
-    let tx = conn.unchecked_transaction()?;
+    let tx = crate::db::begin_immediate_tx(conn)?;
     // The delete is gated on `anything_expired` (the exact same flag as the
     // backup): a row that becomes eligible between the probe and `DELETE` is
     // never deleted without the safety housekeeping snapshot this function

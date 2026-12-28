@@ -1,2 +1,16 @@
 #!/bin/sh
+set -u
+
+CALLBACK_MODE="config"
+LOG_FILE="${TRIM_TEMP_LOGFILE:-/tmp/gallery-config-callback.log}"
+APP_USER="${TRIM_USERNAME:-gallery}"
+APP_NAME="${TRIM_APPNAME:-gallery}"
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# shellcheck source=fnpack/cmd/_common.sh
+. "$SCRIPT_DIR/_common.sh"
+
+if ! write_wizard_runtime_env; then
+    exit 1
+fi
 exit 0

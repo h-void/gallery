@@ -17,6 +17,60 @@
 // and static controls bind their own DOM listeners (see events.js), so the
 // change-notification plumbing carried no consumer.
 
+// Safe localStorage wrapper shared across views (replaces scattered try/catch blocks).
+// Even evaluating `typeof localStorage` triggers the browser's global getter and
+// throws SecurityError when storage access is blocked, so keep detection inside try/catch.
+function safeLocalStorage() {
+  try {
+    return typeof localStorage === 'undefined' ? null : localStorage;
+  } catch (_) {
+    return null;
+  }
+}
+
+export const storage = {
+  get(key, fallback = null) {
+    try {
+      const ls = safeLocalStorage();
+      if (!ls) return fallback;
+      const val = ls.getItem(key);
+      return val === null ? fallback : val;
+    } catch (_) {
+      return fallback;
+    }
+  },
+  set(key, value) {
+    try {
+      const ls = safeLocalStorage();
+      if (!ls) return false;
+      if (value === null || value === undefined) ls.removeItem(key);
+      else ls.setItem(key, String(value));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  },
+  remove(key) {
+    return storage.set(key, null);
+  },
+  getJson(key, fallback = null) {
+    const raw = storage.get(key, null);
+    if (!raw) return fallback;
+    try {
+      return JSON.parse(raw);
+    } catch (_) {
+      return fallback;
+    }
+  },
+  setJson(key, value) {
+    try {
+      return storage.set(key, JSON.stringify(value));
+    } catch (_) {
+      return false;
+    }
+  },
+};
+
 const FIELDS = Symbol('fields');
 
 function createStore(initial) {
@@ -77,6 +131,7 @@ const browse = createStore({
   artists: [],
   artistsLoaded: false,
   artistsLoadError: false,
+  bootInitializing: null,
   currentArtist: null,
   stats: null,
   mode: 'browse',
@@ -87,6 +142,7 @@ const browse = createStore({
   activeRole: null,
   activeMedia: null,
   globalTagName: '',
+  selectedTags: [],
   activeFolder: null,
   activeTriage: 'all',
   search: '',
@@ -126,6 +182,21 @@ const browse = createStore({
   sidebarWidth: 260,
   sidebarTagRatio: 46,
   sidebarCollapsed: {filters: false, tags: false, folders: false, duplicates: true},
+  sidebarRailCollapsed: false,
+  excludeTags: [],
+  tagsMode: 'and',
+  minWidth: null,
+  maxWidth: null,
+  minHeight: null,
+  maxHeight: null,
+  aspect: '',
+  minStars: 0,
+  poolId: null,
+  poolName: '',
+  randomSeed: '',
+  sfwEnabled: false,
+  sfwUnavailable: false,
+  sfwSettings: null,
 });
 
 const selection = createStore({
@@ -187,6 +258,9 @@ const selection = createStore({
   lightboxLastTapY: 0,
   lightboxWheelLastAt: 0,
   lightboxLoadToken: 0,
+  lightboxMetadataOpen: false,
+  lightboxMetadataItemId: null,
+  lightboxStackId: null,
 });
 
 const maintenance = createStore({
@@ -207,13 +281,9 @@ const maintenance = createStore({
   recycleBin: null,
   recycleSelectedIds: new Set(),
   lastRecycleSelectedId: null,
-  recycleViewMode: (function() {
-    try {
-      const saved = localStorage.getItem('gallery_recycle_view_mode');
-      return (saved === 'grid' || saved === 'table') ? saved : 'grid';
-    } catch (_) {
-      return 'grid';
-    }
+  recycleViewMode: (() => {
+    const saved = storage.get('gallery_recycle_view_mode', 'grid');
+    return (saved === 'grid' || saved === 'table') ? saved : 'grid';
   })(),
   recycleStrategy: 'system',
   recycleSystemSupported: true,
@@ -358,6 +428,30 @@ const maintenance = createStore({
   // once the user asks for one.
   downloadPostFiles: {},
   _filterFocusReturn: null,
+  activityTasks: [],
+  activityClientTasks: {},
+  activityActiveCount: 0,
+  activityPaused: false,
+  activityDrawerOpen: false,
+  activitySseConnected: false,
+  activityEndpointUnavailable: false,
+  phashStatus: null,
+  stacksList: [],
+  stacksLoading: false,
+  stacksUnavailable: false,
+  ccipEmbeddingsStatus: null,
+  clusterCooldowns: null,
+  wd14Status: null,
+  mcpSettings: null,
+  mcpApprovals: [],
+  mcpApprovalsFilter: 'pending',
+  mcpUnavailable: false,
+  notificationSettings: null,
+  notificationSettingsDirty: false,
+  notificationUnavailable: false,
+  workerSchedule: null,
+  workerScheduleDirty: false,
+  workerScheduleUnavailable: false,
 });
 
 const DOMAINS = {browse, selection, maintenance};
@@ -427,6 +521,49 @@ export function isCurrentRequestSeq(name, seq) {
   return Number(store.get(name) || 0) === Number(seq);
 }
 
+// Unified AbortController + monotonic sequence guard for latest-wins async loads.
+export function createLatestRequest(seqName = null) {
+  let controller = null;
+  let localSeq = 0;
+
+  function abort() {
+    if (controller) {
+      try { controller.abort(); } catch (_) {}
+      controller = null;
+    }
+  }
+
+  function next() {
+    abort();
+    const seq = seqName ? nextRequestSeq(seqName) : (localSeq += 1);
+    controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const ctrl = controller;
+    return {
+      seq,
+      signal: ctrl ? ctrl.signal : undefined,
+      controller: ctrl,
+      isCurrent: () => (seqName ? isCurrentRequestSeq(seqName, seq) : localSeq === seq),
+      release: () => {
+        if (controller === ctrl) controller = null;
+      },
+    };
+  }
+
+  function cancel() {
+    abort();
+    if (seqName) nextRequestSeq(seqName);
+    else localSeq += 1;
+  }
+
+  return {
+    next,
+    abort,
+    cancel,
+    isCurrent: seq => (seqName ? isCurrentRequestSeq(seqName, seq) : localSeq === seq),
+    get signal() { return controller ? controller.signal : undefined; },
+  };
+}
+
 export function isTerminalScanState(s) {
   return Boolean(
     s && (
@@ -491,4 +628,183 @@ export function setActionBusy(name, id = '', busy = true) {
   // The Set reference rarely changes; rebroadcast for any subscribers that
   // capture it directly rather than reading through get().
   selection.set('actionBusy', set);
+}
+
+// ---- Unified Activity Task aggregation & client task reporting ----
+// Pure helpers live here so main.js, editbar.js, and the lazy activity_drawer
+// share one deduplication contract without pulling the drawer into boot JS.
+
+const ACTIVE_TASK_STATUSES = new Set([
+  'running', 'active', 'scanning', 'processing', 'extracting', 'compressing', 'queued', 'pending',
+]);
+const activityUpdateListeners = new Set();
+
+export function onActivityStateChange(fn) {
+  if (typeof fn !== 'function') return () => {};
+  activityUpdateListeners.add(fn);
+  return () => { activityUpdateListeners.delete(fn); };
+}
+
+export function notifyActivityStateChange() {
+  for (const fn of Array.from(activityUpdateListeners)) {
+    try { fn(); } catch (_) {}
+  }
+}
+
+export function isActivityTaskActive(task) {
+  const status = String(task?.status || '').trim().toLowerCase();
+  return ACTIVE_TASK_STATUSES.has(status);
+}
+
+export function normalizeActivityTask(raw, fallbackSource = 'server') {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || '').trim();
+  if (!id) return null;
+  const kind = String(raw.kind || 'task').trim();
+  const status = String(raw.status || 'idle').trim().toLowerCase();
+  const currentNum = raw.current != null && Number.isFinite(Number(raw.current)) ? Math.max(0, Number(raw.current)) : null;
+  const totalNum = raw.total != null && Number.isFinite(Number(raw.total)) ? Math.max(0, Number(raw.total)) : null;
+  let progress = raw.progress != null && Number.isFinite(Number(raw.progress)) ? Number(raw.progress) : null;
+  if (progress === null && currentNum !== null && totalNum !== null && totalNum > 0) {
+    progress = (currentNum / totalNum) * 100;
+  }
+  if (progress !== null) {
+    if (progress > 0 && progress <= 1 && (totalNum == null || totalNum > 1) && raw.progress != null && Number(raw.progress) <= 1 && !Number.isInteger(Number(raw.progress))) {
+      progress *= 100;
+    }
+    progress = Math.max(0, Math.min(100, Math.round(progress)));
+  }
+  const updatedRaw = raw.updated_at;
+  let updatedAt = 0;
+  if (typeof updatedRaw === 'number' && Number.isFinite(updatedRaw)) {
+    updatedAt = updatedRaw;
+  } else if (typeof updatedRaw === 'string' && updatedRaw.trim()) {
+    const parsed = Date.parse(updatedRaw);
+    updatedAt = Number.isFinite(parsed) ? parsed : 0;
+  }
+  return {
+    id,
+    kind,
+    title: String(raw.title || kind || id),
+    status,
+    progress,
+    current: currentNum,
+    total: totalNum,
+    detail: raw.detail != null ? String(raw.detail) : '',
+    updated_at: updatedAt,
+    tab: raw.tab ? String(raw.tab).trim() : '',
+    source: raw.source === 'client' || fallbackSource === 'client' ? 'client' : 'server',
+  };
+}
+
+export function mergeActivityTasks(serverTasks = [], clientTasks = {}) {
+  const byId = new Map();
+  const listServer = Array.isArray(serverTasks) ? serverTasks : [];
+  for (let i = 0; i < listServer.length; i += 1) {
+    const norm = normalizeActivityTask(listServer[i], 'server');
+    if (!norm) continue;
+    byId.set(norm.id, norm);
+  }
+  const clientEntries = clientTasks instanceof Map
+    ? Array.from(clientTasks.values())
+    : (clientTasks && typeof clientTasks === 'object' ? Object.values(clientTasks) : []);
+  for (let i = 0; i < clientEntries.length; i += 1) {
+    const norm = normalizeActivityTask(clientEntries[i], 'client');
+    if (!norm) continue;
+    // Deduplicate against an existing server task sharing the same id or the
+    // canonical 'scan' kind so WS scan telemetry and /api/tasks/summary never
+    // show duplicate rows for the same scan.
+    let existingKey = byId.has(norm.id) ? norm.id : null;
+    if (!existingKey && norm.kind === 'scan') {
+      for (const [k, existing] of byId.entries()) {
+        if (existing.kind === 'scan') {
+          existingKey = k;
+          break;
+        }
+      }
+    }
+    if (existingKey) {
+      const prev = byId.get(existingKey);
+      const clientIsFresher = (norm.updated_at || 0) >= (prev.updated_at || 0)
+        || (isActivityTaskActive(norm) && !isActivityTaskActive(prev));
+      const merged = clientIsFresher
+        ? {
+          ...prev,
+          ...norm,
+          id: prev.id,
+          tab: norm.tab || prev.tab,
+          detail: norm.detail || prev.detail,
+        }
+        : {
+          ...norm,
+          ...prev,
+          detail: prev.detail || norm.detail,
+          tab: prev.tab || norm.tab,
+        };
+      byId.set(existingKey, merged);
+    } else {
+      byId.set(norm.id, norm);
+    }
+  }
+  const tasks = Array.from(byId.values()).sort((a, b) => {
+    const aActive = isActivityTaskActive(a) ? 1 : 0;
+    const bActive = isActivityTaskActive(b) ? 1 : 0;
+    if (aActive !== bActive) return bActive - aActive;
+    if ((b.updated_at || 0) !== (a.updated_at || 0)) return (b.updated_at || 0) - (a.updated_at || 0);
+    return a.id.localeCompare(b.id);
+  });
+  let activeCount = 0;
+  for (let i = 0; i < tasks.length; i += 1) {
+    if (isActivityTaskActive(tasks[i])) activeCount += 1;
+  }
+  return { tasks, activeCount };
+}
+
+function syncActivityState(reportedActive = 0) {
+  const merged = mergeActivityTasks(maintenance.get('activityTasks'), maintenance.get('activityClientTasks'));
+  maintenance.set('activityActiveCount', Math.max(merged.activeCount, reportedActive));
+  notifyActivityStateChange();
+}
+
+export function reportClientTask(id, patch = null) {
+  const key = String(id || '').trim();
+  if (!key) return null;
+  const currentMap = {...(maintenance.get('activityClientTasks') || {})};
+  if (patch === null || patch?.remove === true) {
+    delete currentMap[key];
+    maintenance.set('activityClientTasks', currentMap);
+    syncActivityState();
+    return null;
+  }
+  const next = normalizeActivityTask({
+    ...(currentMap[key] || {}),
+    ...patch,
+    id: key,
+    updated_at: patch.updated_at ?? Date.now(),
+  }, 'client');
+  if (!next) return null;
+  currentMap[key] = next;
+  maintenance.set('activityClientTasks', currentMap);
+  syncActivityState();
+  return next;
+}
+
+export function applyServerTaskSummary(summary) {
+  if (!summary || typeof summary !== 'object') return;
+  if (Array.isArray(summary.tasks)) {
+    maintenance.set('activityTasks', summary.tasks.map(task => normalizeActivityTask(task, 'server')).filter(Boolean));
+  }
+  if (typeof summary.paused === 'boolean') maintenance.set('activityPaused', summary.paused);
+  const reportedActive = summary.active_count != null && Number.isFinite(Number(summary.active_count))
+    ? Math.max(0, Number(summary.active_count))
+    : 0;
+  syncActivityState(reportedActive);
+}
+
+export function upsertServerTask(task) {
+  const norm = normalizeActivityTask(task, 'server');
+  if (!norm) return;
+  const prevList = Array.isArray(maintenance.get('activityTasks')) ? maintenance.get('activityTasks') : [];
+  maintenance.set('activityTasks', [...prevList.filter(row => row && row.id !== norm.id), norm]);
+  syncActivityState();
 }

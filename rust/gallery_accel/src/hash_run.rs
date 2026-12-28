@@ -1,20 +1,28 @@
 //! In-process hash batch (replaces residual `hash_worker.run_hash_batch`).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-use crate::content_hash::{hash_file, DEFAULT_HASH_BUFFER_SIZE};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+use crate::content_hash::{hash_file_with_buf, DEFAULT_HASH_BUFFER_SIZE};
+use crate::db::{env_parse, now_unix_secs, query_vec, query_vec_cached, table_exists};
 use crate::db_housekeeping::run_housekeeping_batch;
+use crate::fs_util::file_identity_i64;
 use crate::link_index::{is_link_source_file, reindex_scanned_items_links};
 use crate::media_roots::{authorized_media_path, MediaRoots};
 use crate::product_ui::auto_resolve_move_candidates_with_roots;
 use crate::scan_candidates_write::resolve_scan_candidate_response_with_roots;
+
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Rotation point for the historical-candidate resolution phase.
 ///
@@ -238,10 +246,8 @@ impl ErrorRetryLedger {
         self.lock().failures.remove(&(table, id));
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ErrorRetryState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn lock(&self) -> MutexGuard<'_, ErrorRetryState> {
+        lock_unpoison(&self.state)
     }
 }
 
@@ -255,12 +261,6 @@ fn backoff_for(failures: u32) -> Duration {
         .min(ERROR_BACKOFF_MAX)
 }
 
-/// The ledger for this connection's database, or `None` for an in-memory one.
-///
-/// The ledger is keyed by database file because backoff and rotation are
-/// per-library state. In-memory databases have no file and are only used by
-/// tests; giving them one shared ledger would let one test's backoff leak into
-/// another's, so they keep the plain lowest-id behaviour.
 fn error_retry_ledger(conn: &Connection) -> Option<&'static ErrorRetryLedger> {
     static LEDGERS: OnceLock<Mutex<HashMap<String, &'static ErrorRetryLedger>>> = OnceLock::new();
     let file: String = conn
@@ -269,10 +269,7 @@ fn error_retry_ledger(conn: &Connection) -> Option<&'static ErrorRetryLedger> {
     if file.is_empty() {
         return None;
     }
-    let ledgers = LEDGERS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut ledgers = ledgers
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut ledgers = lock_unpoison(LEDGERS.get_or_init(|| Mutex::new(HashMap::new())));
     Some(
         ledgers
             .entry(file)
@@ -369,16 +366,506 @@ fn select_error_rows(
     )
 }
 
+/// Per-worker read buffer cap (256 KiB). Bounded across persistent workers
+/// (<= 4 MiB at 16 workers), fitting comfortably in L2 cache while avoiding
+/// repeated large buffer allocations and page faults across batches.
+const PARALLEL_HASH_WORKER_BUF_BYTES: usize = DEFAULT_HASH_BUFFER_SIZE;
+const MAX_HASH_CONCURRENCY: usize = 32;
+pub const MAX_HASH_MBPS: u64 = 100_000;
+const HASH_MBPS_UNSET: u64 = u64::MAX;
+
+static RUNTIME_HASH_MAX_MBPS: AtomicU64 = AtomicU64::new(HASH_MBPS_UNSET);
+
+#[cfg(target_os = "linux")]
+const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+#[cfg(target_os = "linux")]
+const IOPRIO_CLASS_SHIFT: u32 = 13;
+#[cfg(target_os = "linux")]
+const IOPRIO_CLASS_IDLE: u32 = 3;
+
+/// Best-effort request to put the current thread into Linux `IOPRIO_CLASS_IDLE`
+/// so background hashing and scanning yield NAS disk I/O to interactive traffic.
+/// Silently ignored on non-Linux hosts or when blocked by container seccomp.
+pub fn set_thread_io_priority_idle() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let ioprio = (IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT) as libc::c_int;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_ioprio_set,
+                IOPRIO_WHO_PROCESS,
+                0 as libc::c_int,
+                ioprio,
+            )
+        };
+        rc == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// RAII guard that lowers the calling thread's I/O scheduling class to
+/// `IOPRIO_CLASS_IDLE` on Linux and restores the previous class on drop.
+/// Safe to use on Tokio's shared blocking thread pool.
+pub struct IoPriorityIdleGuard {
+    #[cfg(target_os = "linux")]
+    previous: Option<libc::c_int>,
+}
+
+impl IoPriorityIdleGuard {
+    pub fn enter() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let prev = unsafe {
+                libc::syscall(libc::SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0 as libc::c_int)
+            };
+            let applied = set_thread_io_priority_idle();
+            let previous = if applied && prev >= 0 {
+                Some(prev as libc::c_int)
+            } else {
+                None
+            };
+            Self { previous }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for IoPriorityIdleGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(prev) = self.previous {
+            unsafe {
+                let _ = libc::syscall(
+                    libc::SYS_ioprio_set,
+                    IOPRIO_WHO_PROCESS,
+                    0 as libc::c_int,
+                    prev,
+                );
+            }
+        }
+    }
+}
+
+/// Read default `hash_max_mbps` from `HASH_MAX_MBPS` (or `GALLERY_HASH_MAX_MBPS`).
+pub fn env_hash_max_mbps() -> u64 {
+    std::env::var("HASH_MAX_MBPS")
+        .ok()
+        .or_else(|| std::env::var("GALLERY_HASH_MAX_MBPS").ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|value| value.min(MAX_HASH_MBPS))
+        .unwrap_or(0)
+}
+
+/// Update the process-wide runtime hash I/O cap (in MiB/s; 0 = unlimited).
+pub fn set_runtime_hash_max_mbps(mbps: u64) {
+    RUNTIME_HASH_MAX_MBPS.store(mbps.min(MAX_HASH_MBPS), Ordering::Relaxed);
+}
+
+/// Current effective hash I/O cap (in MiB/s; 0 = unlimited).
+pub fn effective_hash_max_mbps() -> u64 {
+    let stored = RUNTIME_HASH_MAX_MBPS.load(Ordering::Relaxed);
+    if stored != HASH_MBPS_UNSET {
+        stored
+    } else {
+        env_hash_max_mbps()
+    }
+}
+
+struct TokenBucketInner {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+/// Thread-safe byte token bucket shared across parallel BLAKE3 hash workers.
+///
+/// Uses debt-based reservation so concurrent workers release the mutex before
+/// sleeping and total aggregate throughput stays bounded by `bytes_per_sec`.
+pub struct ByteTokenBucket {
+    bytes_per_sec: f64,
+    capacity: f64,
+    state: Mutex<TokenBucketInner>,
+}
+
+impl ByteTokenBucket {
+    pub fn from_mbps(max_mbps: u64) -> Option<Self> {
+        if max_mbps == 0 {
+            return None;
+        }
+        let bytes_per_sec = max_mbps.min(MAX_HASH_MBPS).saturating_mul(1024 * 1024);
+        Some(Self::new(bytes_per_sec))
+    }
+
+    pub fn new(bytes_per_sec: u64) -> Self {
+        Self::new_at(bytes_per_sec, Instant::now())
+    }
+
+    pub fn new_at(bytes_per_sec: u64, now: Instant) -> Self {
+        let rate = bytes_per_sec.max(1) as f64;
+        // Allow up to 250ms burst (clamped within [16 KiB, 4 MiB] and <= 1s rate).
+        let capacity = (rate * 0.25)
+            .clamp(16.0 * 1024.0, 4.0 * 1024.0 * 1024.0)
+            .min(rate);
+        Self {
+            bytes_per_sec: rate,
+            capacity,
+            state: Mutex::new(TokenBucketInner {
+                tokens: capacity,
+                last_refill: now,
+            }),
+        }
+    }
+
+    /// Reserve `bytes` at `now` and return how long the caller must wait to
+    /// stay within the configured byte rate.
+    pub fn reserve_delay_at(&self, bytes: usize, now: Instant) -> Duration {
+        if bytes == 0 {
+            return Duration::ZERO;
+        }
+        let mut inner = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let elapsed = now
+            .saturating_duration_since(inner.last_refill)
+            .as_secs_f64();
+        inner.tokens = (inner.tokens + elapsed * self.bytes_per_sec).min(self.capacity);
+        inner.last_refill = now;
+        inner.tokens -= bytes as f64;
+        if inner.tokens < 0.0 {
+            Duration::from_secs_f64((-inner.tokens) / self.bytes_per_sec)
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    /// Cap each read chunk so low throughput limits pace smoothly instead of
+    /// bursting a full 256 KiB read at once.
+    pub fn chunk_limit(&self, buf_len: usize) -> usize {
+        let slice = (self.bytes_per_sec / 8.0) as usize;
+        slice.clamp(16 * 1024, buf_len.max(1)).min(buf_len.max(1))
+    }
+
+    /// Consume `bytes` and sleep for any required pacing interval, exiting
+    /// promptly if `cancel` is signalled.
+    pub fn consume(&self, bytes: usize, cancel: Option<&AtomicBool>) {
+        let delay = self.reserve_delay_at(bytes, Instant::now());
+        if delay.is_zero() {
+            return;
+        }
+        let deadline = Instant::now() + delay;
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
+    }
+}
+
+/// Stream a file through BLAKE3, pacing reads through `throttle` when set.
+pub fn hash_file_with_buf_throttled(
+    path: &Path,
+    buf: &mut [u8],
+    throttle: Option<&ByteTokenBucket>,
+    cancel: Option<&AtomicBool>,
+) -> Result<String> {
+    let Some(bucket) = throttle else {
+        return hash_file_with_buf(path, buf);
+    };
+    assert!(!buf.is_empty(), "hash buffer must not be empty");
+    let read_len = bucket.chunk_limit(buf.len());
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("open file for hashing: {}", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            anyhow::bail!("hash batch cancelled");
+        }
+        let read = file
+            .read(&mut buf[..read_len])
+            .with_context(|| format!("read file for hashing: {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+        bucket.consume(read, cancel);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn hash_worker_concurrency() -> usize {
+    let default = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 24);
+    std::env::var("HASH_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+        .clamp(1, MAX_HASH_CONCURRENCY)
+}
+
+#[derive(Clone)]
+struct HashJobRow {
+    file_path: String,
+    file_size: i64,
+    file_mtime: f64,
+    st_dev: Option<i64>,
+    st_ino: Option<i64>,
+}
+
+struct HashJob {
+    rows: Vec<HashJobRow>,
+    roots: MediaRoots,
+    throttle: Option<Arc<ByteTokenBucket>>,
+    next_idx: AtomicUsize,
+    cancel: AtomicBool,
+    tx: Mutex<Option<mpsc::Sender<(usize, RowHashTaskResult)>>>,
+    done_lock: Mutex<usize>, // number of workers currently executing this job
+    done_cv: Condvar,
+}
+
+impl HashJob {
+    fn send(&self, item: (usize, RowHashTaskResult)) -> bool {
+        lock_unpoison(&self.tx)
+            .as_ref()
+            .is_some_and(|tx| tx.send(item).is_ok())
+    }
+
+    fn close_sender(&self) {
+        *lock_unpoison(&self.tx) = None;
+    }
+
+    fn worker_enter(&self) {
+        *lock_unpoison(&self.done_lock) += 1;
+    }
+
+    fn worker_leave(&self) {
+        let mut active = lock_unpoison(&self.done_lock);
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            self.done_cv.notify_all();
+        }
+    }
+
+    fn wait_all_workers_finished(&self) {
+        let mut active = lock_unpoison(&self.done_lock);
+        while *active > 0 {
+            active = self
+                .done_cv
+                .wait(active)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+struct PoolShared {
+    generation: u64,
+    active_job: Option<Arc<HashJob>>,
+    max_workers: usize,
+}
+
+/// Persistent bounded thread pool for parallel BLAKE3 hashing.
+///
+/// Reuses worker threads and per-worker 256 KiB read buffers across batches to
+/// eliminate per-tick OS thread creation and repeated zero-fill page faults,
+/// while strictly bounding memory and draining active workers before returning.
+struct HashWorkerPool {
+    submit_lock: Mutex<()>,
+    state: Arc<(Mutex<PoolShared>, Condvar)>,
+    worker_count: usize,
+}
+
+impl HashWorkerPool {
+    fn new(worker_count: usize) -> Self {
+        let state = Arc::new((
+            Mutex::new(PoolShared {
+                generation: 0,
+                active_job: None,
+                max_workers: 0,
+            }),
+            Condvar::new(),
+        ));
+        let mut spawned = 0usize;
+        for worker_id in 0..worker_count {
+            let shared = Arc::clone(&state);
+            let res = std::thread::Builder::new()
+                .name(format!("hash-worker-{worker_id}"))
+                .spawn(move || {
+                    let _ = set_thread_io_priority_idle();
+                    let mut buf = vec![0u8; PARALLEL_HASH_WORKER_BUF_BYTES];
+                    let mut last_gen = 0u64;
+                    loop {
+                        let job = {
+                            let (lock, cv) = &*shared;
+                            let mut guard =
+                                lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            loop {
+                                if guard.generation != last_gen {
+                                    last_gen = guard.generation;
+                                    if worker_id < guard.max_workers {
+                                        if let Some(job) = guard.active_job.as_ref() {
+                                            job.worker_enter();
+                                            break Arc::clone(job);
+                                        }
+                                    }
+                                }
+                                guard = cv
+                                    .wait(guard)
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            }
+                        };
+
+                        loop {
+                            if job.cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = job.next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= job.rows.len() {
+                                break;
+                            }
+                            let res = hash_single_job_row(
+                                &job.roots,
+                                &job.rows[idx],
+                                &mut buf,
+                                job.throttle.as_deref(),
+                                Some(&job.cancel),
+                            );
+                            if !job.send((idx, res)) {
+                                break;
+                            }
+                        }
+                        job.worker_leave();
+                    }
+                });
+            if res.is_ok() {
+                spawned += 1;
+            }
+        }
+        Self {
+            submit_lock: Mutex::new(()),
+            state,
+            worker_count: spawned,
+        }
+    }
+
+    fn execute<F>(
+        &self,
+        rows: &[QueuedHashRow],
+        roots: &MediaRoots,
+        max_workers: usize,
+        throttle: Option<Arc<ByteTokenBucket>>,
+        mut on_ready: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, RowHashTaskResult) -> Result<()>,
+    {
+        let _submit = self
+            .submit_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let job_rows: Vec<HashJobRow> = rows
+            .iter()
+            .map(|r| HashJobRow {
+                file_path: r.file_path.clone(),
+                file_size: r.file_size,
+                file_mtime: r.file_mtime,
+                st_dev: r.st_dev,
+                st_ino: r.st_ino,
+            })
+            .collect();
+        let total = job_rows.len();
+        let (tx, rx) = mpsc::channel::<(usize, RowHashTaskResult)>();
+        let job = Arc::new(HashJob {
+            rows: job_rows,
+            roots: roots.clone(),
+            throttle,
+            next_idx: AtomicUsize::new(0),
+            cancel: AtomicBool::new(false),
+            tx: Mutex::new(Some(tx)),
+            done_lock: Mutex::new(0),
+            done_cv: Condvar::new(),
+        });
+
+        let active_workers = max_workers.min(self.worker_count).min(total);
+        {
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.active_job = Some(Arc::clone(&job));
+            guard.max_workers = active_workers;
+            guard.generation = guard.generation.wrapping_add(1);
+            cv.notify_all();
+        }
+
+        let mut ready: BTreeMap<usize, RowHashTaskResult> = BTreeMap::new();
+        let mut next_commit = 0usize;
+        let mut consumer_err: Option<anyhow::Error> = None;
+
+        while next_commit < total {
+            let Ok((idx, res)) = rx.recv() else {
+                break;
+            };
+            ready.insert(idx, res);
+            while let Some(item_res) = ready.remove(&next_commit) {
+                if let Err(err) = on_ready(next_commit, item_res) {
+                    job.cancel.store(true, Ordering::Relaxed);
+                    consumer_err = Some(err);
+                    break;
+                }
+                next_commit += 1;
+            }
+            if consumer_err.is_some() {
+                break;
+            }
+        }
+
+        // Clear active_job BEFORE waiting so no idle worker can start late after we wait.
+        job.cancel.store(true, Ordering::Relaxed);
+        job.close_sender();
+        {
+            let (lock, _) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.active_job = None;
+            guard.max_workers = 0;
+        }
+        job.wait_all_workers_finished();
+
+        if let Some(err) = consumer_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+fn global_hash_pool() -> &'static HashWorkerPool {
+    static POOL: OnceLock<HashWorkerPool> = OnceLock::new();
+    POOL.get_or_init(|| HashWorkerPool::new(hash_worker_concurrency()))
+}
+
 /// Hash `path` given an already-collected `before` metadata snapshot so each
 /// file pays only two `stat` syscalls (`before` and `after`) instead of four.
-fn stable_file_hash_with_meta(
+fn stable_file_hash_with_meta_buf(
     path: &Path,
     before: &std::fs::Metadata,
+    buf: &mut [u8],
+    throttle: Option<&ByteTokenBucket>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Option<(String, std::fs::Metadata)>> {
     if !before.is_file() {
         return Ok(None);
     }
-    let digest = hash_file(path, DEFAULT_HASH_BUFFER_SIZE)?;
+    let digest = hash_file_with_buf_throttled(path, buf, throttle, cancel)?;
     let after = match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => metadata,
         _ => return Ok(None),
@@ -387,6 +874,151 @@ fn stable_file_hash_with_meta(
         return Ok(None);
     }
     Ok(Some((digest, after)))
+}
+
+enum RowHashOutcome {
+    Unauthorized,
+    HashedMatch {
+        path: PathBuf,
+        digest: String,
+        after: std::fs::Metadata,
+    },
+    HashedDrifted {
+        live_size: i64,
+        live_mtime: f64,
+        live_dev: Option<i64>,
+        live_ino: Option<i64>,
+    },
+    Missing,
+    Error,
+}
+
+struct RowHashTaskResult {
+    before_len: i64,
+    outcome: RowHashOutcome,
+}
+
+fn hash_single_job_row(
+    roots: &MediaRoots,
+    row: &HashJobRow,
+    buf: &mut [u8],
+    throttle: Option<&ByteTokenBucket>,
+    cancel: Option<&AtomicBool>,
+) -> RowHashTaskResult {
+    hash_single_fields(
+        roots,
+        &row.file_path,
+        row.file_size,
+        row.file_mtime,
+        row.st_dev,
+        row.st_ino,
+        buf,
+        throttle,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_single_fields(
+    roots: &MediaRoots,
+    file_path: &str,
+    file_size: i64,
+    file_mtime: f64,
+    st_dev: Option<i64>,
+    st_ino: Option<i64>,
+    buf: &mut [u8],
+    throttle: Option<&ByteTokenBucket>,
+    cancel: Option<&AtomicBool>,
+) -> RowHashTaskResult {
+    let Ok(path) = authorized_media_path(roots, file_path) else {
+        return RowHashTaskResult {
+            before_len: 0,
+            outcome: RowHashOutcome::Unauthorized,
+        };
+    };
+    let before_meta = std::fs::metadata(&path);
+    let source_missing = source_is_missing(&before_meta);
+    let before_len = before_meta
+        .as_ref()
+        .map(|meta| meta.len() as i64)
+        .unwrap_or(0);
+    let hash_outcome = match before_meta.as_ref() {
+        Ok(before) => stable_file_hash_with_meta_buf(&path, before, buf, throttle, cancel),
+        Err(_) => Ok(None),
+    };
+    let outcome = match hash_outcome {
+        Ok(Some((digest, after))) => {
+            let identity_matches = before_meta.as_ref().ok().is_some_and(|before| {
+                file_matches_snapshot(before, file_size, file_mtime, st_dev, st_ino)
+            });
+            if !identity_matches {
+                let (live_size, live_mtime, live_dev, live_ino) = live_snapshot(&after);
+                RowHashOutcome::HashedDrifted {
+                    live_size,
+                    live_mtime,
+                    live_dev,
+                    live_ino,
+                }
+            } else {
+                RowHashOutcome::HashedMatch {
+                    path,
+                    digest,
+                    after,
+                }
+            }
+        }
+        Ok(None) | Err(_) => {
+            if source_missing {
+                RowHashOutcome::Missing
+            } else {
+                RowHashOutcome::Error
+            }
+        }
+    };
+    RowHashTaskResult {
+        before_len,
+        outcome,
+    }
+}
+
+/// Execute filesystem metadata + BLAKE3 hashing across a persistent bounded worker
+/// pool while invoking `on_ready` on the calling thread in strictly ascending input
+/// index order.
+fn hash_rows_parallel_ordered<F>(
+    rows: &[QueuedHashRow],
+    roots: &MediaRoots,
+    throttle: Option<Arc<ByteTokenBucket>>,
+    mut on_ready: F,
+) -> Result<()>
+where
+    F: FnMut(usize, RowHashTaskResult) -> Result<()>,
+{
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let worker_count = hash_worker_concurrency().min(rows.len());
+    if worker_count > 1 {
+        let pool = global_hash_pool();
+        if pool.worker_count > 0 {
+            return pool.execute(rows, roots, worker_count, throttle, on_ready);
+        }
+    }
+    let mut buf = vec![0u8; DEFAULT_HASH_BUFFER_SIZE];
+    for (idx, row) in rows.iter().enumerate() {
+        let res = hash_single_fields(
+            roots,
+            &row.file_path,
+            row.file_size,
+            row.file_mtime,
+            row.st_dev,
+            row.st_ino,
+            &mut buf,
+            throttle.as_deref(),
+            None,
+        );
+        on_ready(idx, res)?;
+    }
+    Ok(())
 }
 
 /// True only when the source is genuinely absent.
@@ -452,6 +1084,7 @@ struct PendingItemHash {
     id: i64,
     digest: String,
     path: String,
+    abs_path: PathBuf,
     size: i64,
     mtime: f64,
     st_dev: Option<i64>,
@@ -520,9 +1153,9 @@ impl ItemHashBatch {
     ///
     /// The buffer is taken before the transaction starts, so a failure leaves
     /// nothing pending and nothing counted.
-    fn flush(&mut self, conn: &Connection) -> Result<usize> {
+    fn flush(&mut self, conn: &Connection) -> Result<(usize, Vec<(i64, PathBuf)>)> {
         if self.rows.is_empty() {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         let rows = std::mem::take(&mut self.rows);
         self.bytes = 0;
@@ -531,6 +1164,7 @@ impl ItemHashBatch {
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
             .map_err(|error| anyhow::anyhow!("begin hash result commit: {error}"))?;
         let mut applied = 0usize;
+        let mut applied_items = Vec::new();
         {
             // Prepare once per flush (rather than per row via `tx.execute`).
             // Uses `prepare` instead of `prepare_cached` across flushes so
@@ -552,35 +1186,46 @@ impl ItemHashBatch {
                 ])?;
                 if changed == 1 {
                     applied += 1;
+                    applied_items.push((row.id, row.abs_path.clone()));
                 }
             }
         }
         tx.commit()?;
-        Ok(applied)
+        Ok((applied, applied_items))
     }
 }
 
-pub fn run_hash_batch_with_roots(
-    conn: &Connection,
-    roots: &MediaRoots,
-    limit: i64,
-) -> Result<Value> {
-    run_hash_batch_with_budget(conn, roots, limit, HashCommitBudget::default())
+fn maybe_compute_item_phashes(conn: &Connection, hashed_items: &[(i64, PathBuf)]) {
+    if hashed_items.is_empty() || !table_exists(conn, "item_perceptual_hashes").unwrap_or(false) {
+        return;
+    }
+    for (item_id, abs_path) in hashed_items {
+        let Some(name) = abs_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if crate::media_type::media_type_for_file(name) != Some("image") {
+            continue;
+        }
+        if crate::perceptual_hash::item_has_perceptual_hash(conn, *item_id).unwrap_or(false) {
+            continue;
+        }
+        let _ = crate::perceptual_hash::compute_and_store_item_phash(conn, *item_id, abs_path);
+    }
 }
 
-/// Runs one hash tick with explicit flush thresholds.
-///
-/// Production callers use `run_hash_batch_with_roots`, which applies
-/// `HashCommitBudget::default()`. This entry point exists so the commit
-/// granularity can be driven directly by tests and by the section 4
-/// measurement; nothing else should need it.
-pub fn run_hash_batch_with_budget(
+/// Runs one hash tick with explicit commit thresholds and optional throughput
+/// ceiling in MiB/s (`None` uses the configured runtime/env limit; `Some(0)`
+/// runs unlimited).
+pub fn run_hash_batch_with_budget_and_mbps(
     conn: &Connection,
     roots: &MediaRoots,
     limit: i64,
     budget: HashCommitBudget,
+    max_mbps: Option<u64>,
 ) -> Result<Value> {
     let limit = limit.clamp(1, crate::MAX_PAGINATION_LIMIT);
+    let effective_mbps = max_mbps.unwrap_or_else(effective_hash_max_mbps);
+    let throttle = ByteTokenBucket::from_mbps(effective_mbps).map(Arc::new);
     let mut items_done = 0i64;
     let mut cand_done = 0i64;
     let mut resolved = 0i64;
@@ -622,75 +1267,51 @@ pub fn run_hash_batch_with_budget(
         )?);
     }
 
-    for row in cand_rows {
+    hash_rows_parallel_ordered(&cand_rows, roots, throttle.clone(), |idx, task_res| {
+        let row = &cand_rows[idx];
         let id = row.id;
-        let Ok(path) = authorized_media_path(roots, &row.file_path) else {
-            // Only write when the status actually changes. A candidate whose path
-            // stays unauthorized fails on every single tick; without the guard
-            // each retry rewrote the same value, appended a WAL frame and bumped
-            // the row's page for no state change at all.
-            conn.execute(
-                "UPDATE scan_candidates SET hash_status='error'
-                 WHERE id=? AND status IN ('pending','candidate')
-                   AND COALESCE(hash_status,'') <> 'error'",
-                params![id],
-            )?;
-            if let Some(ledger) = ledger {
-                ledger.note_failure("scan_candidates", id);
-            }
-            continue;
-        };
-        // Only a genuinely absent source means "gone". A permission or
-        // transient I/O error must keep the row retryable: the scan pipeline
-        // fails closed on an unreachable root, and the hash pipeline must not
-        // mass-mark rows missing while a mount is flapping.
-        let before_meta = std::fs::metadata(&path);
-        let source_missing = source_is_missing(&before_meta);
-        let hash_outcome = match before_meta.as_ref() {
-            Ok(before) => stable_file_hash_with_meta(&path, before),
-            Err(_) => Ok(None),
-        };
-        match hash_outcome {
-            Ok(Some((digest, after))) => {
-                let before = before_meta.as_ref().ok();
-                let identity_matches = before.is_some_and(|before| {
-                    file_matches_snapshot(
-                        before,
-                        row.file_size,
-                        row.file_mtime,
-                        row.st_dev,
-                        row.st_ino,
-                    )
-                });
-                if !identity_matches {
-                    // The stored snapshot no longer matches the live file: the file
-                    // changed after the scan that recorded the candidate. Refresh the
-                    // snapshot from the live metadata so the next batch can re-hash it,
-                    // instead of leaving the row as a stuck `pending` head that blocks
-                    // every later file until a full rescan happens. A genuinely absent
-                    // source is handled by the `Ok(None) | Err(_)` branch below; here
-                    // the file is present but its identity drifted.
-                    let (live_size, live_mtime, live_dev, live_ino) = live_snapshot(&after);
-                    conn.execute(
-                        "UPDATE scan_candidates
-                         SET file_size=?, file_mtime=?, st_dev=?, st_ino=?
-                         WHERE id=? AND status IN ('pending','candidate') AND file_path=?
-                           AND content_hash=? AND hash_status IN ('pending','error','')",
-                        params![
-                            live_size,
-                            live_mtime,
-                            live_dev,
-                            live_ino,
-                            id,
-                            row.file_path,
-                            row.content_hash
-                        ],
-                    )?;
-                    if let Some(ledger) = ledger {
-                        ledger.note_success("scan_candidates", id);
-                    }
-                    continue;
+        match task_res.outcome {
+            RowHashOutcome::Unauthorized | RowHashOutcome::Error => {
+                conn.execute(
+                    "UPDATE scan_candidates SET hash_status='error'
+                     WHERE id=? AND status IN ('pending','candidate')
+                       AND COALESCE(hash_status,'') <> 'error'",
+                    params![id],
+                )?;
+                if let Some(ledger) = ledger {
+                    ledger.note_failure("scan_candidates", id);
                 }
+            }
+            RowHashOutcome::HashedDrifted {
+                live_size,
+                live_mtime,
+                live_dev,
+                live_ino,
+            } => {
+                conn.execute(
+                    "UPDATE scan_candidates
+                     SET file_size=?, file_mtime=?, st_dev=?, st_ino=?
+                     WHERE id=? AND status IN ('pending','candidate') AND file_path=?
+                       AND content_hash=? AND hash_status IN ('pending','error','')",
+                    params![
+                        live_size,
+                        live_mtime,
+                        live_dev,
+                        live_ino,
+                        id,
+                        row.file_path,
+                        row.content_hash
+                    ],
+                )?;
+                if let Some(ledger) = ledger {
+                    ledger.note_success("scan_candidates", id);
+                }
+            }
+            RowHashOutcome::HashedMatch {
+                path,
+                digest,
+                after,
+            } => {
                 let changed = conn.execute(
                     "UPDATE scan_candidates SET content_hash=?, hash_status='done'
                      WHERE id=? AND status IN ('pending','candidate')
@@ -716,7 +1337,7 @@ pub fn run_hash_batch_with_budget(
                     if let Some(ledger) = ledger {
                         ledger.note_success("scan_candidates", id);
                     }
-                    continue;
+                    return Ok(());
                 }
                 cand_done += 1;
                 if let Some(ledger) = ledger {
@@ -743,42 +1364,22 @@ pub fn run_hash_batch_with_budget(
                     }
                 }
             }
-            Ok(None) | Err(_) => {
-                if source_missing {
-                    // Source file is gone: this is a stale scan-candidate
-                    // reference, not a transient hash failure. Drop it so it
-                    // stops being retried forever as 'error'.
-                    // The guard must match the queue's: only a *pending*
-                    // move candidate still needs the row. Excluding every
-                    // move-candidate reference stranded rows forever, because
-                    // nothing deletes move_candidates rows, so a resolved
-                    // reference never clears and the row kept the head slot of
-                    // every batch while inverting `remaining` on maintenance.
-                    conn.execute(
-                        "DELETE FROM scan_candidates
-                         WHERE id=?
-                           AND status IN ('pending','candidate')
-                           AND NOT EXISTS (
-                               SELECT 1 FROM move_candidates mc
-                               WHERE mc.scan_candidate_id = scan_candidates.id
-                                 AND mc.status = 'pending'
-                           )",
-                        params![id],
-                    )?;
-                } else {
-                    conn.execute(
-                        "UPDATE scan_candidates SET hash_status='error'
-                         WHERE id=? AND status IN ('pending','candidate')
-                           AND COALESCE(hash_status,'') <> 'error'",
-                        params![id],
-                    )?;
-                    if let Some(ledger) = ledger {
-                        ledger.note_failure("scan_candidates", id);
-                    }
-                }
+            RowHashOutcome::Missing => {
+                conn.execute(
+                    "DELETE FROM scan_candidates
+                     WHERE id=?
+                       AND status IN ('pending','candidate')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM move_candidates mc
+                           WHERE mc.scan_candidate_id = scan_candidates.id
+                             AND mc.status = 'pending'
+                       )",
+                    params![id],
+                )?;
             }
         }
-    }
+        Ok(())
+    })?;
 
     // Upgrade backlog: candidates that were hashed before the native resolver
     // existed still need the same safety pass. Keep the total candidate work
@@ -808,17 +1409,14 @@ pub fn run_hash_batch_with_budget(
               )
             ORDER BY sc.id LIMIT ?";
         let after_id = HISTORY_CURSOR.load(Ordering::Relaxed);
-        let mut ready_ids: Vec<i64> = conn
-            .prepare(history_sql)?
-            .query_map(params![after_id, history_limit], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let mut ready_ids =
+            query_vec(conn, history_sql, params![after_id, history_limit], |row| {
+                row.get::<_, i64>(0)
+            })?;
         if ready_ids.is_empty() && after_id != 0 {
-            // Reached the end: wrap around so a backlog added behind the cursor
-            // is still reached, and the rows skipped this pass get their turn.
-            ready_ids = conn
-                .prepare(history_sql)?
-                .query_map(params![0_i64, history_limit], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+            ready_ids = query_vec(conn, history_sql, params![0_i64, history_limit], |row| {
+                row.get::<_, i64>(0)
+            })?;
         }
         if let Some(last) = ready_ids.last() {
             HISTORY_CURSOR.store(*last, Ordering::Relaxed);
@@ -841,6 +1439,7 @@ pub fn run_hash_batch_with_budget(
     // transactions; see `ItemHashBatch`. Scan candidates keep their per-row
     // writes because their resolution step is not part of this change.
     let mut batch = ItemHashBatch::new();
+    let mut phash_candidates: Vec<(i64, PathBuf)> = Vec::new();
 
     let mut item_rows = select_queue_rows(
         conn,
@@ -860,128 +1459,102 @@ pub fn run_hash_batch_with_budget(
         )?);
     }
 
-    for row in item_rows {
+    hash_rows_parallel_ordered(&item_rows, roots, throttle, |idx, task_res| {
+        let row = &item_rows[idx];
         let id = row.id;
-        let Ok(path) = authorized_media_path(roots, &row.file_path) else {
-            conn.execute(
-                "UPDATE items SET hash_status='error'
-                 WHERE id=? AND missing=0 AND COALESCE(hash_status,'') <> 'error'",
-                params![id],
-            )?;
-            if let Some(ledger) = ledger {
-                ledger.note_failure("items", id);
-            }
-            continue;
-        };
-        let before_meta = std::fs::metadata(&path);
-        let source_missing = source_is_missing(&before_meta);
-        // The wait threshold is only consulted after a hash completes, so a
-        // single slow file would otherwise stretch a batch far past it. Commit
-        // what is already buffered before starting a large read.
-        if !batch.is_empty()
-            && before_meta
-                .as_ref()
-                .map(|meta| meta.len() as i64)
-                .unwrap_or(0)
-                >= budget.large_file_bytes
-        {
-            items_done += batch.flush(conn)? as i64;
+        // Preserve large-file flush semantics: buffered rows are committed before
+        // incorporating a large file's result into the next batch.
+        if !batch.is_empty() && task_res.before_len >= budget.large_file_bytes {
+            let (flushed, applied_items) = batch.flush(conn)?;
+            items_done += flushed as i64;
+            phash_candidates.extend(applied_items);
         }
-        let hash_outcome = match before_meta.as_ref() {
-            Ok(before) => stable_file_hash_with_meta(&path, before),
-            Err(_) => Ok(None),
-        };
-        match hash_outcome {
-            Ok(Some((digest, after))) => {
-                let before = before_meta.as_ref().ok();
-                let identity_matches = before.is_some_and(|before| {
-                    file_matches_snapshot(
-                        before,
-                        row.file_size,
-                        row.file_mtime,
-                        row.st_dev,
-                        row.st_ino,
-                    )
-                });
-                if !identity_matches {
-                    // Same drift handling as the scan-candidate loop: refresh the
-                    // stale snapshot in place so the row is not a perpetual `pending`
-                    // head blocking later files. A missing source is handled below.
-                    let (live_size, live_mtime, live_dev, live_ino) = live_snapshot(&after);
-                    conn.execute(
-                        "UPDATE items
-                         SET file_size=?, file_mtime=?, st_dev=?, st_ino=?
-                         WHERE id=? AND missing=0 AND file_path=?
-                           AND content_hash=? AND hash_status IN ('pending','error','')",
-                        params![
-                            live_size,
-                            live_mtime,
-                            live_dev,
-                            live_ino,
-                            id,
-                            row.file_path,
-                            row.content_hash
-                        ],
-                    )?;
-                    if let Some(ledger) = ledger {
-                        ledger.note_success("items", id);
-                    }
-                    continue;
+        match task_res.outcome {
+            RowHashOutcome::Unauthorized | RowHashOutcome::Error => {
+                conn.execute(
+                    "UPDATE items SET hash_status='error'
+                     WHERE id=? AND missing=0 AND COALESCE(hash_status,'') <> 'error'",
+                    params![id],
+                )?;
+                if let Some(ledger) = ledger {
+                    ledger.note_failure("items", id);
                 }
+            }
+            RowHashOutcome::HashedDrifted {
+                live_size,
+                live_mtime,
+                live_dev,
+                live_ino,
+            } => {
+                conn.execute(
+                    "UPDATE items
+                     SET file_size=?, file_mtime=?, st_dev=?, st_ino=?
+                     WHERE id=? AND missing=0 AND file_path=?
+                       AND content_hash=? AND hash_status IN ('pending','error','')",
+                    params![
+                        live_size,
+                        live_mtime,
+                        live_dev,
+                        live_ino,
+                        id,
+                        row.file_path,
+                        row.content_hash
+                    ],
+                )?;
+                if let Some(ledger) = ledger {
+                    ledger.note_success("items", id);
+                }
+            }
+            RowHashOutcome::HashedMatch { path, digest, .. } => {
                 let row_size = row.file_size;
                 batch.push(
                     PendingItemHash {
                         id,
                         digest,
-                        path: row.file_path,
+                        path: row.file_path.clone(),
+                        abs_path: path,
                         size: row_size,
                         mtime: row.file_mtime,
                         st_dev: row.st_dev,
                         st_ino: row.st_ino,
-                        previous_hash: row.content_hash,
-                        previous_status: row.hash_status,
+                        previous_hash: row.content_hash.clone(),
+                        previous_status: row.hash_status.clone(),
                     },
                     row_size,
                 );
                 if batch.budget_reached(&budget) {
-                    items_done += batch.flush(conn)? as i64;
+                    let (flushed, applied_items) = batch.flush(conn)?;
+                    items_done += flushed as i64;
+                    phash_candidates.extend(applied_items);
                 }
                 if let Some(ledger) = ledger {
                     ledger.note_success("items", id);
                 }
             }
-            Ok(None) | Err(_) => {
-                if source_missing {
-                    // File is gone: mark the item missing instead of looping on
-                    // 'error' forever. The scan/missing pipeline reconciles it.
-                    let changed = conn.execute(
-                        "UPDATE items SET missing=1, missing_at=strftime('%s','now')
-                         WHERE id=? AND missing=0",
-                        params![id],
-                    )?;
-                    if changed > 0 {
-                        crate::artists::invalidate_artists_cache();
-                    }
-                    if let Some(ledger) = ledger {
-                        ledger.note_success("items", id);
-                    }
-                } else {
-                    conn.execute(
-                        "UPDATE items SET hash_status='error'
-                         WHERE id=? AND missing=0 AND COALESCE(hash_status,'') <> 'error'",
-                        params![id],
-                    )?;
-                    if let Some(ledger) = ledger {
-                        ledger.note_failure("items", id);
-                    }
+            RowHashOutcome::Missing => {
+                let changed = conn.execute(
+                    "UPDATE items SET missing=1, missing_at=strftime('%s','now')
+                     WHERE id=? AND missing=0",
+                    params![id],
+                )?;
+                if changed > 0 {
+                    crate::artists::invalidate_artists_cache();
+                }
+                if let Some(ledger) = ledger {
+                    ledger.note_success("items", id);
                 }
             }
         }
-    }
+        Ok(())
+    })?;
 
     // Commit the tail of the buffer before anything downstream reads item hash
-    // state: move-candidate resolution and link reindexing both do.
-    items_done += batch.flush(conn)? as i64;
+    // state: move-candidate resolution, perceptual hashing, and link reindexing
+    // all depend on committed rows.
+    let (flushed, applied_items) = batch.flush(conn)?;
+    items_done += flushed as i64;
+    phash_candidates.extend(applied_items);
+    maybe_compute_item_phashes(conn, &phash_candidates);
 
     let move_candidates = auto_resolve_move_candidates_with_roots(conn, roots, limit)?;
     let moves_applied = move_candidates["applied"].as_i64().unwrap_or(0);
@@ -992,10 +1565,7 @@ pub fn run_hash_batch_with_budget(
             .unwrap_or_else(|error| json!({"ok": false, "error": error.to_string()}))
     };
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs_f64())
-        .unwrap_or(0.0);
+    let now = now_unix_secs();
     let housekeeping = run_housekeeping_batch(
         conn,
         now - 90.0 * 24.0 * 60.0 * 60.0,
@@ -1029,81 +1599,37 @@ pub fn run_hash_batch_with_budget(
 }
 
 fn file_metadata_matches(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
-    if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        return before.dev() == after.dev() && before.ino() == after.ino();
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    before.len() == after.len()
+        && before.modified().ok() == after.modified().ok()
+        && file_identity_i64(before) == file_identity_i64(after)
 }
 
-/// Extract a fresh identity (size, mtime, dev, ino) from live metadata so a row
-/// whose stored snapshot has drifted can be refreshed in place instead of being
-/// left as a stuck `pending` head that blocks every later file.
 fn live_snapshot(meta: &std::fs::Metadata) -> (i64, f64, Option<i64>, Option<i64>) {
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-        .map(|value| value.as_secs_f64())
-        .unwrap_or(0.0);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (
-            meta.len() as i64,
-            mtime,
-            Some(meta.dev() as i64),
-            Some(meta.ino() as i64),
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        (meta.len() as i64, mtime, None, None)
-    }
+    let mtime = crate::fs_util::metadata_mtime_secs(meta);
+    let (dev, ino) = file_identity_i64(meta)
+        .map(|(d, i)| (Some(d), Some(i)))
+        .unwrap_or((None, None));
+    (meta.len() as i64, mtime, dev, ino)
 }
 
-/// A hash belongs to the row snapshot only when the file still has the same
-/// observed metadata. Legacy rows with neither size nor mtime remain eligible
-/// for their first hash; every populated identity field is authoritative.
-///
-/// The mtime comparison uses only a floating-point/round-trip epsilon
-/// (`MTIME_REUSE_EPSILON`), never a 1-second or 1-millisecond grace window: a real sub-millisecond
-/// modification (e.g. an in-place equal-length rewrite bumping mtime by 0.5ms)
-/// must invalidate the cached hash rather than be reused.
 use crate::scan::MTIME_REUSE_EPSILON;
 
 fn file_matches_snapshot(
     metadata: &std::fs::Metadata,
     file_size: i64,
     file_mtime: f64,
-    _st_dev: Option<i64>,
-    _st_ino: Option<i64>,
+    st_dev: Option<i64>,
+    st_ino: Option<i64>,
 ) -> bool {
     if (file_size != 0 || file_mtime != 0.0)
         && (metadata.len() as i64 != file_size
-            || metadata
-                .modified()
-                .ok()
-                .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-                .is_none_or(|value| {
-                    (value.as_secs_f64() - file_mtime).abs() >= MTIME_REUSE_EPSILON
-                }))
+            || (crate::fs_util::metadata_mtime_secs(metadata) - file_mtime).abs()
+                >= MTIME_REUSE_EPSILON)
     {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if _st_dev.is_some_and(|value| value != metadata.dev() as i64)
-            || _st_ino.is_some_and(|value| value != metadata.ino() as i64)
-        {
+    if let Some((dev, ino)) = file_identity_i64(metadata) {
+        if st_dev.is_some_and(|v| v != dev) || st_ino.is_some_and(|v| v != ino) {
             return false;
         }
     }
@@ -1141,4 +1667,116 @@ fn record_resolution(
         }
     }
     Ok(true)
+}
+
+pub fn hash_status_response(conn: &Connection) -> Result<Value> {
+    let workers = env_parse("HASH_WORKERS", 1i64);
+    let interval_secs = std::env::var("HASH_INTERVAL")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0);
+    let interval = interval_secs.map(|seconds| seconds as f64).unwrap_or(0.0);
+    let batch_size = env_parse("HASH_BATCH_SIZE", crate::MAX_PAGINATION_LIMIT)
+        .clamp(1, crate::MAX_PAGINATION_LIMIT);
+    Ok(json!({
+        "blake3_available": true,
+        "workers": workers,
+        "blake3_threads": workers,
+        "interval": interval,
+        "batch_size": batch_size,
+        "resolve_batch_size": batch_size,
+        "worker": {
+            "running": interval_secs.is_some(),
+            "thread_alive": interval_secs.is_some(),
+            "note": "in-process hash batches via POST /api/hash/run",
+        },
+        "items": active_items_hash_status_counts(conn)?,
+        "scan_candidates": hash_status_counts(
+            conn,
+            "scan_candidates",
+            "status IN ('pending', 'candidate')
+             AND NOT EXISTS (
+                 SELECT 1 FROM move_candidates mc
+                 WHERE mc.scan_candidate_id = scan_candidates.id AND mc.status = 'pending'
+             )",
+            true,
+        )?,
+    }))
+}
+
+fn empty_hash_counts() -> HashMap<String, i64> {
+    HashMap::from([
+        ("pending".to_string(), 0i64),
+        ("processing".to_string(), 0i64),
+        ("done".to_string(), 0i64),
+        ("error".to_string(), 0i64),
+    ])
+}
+
+fn query_hash_group_counts(conn: &Connection, sql: &str) -> Result<Vec<(String, i64)>> {
+    query_vec_cached(conn, sql, [], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?
+                .unwrap_or_else(|| "pending".to_string()),
+            row.get::<_, i64>(1)?,
+        ))
+    })
+}
+
+fn finalize_hash_counts(
+    mut counts: HashMap<String, i64>,
+    total: i64,
+    done_unresolved: i64,
+) -> HashMap<String, i64> {
+    let remaining = counts.get("pending").unwrap_or(&0)
+        + counts.get("processing").unwrap_or(&0)
+        + counts.get("error").unwrap_or(&0)
+        + done_unresolved;
+    counts.insert("total".to_string(), total);
+    counts.insert("done_unresolved".to_string(), done_unresolved);
+    counts.insert("remaining".to_string(), remaining);
+    counts
+}
+
+fn active_items_hash_status_counts(conn: &Connection) -> Result<HashMap<String, i64>> {
+    let mut counts = empty_hash_counts();
+    let mut non_done_total = 0i64;
+    for (status, count) in query_hash_group_counts(
+        conn,
+        "SELECT hash_status, COUNT(*) AS count
+         FROM items
+         WHERE missing = 0
+           AND (hash_status = 'pending' OR hash_status = '' OR hash_status = 'error' OR hash_status = 'processing')
+         GROUP BY hash_status",
+    )? {
+        non_done_total += count;
+        *counts.entry(status).or_insert(0) += count;
+    }
+    let total: i64 = conn
+        .prepare_cached("SELECT COUNT(*) FROM items WHERE missing = 0")?
+        .query_row([], |row| row.get(0))?;
+    counts.insert("done".to_string(), (total - non_done_total).max(0));
+    Ok(finalize_hash_counts(counts, total, 0))
+}
+
+fn hash_status_counts(
+    conn: &Connection,
+    table: &str,
+    where_sql: &str,
+    include_done_unresolved: bool,
+) -> Result<HashMap<String, i64>> {
+    let mut counts = empty_hash_counts();
+    let sql = format!(
+        "SELECT hash_status, COUNT(*) AS count FROM {table} WHERE {where_sql} GROUP BY hash_status"
+    );
+    for (status, count) in query_hash_group_counts(conn, &sql)? {
+        counts.insert(status, count);
+    }
+    let total = counts.values().sum();
+    let done_unresolved = if include_done_unresolved {
+        *counts.get("done").unwrap_or(&0)
+    } else {
+        0
+    };
+    Ok(finalize_hash_counts(counts, total, done_unresolved))
 }

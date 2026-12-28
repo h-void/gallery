@@ -1,22 +1,23 @@
 //! Native library scan (replaces residual `app/scanner.py` for product runtime).
 
+use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use tempfile::tempfile_in;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
 use crate::content_hash::hash_file;
+use crate::db::{env_parse, now_unix_secs, query_opt, query_vec, table_exists, table_has_column};
 use crate::db_housekeeping::cleanup_scan_seen;
 use crate::folder_archive::validate_relative_folder;
-use crate::fs_util::safe_canonicalize;
+use crate::fs_util::{file_identity_i64, safe_canonicalize};
 use crate::media_roots::{normalize_slashes, path_under_authorized_roots, MediaRoots};
 use crate::media_type::{extract_date_value_from_folder, media_type_for_file};
 
@@ -48,11 +49,58 @@ const COLLECTION_WRAPPER_DIR_NAMES: &[&str] = &["合购", "涩图"];
 /// `1.0` tolerance wrongly kept stale hashes for sub-second modifications.
 pub(crate) const MTIME_REUSE_EPSILON: f64 = 1e-6;
 
+/// Lease scope for `ScanControl`. `GlobalExclusive` blocks all artist leases
+/// and other global leases. Distinct `Artist(id)` leases run concurrently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseScope {
+    GlobalExclusive,
+    Artist(i64),
+}
+
+struct LeaseState {
+    global_holder: Option<u64>,
+    artist_holders: HashMap<i64, u64>,
+    /// Monotonically increasing fencing token issued on every acquisition.
+    next_fencing_token: u64,
+    /// Highest fencing token ever issued for global exclusive scope.
+    last_global_fence: u64,
+    /// Highest fencing token ever issued per artist scope.
+    last_artist_fence: HashMap<i64, u64>,
+    /// True when legacy `set_running(true)` (without RAII guard) is active.
+    legacy_global_running: bool,
+}
+
+impl Default for LeaseState {
+    fn default() -> Self {
+        Self {
+            global_holder: None,
+            artist_holders: HashMap::new(),
+            next_fencing_token: 1,
+            last_global_fence: 0,
+            last_artist_fence: HashMap::new(),
+            legacy_global_running: false,
+        }
+    }
+}
+
+impl LeaseState {
+    fn is_any_running(&self) -> bool {
+        self.global_holder.is_some()
+            || !self.artist_holders.is_empty()
+            || self.legacy_global_running
+    }
+
+    fn alloc_token(&mut self) -> u64 {
+        let token = self.next_fencing_token;
+        self.next_fencing_token = self.next_fencing_token.saturating_add(1);
+        token
+    }
+}
+
 pub struct ScanControl {
     stop: AtomicBool,
     running: AtomicBool,
-    active_ticket: AtomicU64,
-    next_ticket: AtomicU64,
+    leases: Mutex<LeaseState>,
     /// Set when the process is leaving.
     ///
     /// `stop` is the operator asking one run to end; this is the process
@@ -74,6 +122,10 @@ impl ScanControl {
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
     }
+
+    fn lock_leases(&self) -> std::sync::MutexGuard<'_, LeaseState> {
+        self.leases.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl Default for ScanControl {
@@ -81,24 +133,38 @@ impl Default for ScanControl {
         Self {
             stop: AtomicBool::new(false),
             running: AtomicBool::new(false),
-            active_ticket: AtomicU64::new(0),
-            next_ticket: AtomicU64::new(1),
+            leases: Mutex::new(LeaseState::default()),
             shutting_down: AtomicBool::new(false),
         }
     }
 }
 
-/// RAII slot guard returned by `try_claim`. Ensures exactly one owner holds
-/// the scan slot. On drop, it only releases if the active ticket matches this guard,
+/// RAII slot guard returned by `try_claim` / `try_claim_artist`.
+/// Ensures scoped mutual exclusion and carries a strictly monotonic fencing token.
+/// On drop, it only releases if the holder token for its scope still matches,
 /// preventing an older task's drop from releasing a newer task's claim.
 pub struct ScanSlotGuard {
     control: Arc<ScanControl>,
-    ticket: u64,
+    scope: LeaseScope,
+    fencing_token: u64,
+}
+
+impl ScanSlotGuard {
+    /// Monotonically increasing fencing token issued when this lease was acquired.
+    pub fn fencing_token(&self) -> u64 {
+        self.fencing_token
+    }
+
+    /// Scope owned by this guard (`GlobalExclusive` or `Artist(id)`).
+    pub fn scope(&self) -> LeaseScope {
+        self.scope
+    }
 }
 
 impl Drop for ScanSlotGuard {
     fn drop(&mut self) {
-        self.control.release_ticket(self.ticket);
+        self.control
+            .release_scoped_token(self.scope, self.fencing_token);
     }
 }
 
@@ -116,114 +182,165 @@ impl ScanControl {
     }
 
     pub fn set_running(&self, running: bool) {
+        let mut st = self.lock_leases();
         if !running {
-            self.active_ticket.store(0, Ordering::SeqCst);
-            self.running.store(false, Ordering::SeqCst);
+            st.global_holder = None;
+            st.legacy_global_running = false;
         } else {
-            let ticket = self.next_ticket.fetch_add(1, Ordering::SeqCst);
-            self.active_ticket.store(ticket, Ordering::SeqCst);
-            self.running.store(true, Ordering::SeqCst);
+            let token = st.alloc_token();
+            st.global_holder = Some(token);
+            st.last_global_fence = token;
+            st.legacy_global_running = true;
         }
+        self.running.store(st.is_any_running(), Ordering::SeqCst);
     }
 
+    /// True if any lease (global exclusive or scoped artist) is currently held.
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
 
-    /// Claim the scan slot with an RAII guard that releases the slot on drop.
-    /// Ticket validation ensures an older guard's drop cannot clear a newer claim.
-    pub fn try_claim(self: &Arc<Self>) -> Option<ScanSlotGuard> {
+    /// True if a `GlobalExclusive` lease (or legacy `set_running(true)`) is held.
+    pub fn is_global_running(&self) -> bool {
+        let st = self.lock_leases();
+        st.global_holder.is_some() || st.legacy_global_running
+    }
+
+    /// True if a lease specifically covering `artist_id` is held.
+    pub fn is_artist_running(&self, artist_id: i64) -> bool {
+        let st = self.lock_leases();
+        st.global_holder.is_some()
+            || st.legacy_global_running
+            || st.artist_holders.contains_key(&artist_id)
+    }
+
+    /// Number of currently held scoped artist leases.
+    pub fn active_artist_count(&self) -> usize {
+        self.lock_leases().artist_holders.len()
+    }
+
+    /// Returns true if `token` is still the active, non-superseded fencing token for `scope`.
+    pub fn is_fence_current(&self, scope: LeaseScope, token: u64) -> bool {
+        if token == 0 {
+            return false;
+        }
+        let st = self.lock_leases();
+        match scope {
+            LeaseScope::GlobalExclusive => {
+                st.global_holder == Some(token) && token >= st.last_global_fence
+            }
+            LeaseScope::Artist(artist_id) => {
+                st.global_holder.is_none()
+                    && !st.legacy_global_running
+                    && st.artist_holders.get(&artist_id) == Some(&token)
+                    && token >= st.last_artist_fence.get(&artist_id).copied().unwrap_or(0)
+            }
+        }
+    }
+
+    /// Verify that a lease fencing token is still current before performing a fenced write.
+    pub fn validate_write_fence(&self, scope: LeaseScope, token: u64) -> Result<()> {
+        if self.is_fence_current(scope, token) {
+            Ok(())
+        } else {
+            bail!("stale fencing token {token} for lease scope {scope:?}")
+        }
+    }
+
+    fn claim_global_token(&self) -> Option<u64> {
         if self.is_shutting_down() {
             return None;
         }
-        let ticket = self.next_ticket.fetch_add(1, Ordering::SeqCst);
-        match self
-            .running
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        {
-            Ok(_) => {
-                self.stop.store(false, Ordering::SeqCst);
-                self.active_ticket.store(ticket, Ordering::SeqCst);
-                Some(ScanSlotGuard {
-                    control: Arc::clone(self),
-                    ticket,
-                })
-            }
-            Err(_) => None,
+        let mut st = self.lock_leases();
+        if st.global_holder.is_some() || st.legacy_global_running || !st.artist_holders.is_empty() {
+            return None;
         }
+        let token = st.alloc_token();
+        st.global_holder = Some(token);
+        st.last_global_fence = token;
+        self.stop.store(false, Ordering::SeqCst);
+        self.running.store(true, Ordering::SeqCst);
+        Some(token)
+    }
+
+    fn claim_artist_token(&self, artist_id: i64) -> Option<u64> {
+        if self.is_shutting_down() || artist_id <= 0 {
+            return None;
+        }
+        let mut st = self.lock_leases();
+        if st.global_holder.is_some()
+            || st.legacy_global_running
+            || st.artist_holders.contains_key(&artist_id)
+        {
+            return None;
+        }
+        let token = st.alloc_token();
+        st.artist_holders.insert(artist_id, token);
+        st.last_artist_fence.insert(artist_id, token);
+        self.running.store(true, Ordering::SeqCst);
+        Some(token)
+    }
+
+    /// Claim the global exclusive scan slot with an RAII guard.
+    /// Contends with any active `GlobalExclusive` or `Artist(id)` lease.
+    pub fn try_claim(self: &Arc<Self>) -> Option<ScanSlotGuard> {
+        let fencing_token = self.claim_global_token()?;
+        Some(ScanSlotGuard {
+            control: Arc::clone(self),
+            scope: LeaseScope::GlobalExclusive,
+            fencing_token,
+        })
+    }
+
+    /// Claim a scoped lease for a single artist.
+    /// Allows concurrent operations on DIFFERENT `artist_id`s while blocking
+    /// conflicting operations on the SAME `artist_id` and against any `GlobalExclusive` holder.
+    pub fn try_claim_artist(self: &Arc<Self>, artist_id: i64) -> Option<ScanSlotGuard> {
+        let fencing_token = self.claim_artist_token(artist_id)?;
+        Some(ScanSlotGuard {
+            control: Arc::clone(self),
+            scope: LeaseScope::Artist(artist_id),
+            fencing_token,
+        })
+    }
+
+    fn release_scoped_token(&self, scope: LeaseScope, token: u64) {
+        let mut st = self.lock_leases();
+        match scope {
+            LeaseScope::GlobalExclusive => {
+                if st.global_holder == Some(token) {
+                    st.global_holder = None;
+                    st.legacy_global_running = false;
+                }
+            }
+            LeaseScope::Artist(artist_id) => {
+                if st.artist_holders.get(&artist_id) == Some(&token) {
+                    st.artist_holders.remove(&artist_id);
+                }
+            }
+        }
+        self.running.store(st.is_any_running(), Ordering::SeqCst);
     }
 
     pub fn release_ticket(&self, ticket: u64) {
-        if self
-            .active_ticket
-            .compare_exchange(ticket, 0, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+        let mut st = self.lock_leases();
+        if st.global_holder == Some(ticket) {
+            st.global_holder = None;
+            st.legacy_global_running = false;
+        } else if let Some(aid) = st
+            .artist_holders
+            .iter()
+            .find_map(|(&aid, &t)| (t == ticket).then_some(aid))
         {
-            self.running.store(false, Ordering::SeqCst);
+            st.artist_holders.remove(&aid);
         }
+        self.running.store(st.is_any_running(), Ordering::SeqCst);
     }
 
-    /// Atomically claim the scan slot. Clears stop only on success.
+    /// Atomically claim the global exclusive scan slot. Clears stop only on success.
     pub fn try_start(&self) -> bool {
-        if self.is_shutting_down() {
-            return false;
-        }
-        let ticket = self.next_ticket.fetch_add(1, Ordering::SeqCst);
-        match self
-            .running
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        {
-            Ok(_) => {
-                self.stop.store(false, Ordering::SeqCst);
-                self.active_ticket.store(ticket, Ordering::SeqCst);
-                true
-            }
-            Err(_) => false,
-        }
+        self.claim_global_token().is_some()
     }
-
-    /// Atomically claim the scan slot and return an RAII guard tied to the
-    /// borrowed `ScanControl`. Used by `run_scan` and `run_full_library_scan`
-    /// so they release only the ticket they claimed.
-    fn try_start_guard(&self) -> Option<RunningGuard<'_>> {
-        if self.is_shutting_down() {
-            return None;
-        }
-        let ticket = self.next_ticket.fetch_add(1, Ordering::SeqCst);
-        match self
-            .running
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        {
-            Ok(_) => {
-                self.stop.store(false, Ordering::SeqCst);
-                self.active_ticket.store(ticket, Ordering::SeqCst);
-                Some(RunningGuard {
-                    control: self,
-                    ticket,
-                })
-            }
-            Err(_) => None,
-        }
-    }
-}
-
-/// RAII: clear running on drop (normal return, `?`, panic unwind).
-struct RunningGuard<'a> {
-    control: &'a ScanControl,
-    ticket: u64,
-}
-
-impl Drop for RunningGuard<'_> {
-    fn drop(&mut self) {
-        self.control.release_ticket(self.ticket);
-    }
-}
-
-fn now() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
 }
 
 pub fn ensure_scan_state(conn: &Connection) -> Result<()> {
@@ -244,14 +361,7 @@ pub fn ensure_scan_state(conn: &Connection) -> Result<()> {
         INSERT OR IGNORE INTO scan_state (id, status) VALUES (1, 'idle');
         ",
     )?;
-    // Older databases lack the immutable per-run scan_id column; add it in
-    // place so every scan run still exposes a stable key to the WS client.
-    let has_scan_id: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('scan_state') WHERE name='scan_id'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_scan_id == 0 {
+    if !table_has_column(conn, "scan_state", "scan_id")? {
         conn.execute(
             "ALTER TABLE scan_state ADD COLUMN scan_id TEXT NOT NULL DEFAULT ''",
             [],
@@ -261,65 +371,43 @@ pub fn ensure_scan_state(conn: &Connection) -> Result<()> {
 }
 
 /// Clear a scan that the process did not finish, at startup, before the
-/// listener binds.
-///
-/// `scan_state` is the only record of whether a scan is running, and it is
-/// written when the run starts and again when it reaches a terminal phase. A
-/// kill in between (fnOS stop/upgrade sends TERM and then KILL) leaves
-/// `status='scanning'` behind forever: the panel disables its scan button and
-/// the idle character-import tick answers `skipped: scan_active` on every pass,
-/// and nothing self-heals before the next scheduled scan — which may never come
-/// when `SCAN_INTERVAL=0`. This process cannot be the owner of that marker, so
-/// it is stale by definition.
-///
-/// Returns the number of rows reset (0 or 1), so startup can log it.
+/// listener binds. Returns the number of rows reset (0 or 1).
 pub fn reconcile_interrupted_scan(conn: &Connection) -> Result<usize> {
-    let has_table: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='scan_state'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_table == 0 {
+    if !table_exists(conn, "scan_state")? {
         return Ok(0);
     }
     conn.execute(
         "UPDATE scan_state
          SET status='idle', phase='interrupted', current_path='', scan_id='', updated_at=?
          WHERE id=1 AND status='scanning'",
-        params![now()],
+        params![now_unix_secs()],
     )
     .map_err(Into::into)
 }
 
 pub fn get_scan_state(conn: &Connection) -> Result<Value> {
-    let exists: i64 = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_state')",
-        [],
-        |row| row.get(0),
-    )?;
-    if exists == 0 {
+    if !table_exists(conn, "scan_state")? {
         return Ok(default_scan_state());
     }
-    let row = conn
-        .query_row(
-            "SELECT status, phase, scanned_count, total_estimate, current_path, started_at, updated_at, artist_id, scan_id
-             FROM scan_state WHERE id=1",
-            [],
-            |r| {
-                Ok(json!({
-                    "status": r.get::<_, String>(0)?,
-                    "phase": r.get::<_, String>(1)?,
-                    "scanned_count": r.get::<_, i64>(2)?,
-                    "total_estimate": r.get::<_, i64>(3)?,
-                    "current_path": r.get::<_, String>(4)?,
-                    "started_at": r.get::<_, Option<f64>>(5)?,
-                    "updated_at": r.get::<_, Option<f64>>(6)?,
-                    "artist_id": r.get::<_, Option<i64>>(7)?,
-                    "scan_id": r.get::<_, String>(8)?,
-                }))
-            },
-        )
-        .optional()?;
+    let row = query_opt(
+        conn,
+        "SELECT status, phase, scanned_count, total_estimate, current_path, started_at, updated_at, artist_id, scan_id
+         FROM scan_state WHERE id=1",
+        [],
+        |r| {
+            Ok(json!({
+                "status": r.get::<_, String>(0)?,
+                "phase": r.get::<_, String>(1)?,
+                "scanned_count": r.get::<_, i64>(2)?,
+                "total_estimate": r.get::<_, i64>(3)?,
+                "current_path": r.get::<_, String>(4)?,
+                "started_at": r.get::<_, Option<f64>>(5)?,
+                "updated_at": r.get::<_, Option<f64>>(6)?,
+                "artist_id": r.get::<_, Option<i64>>(7)?,
+                "scan_id": r.get::<_, String>(8)?,
+            }))
+        },
+    )?;
     Ok(row.unwrap_or_else(default_scan_state))
 }
 
@@ -345,11 +433,11 @@ pub fn update_scan_state(conn: &Connection, fields: &[(&str, Value)]) -> Result<
         values.push(json_to_sql(v));
     }
     sets.push("updated_at=?".into());
-    values.push(rusqlite::types::Value::Real(now()));
+    values.push(SqlValue::Real(now_unix_secs()));
     let sql = format!("UPDATE scan_state SET {} WHERE id=1", sets.join(", "));
-    if let Err(_err) = conn.execute(&sql, rusqlite::params_from_iter(values.iter())) {
+    if let Err(_err) = conn.execute(&sql, params_from_iter(values.iter())) {
         ensure_scan_state(conn)?;
-        conn.execute(&sql, rusqlite::params_from_iter(values.iter()))?;
+        conn.execute(&sql, params_from_iter(values.iter()))?;
     }
     Ok(())
 }
@@ -583,17 +671,6 @@ fn real_path_key(path: &str, roots: &MediaRoots) -> String {
         .to_string()
 }
 
-#[cfg(unix)]
-fn file_identity(meta: &std::fs::Metadata) -> Option<(i64, i64)> {
-    use std::os::unix::fs::MetadataExt;
-    Some((meta.dev() as i64, meta.ino() as i64))
-}
-
-#[cfg(not(unix))]
-fn file_identity(_meta: &std::fs::Metadata) -> Option<(i64, i64)> {
-    None
-}
-
 /// One sampled file identity: (dev/ino, normalized path, media category).
 type SampledMediaIdentity = (Option<(i64, i64)>, String, String);
 
@@ -615,7 +692,7 @@ fn sample_dir_media_identities(dir: &Path, limit: usize) -> Vec<SampledMediaIden
         let Ok(meta) = std::fs::metadata(entry.path()) else {
             continue;
         };
-        let identity = file_identity(&meta);
+        let identity = file_identity_i64(&meta);
         let path = normalize_slashes(&entry.path().to_string_lossy());
         // Hash only when inode unavailable; used as secondary evidence.
         let hash = if identity.is_none() {
@@ -697,21 +774,6 @@ pub fn run_scan_claimed(
     run_scan_inner(conn, roots, control, artist_id, folder)
 }
 
-/// Convenience wrapper for direct/test callers: claims the slot atomically,
-/// then runs. A busy slot yields the structured "Already scanning" result.
-pub fn run_scan(
-    conn: &Connection,
-    roots: &MediaRoots,
-    control: &ScanControl,
-    artist_id: Option<i64>,
-    folder: Option<&str>,
-) -> Result<Value> {
-    let Some(_guard) = control.try_start_guard() else {
-        return Ok(json!({"ok": false, "message": "Already scanning"}));
-    };
-    run_scan_claimed(conn, roots, control, artist_id, folder)
-}
-
 /// The artist row that owns `folder`, registering it when the folder exists
 /// under an authorized root but the library has not indexed it yet.
 ///
@@ -783,7 +845,7 @@ pub(crate) fn run_scan_inner(
     folder: Option<&str>,
 ) -> Result<Value> {
     let scan_id = Uuid::new_v4().to_string();
-    let started = now();
+    let started = now_unix_secs();
     ensure_scan_state(conn)?;
     ensure_scan_seen(conn)?;
     update_scan_state(
@@ -1052,19 +1114,6 @@ pub fn run_full_library_scan_claimed(
     }
 }
 
-/// Convenience wrapper for direct/test callers: claims the slot, then runs the
-/// full-library scan and its auto-archive hook.
-pub fn run_full_library_scan(
-    conn: &Connection,
-    roots: &MediaRoots,
-    control: &ScanControl,
-) -> Result<Value> {
-    let Some(_guard) = control.try_start_guard() else {
-        return Ok(json!({"ok": false, "message": "Already scanning"}));
-    };
-    run_full_library_scan_claimed(conn, roots, control)
-}
-
 fn ensure_scan_seen(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "
@@ -1102,82 +1151,32 @@ pub fn delete_scan_seen_chunked(
     scan_id: Option<&str>,
     artist_id: Option<i64>,
 ) -> Result<usize> {
+    let mut clauses = Vec::new();
+    let mut bind: Vec<SqlValue> = Vec::new();
+    if let Some(sid) = scan_id {
+        clauses.push("scan_id = ?");
+        bind.push(SqlValue::Text(sid.to_string()));
+    }
+    if let Some(aid) = artist_id {
+        clauses.push("artist_id = ?");
+        bind.push(SqlValue::Integer(aid));
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        "DELETE FROM scan_seen WHERE id IN (SELECT id FROM scan_seen{where_sql} LIMIT {SCAN_SEEN_DELETE_CHUNK_LIMIT})"
+    );
     let mut total_deleted = 0usize;
     loop {
-        let deleted = match (scan_id, artist_id) {
-            (Some(sid), Some(aid)) => {
-                let tx = conn.unchecked_transaction().context(
-                    "begin chunked delete transaction on scan_seen (scan_id, artist_id)",
-                )?;
-                let count = tx
-                    .execute(
-                        "DELETE FROM scan_seen WHERE id IN (
-                            SELECT id FROM scan_seen
-                            WHERE scan_id = ? AND artist_id = ?
-                            LIMIT 200
-                        )",
-                        params![sid, aid],
-                    )
-                    .context("execute chunked delete on scan_seen (scan_id, artist_id)")?;
-                tx.commit()
-                    .context("commit chunked delete on scan_seen (scan_id, artist_id)")?;
-                count
-            }
-            (Some(sid), None) => {
-                let tx = conn
-                    .unchecked_transaction()
-                    .context("begin chunked delete transaction on scan_seen (scan_id)")?;
-                let count = tx
-                    .execute(
-                        "DELETE FROM scan_seen WHERE id IN (
-                            SELECT id FROM scan_seen
-                            WHERE scan_id = ?
-                            LIMIT 200
-                        )",
-                        params![sid],
-                    )
-                    .context("execute chunked delete on scan_seen (scan_id)")?;
-                tx.commit()
-                    .context("commit chunked delete on scan_seen (scan_id)")?;
-                count
-            }
-            (None, Some(aid)) => {
-                let tx = conn
-                    .unchecked_transaction()
-                    .context("begin chunked delete transaction on scan_seen (artist_id)")?;
-                let count = tx
-                    .execute(
-                        "DELETE FROM scan_seen WHERE id IN (
-                            SELECT id FROM scan_seen
-                            WHERE artist_id = ?
-                            LIMIT 200
-                        )",
-                        params![aid],
-                    )
-                    .context("execute chunked delete on scan_seen (artist_id)")?;
-                tx.commit()
-                    .context("commit chunked delete on scan_seen (artist_id)")?;
-                count
-            }
-            (None, None) => {
-                let tx = conn
-                    .unchecked_transaction()
-                    .context("begin chunked delete transaction on scan_seen (all)")?;
-                let count = tx
-                    .execute(
-                        "DELETE FROM scan_seen WHERE id IN (
-                            SELECT id FROM scan_seen
-                            LIMIT 200
-                        )",
-                        [],
-                    )
-                    .context("execute chunked delete on scan_seen (all)")?;
-                tx.commit()
-                    .context("commit chunked delete on scan_seen (all)")?;
-                count
-            }
-        };
-
+        let tx = crate::db::begin_immediate_tx(conn)
+            .context("begin chunked delete transaction on scan_seen")?;
+        let deleted = tx
+            .execute(&sql, params_from_iter(bind.iter()))
+            .context("execute chunked delete on scan_seen")?;
+        tx.commit().context("commit chunked delete on scan_seen")?;
         total_deleted += deleted;
         if deleted < SCAN_SEEN_DELETE_CHUNK_LIMIT {
             break;
@@ -1253,17 +1252,19 @@ struct ArtistIndex {
 
 impl ArtistIndex {
     fn load(conn: &Connection, roots: &MediaRoots) -> Result<Self> {
-        let all = conn
-            .prepare("SELECT id, name, path, COALESCE(missing, 0) FROM artists")?
-            .query_map([], |r| {
+        let all = query_vec(
+            conn,
+            "SELECT id, name, path, COALESCE(missing, 0) FROM artists",
+            [],
+            |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, i64>(3)?,
                 ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            },
+        )?;
         let mut by_key = std::collections::HashMap::with_capacity(all.len());
         for (id, name, path, missing) in all {
             by_key.insert(real_path_key(&path, roots), (id, name, path, missing));
@@ -1411,24 +1412,22 @@ fn try_relocate_artist_dir(
 
         let mut matched_artists: Vec<i64> = Vec::new();
         if let Some((dev, ino)) = identity {
-            let rows = conn
-                .prepare(
-                    "SELECT DISTINCT artist_id FROM items
-                     WHERE st_dev=? AND st_ino=? AND st_dev IS NOT NULL AND st_ino IS NOT NULL",
-                )?
-                .query_map(params![dev, ino], |r| r.get::<_, i64>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            matched_artists.extend(rows);
+            matched_artists.extend(query_vec(
+                conn,
+                "SELECT DISTINCT artist_id FROM items
+                 WHERE st_dev=? AND st_ino=? AND st_dev IS NOT NULL AND st_ino IS NOT NULL",
+                params![dev, ino],
+                |r| r.get::<_, i64>(0),
+            )?);
         }
         if matched_artists.is_empty() && !hash.is_empty() {
-            // Secondary: completed content hash must be globally unique.
-            let rows = conn
-                .prepare(
-                    "SELECT DISTINCT artist_id FROM items
-                     WHERE content_hash=? AND hash_status='done' AND content_hash <> ''",
-                )?
-                .query_map(params![hash], |r| r.get::<_, i64>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let rows = query_vec(
+                conn,
+                "SELECT DISTINCT artist_id FROM items
+                 WHERE content_hash=? AND hash_status='done' AND content_hash <> ''",
+                params![hash],
+                |r| r.get::<_, i64>(0),
+            )?;
             if rows.len() == 1 {
                 matched_artists.extend(rows);
             } else if rows.len() > 1 {
@@ -1486,7 +1485,7 @@ fn apply_artist_path_relocation(
     let new_norm = normalize_slashes(new_path)
         .trim_end_matches('/')
         .to_string();
-    let tx = conn.unchecked_transaction()?;
+    let tx = crate::db::begin_immediate_tx(conn)?;
     let updated = tx.execute(
         "UPDATE artists SET path=?, name=?, missing=0, missing_at=NULL WHERE id=? AND path=?",
         params![&new_norm, artist_name, artist_id, &old_norm],
@@ -1782,7 +1781,7 @@ fn mark_missing_artists_after_full_scan(
             continue;
         }
         // Atomic unit: artist and its media go missing together, or neither does.
-        let tx = conn.unchecked_transaction()?;
+        let tx = crate::db::begin_immediate_tx(conn)?;
         tx.execute(
             "UPDATE artists SET missing=1, missing_at=strftime('%s','now') WHERE id=? AND COALESCE(missing,0)=0",
             params![id],
@@ -1835,6 +1834,8 @@ fn process_discovered_batch(
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     {
+        let has_phash_table = crate::db::table_exists(&tx, "item_perceptual_hashes")?;
+        let has_phash_buckets = crate::db::table_exists(&tx, "phash_buckets")?;
         let mut stmt_find_item = tx.prepare_cached(
             "SELECT id, file_size, file_mtime, content_hash, hash_status, hash_updated_at,
                     missing, st_dev, st_ino, file_name, folder_name, detected_date,
@@ -1845,7 +1846,10 @@ fn process_discovered_batch(
             "UPDATE items SET file_name=?, file_size=?, file_mtime=?, folder_name=?,
                  detected_date=?, date=CASE WHEN manual_date IS NULL THEN ? ELSE date END,
                  is_archive=?, media_type=?, content_hash=?, hash_status=?, hash_updated_at=?,
-                 st_dev=?, st_ino=?, missing=0, missing_at=NULL, scanned_at=strftime('%s','now') WHERE id=?",
+                 st_dev=?, st_ino=?,
+                 width=CASE WHEN ? THEN 0 ELSE width END,
+                 height=CASE WHEN ? THEN 0 ELSE height END,
+                 missing=0, missing_at=NULL, scanned_at=strftime('%s','now') WHERE id=?",
         )?;
         let mut stmt_find_cand = tx.prepare_cached(
             "SELECT id, file_size, file_mtime, content_hash, hash_status, status, st_dev, st_ino
@@ -1950,6 +1954,11 @@ fn process_discovered_batch(
                     && !old_hash.is_empty()
                     && old_missing == 0;
 
+                let file_content_changed = !same_size
+                    || !same_mtime
+                    || identity_changed
+                    || old_media_type != file.media_type;
+
                 let (content_hash, hash_status, hash_updated_at) = if can_reuse_hash {
                     (old_hash, old_status, old_hash_at)
                 } else {
@@ -1957,6 +1966,7 @@ fn process_discovered_batch(
                 };
 
                 if !unchanged {
+                    let reset_dims = i64::from(file_content_changed);
                     stmt_update_item.execute(params![
                         file.fname,
                         file.file_size,
@@ -1971,8 +1981,22 @@ fn process_discovered_batch(
                         hash_updated_at,
                         file.st_dev,
                         file.st_ino,
+                        reset_dims,
+                        reset_dims,
                         id
                     ])?;
+                    if file_content_changed {
+                        if has_phash_buckets {
+                            tx.prepare_cached("DELETE FROM phash_buckets WHERE item_id=?")?
+                                .execute(params![id])?;
+                        }
+                        if has_phash_table {
+                            tx.prepare_cached(
+                                "DELETE FROM item_perceptual_hashes WHERE item_id=?",
+                            )?
+                            .execute(params![id])?;
+                        }
+                    }
                     *updated += 1;
                 }
             } else {
@@ -2240,16 +2264,11 @@ fn walk_artist(
                 continue;
             }
         };
-        let (st_dev, st_ino) = file_identity(&meta)
+        let (st_dev, st_ino) = file_identity_i64(&meta)
             .map(|(dev, ino)| (Some(dev), Some(ino)))
             .unwrap_or((None, None));
         let file_size = meta.len() as i64;
-        let file_mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
+        let file_mtime = crate::fs_util::metadata_mtime_secs(&meta);
         let parent_path = entry.path().parent().unwrap_or_else(|| Path::new(""));
         let (folder_name, date_str, detected_raw) = match &cached_parent {
             Some((last_path, fname_c, d_str, d_raw)) if last_path.as_path() == parent_path => {
@@ -2423,18 +2442,19 @@ pub fn presence_spool_dir() -> PathBuf {
 }
 
 fn max_presence_spool_bytes() -> u64 {
-    std::env::var("GALLERY_MAX_PRESENCE_SPOOL_BYTES")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(64 * 1024 * 1024) // 64 MB default per artist
+    env_parse("GALLERY_MAX_PRESENCE_SPOOL_BYTES", 64 * 1024 * 1024)
 }
 
 fn max_in_memory_presence_paths() -> usize {
-    std::env::var("GALLERY_MAX_IN_MEMORY_PRESENCE_PATHS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|paths| *paths > 0)
-        .unwrap_or(DEFAULT_MAX_IN_MEMORY_PRESENCE_PATHS)
+    let parsed = env_parse(
+        "GALLERY_MAX_IN_MEMORY_PRESENCE_PATHS",
+        DEFAULT_MAX_IN_MEMORY_PRESENCE_PATHS,
+    );
+    if parsed > 0 {
+        parsed
+    } else {
+        DEFAULT_MAX_IN_MEMORY_PRESENCE_PATHS
+    }
 }
 
 /// Immutable spool settings resolved once, so a scan cannot observe a
@@ -2574,7 +2594,7 @@ impl PresenceTracker {
                     if chunk.is_empty() {
                         return Ok(());
                     }
-                    let tx = conn.unchecked_transaction()?;
+                    let tx = crate::db::begin_immediate_tx(conn)?;
                     {
                         let mut stmt = tx.prepare_cached(
                             "INSERT INTO scan_seen (scan_id, artist_id, file_path) VALUES (?, ?, ?)",
@@ -2666,7 +2686,7 @@ impl PresenceTracker {
 
             // 2. Insert any remaining buffer items in chunks of 200 via short transactions
             for chunk in self.buffer.chunks(200) {
-                let tx = conn.unchecked_transaction()?;
+                let tx = crate::db::begin_immediate_tx(conn)?;
                 {
                     let mut stmt = tx.prepare_cached(
                         "INSERT INTO scan_seen (scan_id, artist_id, file_path) VALUES (?, ?, ?)",
@@ -2694,4 +2714,482 @@ impl PresenceTracker {
         self.spooled_file = None;
         self.spooled_count = 0;
     }
+}
+
+/// Safety window (seconds) below which a directory's mtime is considered too
+/// recent to skip enumeration (protects against coarse 1-2s filesystem ticks
+/// on ext4/FAT32/SMB and rapid same-tick writes).
+pub const DIR_MTIME_SAFETY_EPSILON_SECS: f64 = 2.0;
+
+/// Telemetry collected by the incremental scan prototype comparing directory-level
+/// unchanged-subtree skipping against full `WalkDir` enumeration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IncrementalScanStats {
+    pub force_full: bool,
+    pub dirs_stat: u64,
+    pub dirs_read: u64,
+    pub dirs_skipped: u64,
+    pub files_stat: u64,
+    pub files_discovered: u64,
+    pub skipped_files_reused: u64,
+    pub fallback_reasons: Vec<String>,
+}
+
+/// Persisted per-directory mtime & entry-count cache for the incremental scan prototype.
+pub fn ensure_scan_dir_state(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS scan_dir_state (
+            artist_id INTEGER NOT NULL,
+            dir_path TEXT NOT NULL,
+            dir_mtime REAL NOT NULL DEFAULT 0,
+            entry_count INTEGER NOT NULL DEFAULT 0,
+            subdir_count INTEGER NOT NULL DEFAULT 0,
+            media_count INTEGER NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL DEFAULT (strftime('%s','now')),
+            PRIMARY KEY (artist_id, dir_path)
+        );",
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct CachedDirState {
+    dir_mtime: f64,
+    subdir_count: i64,
+    media_count: i64,
+}
+
+fn load_cached_dir_states(
+    conn: &Connection,
+    artist_id: i64,
+) -> Result<HashMap<String, CachedDirState>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT dir_path, dir_mtime, subdir_count, media_count
+         FROM scan_dir_state WHERE artist_id = ?1",
+    )?;
+    let mut map = HashMap::new();
+    let rows = stmt.query_map(params![artist_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            CachedDirState {
+                dir_mtime: r.get(1)?,
+                subdir_count: r.get(2)?,
+                media_count: r.get(3)?,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (path, st) = row?;
+        map.insert(path, st);
+    }
+    Ok(map)
+}
+
+/// Prototype directory-level incremental scan using persisted leaf-directory mtime
+/// and entry-count checks with explicit full-reconcile fallback when `force_full=true`,
+/// directory mtime is unsupported (`<= 0`), or directory mtime falls within
+/// [`DIR_MTIME_SAFETY_EPSILON_SECS`] of `now`.
+///
+/// NOTE: On POSIX and NTFS, modifying an existing file *in place* (without
+/// adding/removing/renaming directory entries) does NOT change the parent
+/// directory's mtime. Production `run_full_library_scan_claimed` therefore stays
+/// on full `WalkDir` until periodic full reconciliation is scheduled alongside
+/// opt-in incremental passes.
+pub fn run_incremental_scan_prototype(
+    conn: &Connection,
+    roots: &MediaRoots,
+    control: &ScanControl,
+    artist_id: Option<i64>,
+    force_full: bool,
+) -> Result<(Value, IncrementalScanStats)> {
+    let scan_id = Uuid::new_v4().to_string();
+    let now = now_unix_secs();
+    ensure_scan_state(conn)?;
+    ensure_scan_seen(conn)?;
+    ensure_scan_dir_state(conn)?;
+
+    let mut stats = IncrementalScanStats {
+        force_full,
+        ..Default::default()
+    };
+    let mut scan_errors = ScanErrors::new();
+    let artists = list_artists_for_scan(conn, roots, artist_id, &mut scan_errors)?;
+    let spool = PresenceSpoolConfig::from_env();
+    let mut new_candidates = 0i64;
+    let mut updated_items = 0i64;
+    let mut scanned = 0i64;
+    let mut stopped = false;
+
+    for (aid, apath) in artists {
+        if control.is_stop_requested() {
+            stopped = true;
+            break;
+        }
+        let artist_root = match roots
+            .map_to_real(&apath)
+            .and_then(|mapped| authorized_artist_scan_root(&mapped, &apath, roots))
+        {
+            Ok(p) => p,
+            Err(err) => {
+                if artist_id.is_some() {
+                    return Err(err);
+                }
+                scan_errors.push(format!("pre-scan artist root error for {apath}: {err}"));
+                continue;
+            }
+        };
+        let artist_norm = normalize_slashes(&artist_root.to_string_lossy())
+            .trim_end_matches('/')
+            .to_string();
+        let (db_active, db_missing): (i64, i64) = conn.query_row(
+            "SELECT COUNT(CASE WHEN COALESCE(missing,0)=0 THEN 1 END),
+                    COUNT(CASE WHEN COALESCE(missing,0)=1 THEN 1 END)
+             FROM items WHERE artist_id = ?1",
+            params![aid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let preloaded = preload_artist_items(conn, aid, db_active + db_missing)?;
+        let cached_dirs = if force_full {
+            HashMap::new()
+        } else {
+            load_cached_dir_states(conn, aid)?
+        };
+        let prev_dir_keys: std::collections::HashSet<String> = if force_full {
+            std::collections::HashSet::new()
+        } else {
+            cached_dirs.keys().cloned().collect()
+        };
+
+        // Group preloaded active items by parent dir for O(1) leaf reuse.
+        let mut items_by_dir: HashMap<String, Vec<(&String, &PreloadedArtistItem)>> =
+            HashMap::new();
+        if let Some(ref map) = preloaded {
+            for (fp, item) in map {
+                if item.missing == 0 {
+                    let parent = fp
+                        .rsplit_once('/')
+                        .map(|(p, _)| p.to_string())
+                        .unwrap_or_default();
+                    items_by_dir.entry(parent).or_default().push((fp, item));
+                }
+            }
+        }
+
+        let mut dir_stack: Vec<PathBuf> = vec![artist_root.clone()];
+        let mut visited_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut updated_dir_rows: Vec<(String, f64, i64, i64, i64)> = Vec::new();
+        let mut pending_batch: Vec<DiscoveredFile> = Vec::with_capacity(100);
+        let mut presence = PresenceTracker::new(aid, spool.clone());
+        let mut matched_active = 0i64;
+        let mut artist_new = 0i64;
+        let mut artist_upd = 0i64;
+        let mut artist_skipped_any = false;
+        let mut artist_walk_errors: Vec<String> = Vec::new();
+        let artist_prefix = format!("{artist_norm}/");
+
+        while let Some(dir_path) = dir_stack.pop() {
+            if control.is_stop_requested() {
+                stopped = true;
+                break;
+            }
+            let dir_norm = normalize_slashes(&dir_path.to_string_lossy())
+                .trim_end_matches('/')
+                .to_string();
+            visited_dirs.insert(dir_norm.clone());
+            stats.dirs_stat += 1;
+            let dir_meta = match std::fs::metadata(&dir_path) {
+                Ok(m) => m,
+                Err(err) => {
+                    artist_walk_errors.push(format!("dir metadata error for {dir_norm}: {err}"));
+                    continue;
+                }
+            };
+            let dir_mtime = crate::fs_util::metadata_mtime_secs(&dir_meta);
+            let mtime_supported = dir_mtime > 0.0 && dir_mtime.is_finite();
+            let outside_epsilon =
+                mtime_supported && (now - dir_mtime) >= DIR_MTIME_SAFETY_EPSILON_SECS;
+
+            if !force_full && db_missing == 0 {
+                if !mtime_supported {
+                    stats
+                        .fallback_reasons
+                        .push("dir_mtime_unsupported".to_string());
+                } else if !outside_epsilon {
+                    stats
+                        .fallback_reasons
+                        .push("dir_mtime_within_epsilon".to_string());
+                } else if let Some(cached) = cached_dirs.get(&dir_norm) {
+                    if cached.subdir_count == 0
+                        && (dir_mtime - cached.dir_mtime).abs() < MTIME_REUSE_EPSILON
+                    {
+                        let dir_items = items_by_dir.get(&dir_norm);
+                        let db_count = dir_items.map_or(0i64, |v| v.len() as i64);
+                        let all_clean = dir_items.is_none_or(|v| {
+                            v.iter().all(|(_, it)| it.has_done_hash && it.missing == 0)
+                        });
+                        if db_count == cached.media_count && all_clean {
+                            stats.dirs_skipped += 1;
+                            stats.skipped_files_reused += db_count as u64;
+                            matched_active += db_count;
+                            artist_skipped_any = true;
+                            if let Some(v) = dir_items {
+                                for (fp, _) in v {
+                                    presence.push((*fp).clone())?;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            stats.dirs_read += 1;
+            let entries = match std::fs::read_dir(&dir_path) {
+                Ok(e) => e,
+                Err(err) => {
+                    artist_walk_errors.push(format!("read_dir error for {dir_norm}: {err}"));
+                    continue;
+                }
+            };
+            let mut entry_count = 0i64;
+            let mut subdir_count = 0i64;
+            let mut media_count = 0i64;
+            let (folder_name, date_str, detected_raw) = if dir_norm == artist_norm {
+                (String::new(), String::new(), String::new())
+            } else {
+                let fname = dir_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let date_folder = dir_norm
+                    .strip_prefix(&artist_prefix)
+                    .unwrap_or(&fname)
+                    .to_string();
+                let (d_str, d_raw) = match extract_date_value_from_folder(&date_folder) {
+                    Some(v) => (v.canonical, v.raw),
+                    None => (String::new(), String::new()),
+                };
+                (fname, d_str, d_raw)
+            };
+
+            for res in entries {
+                let entry = match res {
+                    Ok(e) => e,
+                    Err(err) => {
+                        artist_walk_errors.push(format!("dir entry error in {dir_norm}: {err}"));
+                        continue;
+                    }
+                };
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                entry_count += 1;
+                let ft = match entry.file_type() {
+                    Ok(ft) => ft,
+                    Err(err) => {
+                        artist_walk_errors.push(format!("file_type error for {name}: {err}"));
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                if ft.is_dir() {
+                    subdir_count += 1;
+                    dir_stack.push(path);
+                    continue;
+                }
+                if !ft.is_file() {
+                    continue;
+                }
+                let Some(media_type) = media_type_for_file(&name) else {
+                    continue;
+                };
+                media_count += 1;
+                stats.files_stat += 1;
+                stats.files_discovered += 1;
+                let meta = match entry.metadata() {
+                    Ok(m) => m,
+                    Err(err) => {
+                        artist_walk_errors.push(format!("metadata error for {name}: {err}"));
+                        continue;
+                    }
+                };
+                let full = normalize_slashes(&path.to_string_lossy());
+                let (st_dev, st_ino) = file_identity_i64(&meta)
+                    .map(|(dev, ino)| (Some(dev), Some(ino)))
+                    .unwrap_or((None, None));
+                let file_size = meta.len() as i64;
+                let file_mtime = crate::fs_util::metadata_mtime_secs(&meta);
+                let is_archive = i64::from(media_type == "archive");
+
+                if let Some(existing) = preloaded.as_ref().and_then(|map| map.get(&full)) {
+                    let same_size = existing.file_size == file_size;
+                    let same_mtime = (existing.file_mtime - file_mtime).abs() < MTIME_REUSE_EPSILON;
+                    let identity_synced = match (st_dev, st_ino, existing.st_dev, existing.st_ino) {
+                        (Some(d1), Some(i1), Some(d2), Some(i2)) => d1 == d2 && i1 == i2,
+                        (None, None, None, None) => true,
+                        _ => false,
+                    };
+                    let metadata_matches = existing.file_name == name
+                        && existing.folder_name == folder_name
+                        && existing.detected_date == detected_raw
+                        && (existing.has_manual_date || existing.date == date_str)
+                        && existing.is_archive == is_archive
+                        && existing.media_type == media_type;
+                    if same_size
+                        && same_mtime
+                        && identity_synced
+                        && metadata_matches
+                        && existing.has_done_hash
+                        && existing.missing == 0
+                    {
+                        matched_active += 1;
+                        presence.push(full)?;
+                        continue;
+                    }
+                }
+                presence.push(full.clone())?;
+                pending_batch.push(DiscoveredFile {
+                    full,
+                    fname: name,
+                    media_type,
+                    file_size,
+                    file_mtime,
+                    st_dev,
+                    st_ino,
+                    folder_name: folder_name.clone(),
+                    date_str: date_str.clone(),
+                    detected_raw: detected_raw.clone(),
+                    is_archive,
+                });
+                if pending_batch.len() >= 100 {
+                    process_discovered_batch(
+                        conn,
+                        &pending_batch,
+                        &scan_id,
+                        aid,
+                        &mut matched_active,
+                        &mut artist_upd,
+                        &mut artist_new,
+                    )?;
+                    pending_batch.clear();
+                }
+            }
+            updated_dir_rows.push((dir_norm, dir_mtime, entry_count, subdir_count, media_count));
+        }
+
+        if !pending_batch.is_empty() && !stopped {
+            process_discovered_batch(
+                conn,
+                &pending_batch,
+                &scan_id,
+                aid,
+                &mut matched_active,
+                &mut artist_upd,
+                &mut artist_new,
+            )?;
+            pending_batch.clear();
+        }
+
+        let removed_dirs: Vec<String> = prev_dir_keys
+            .into_iter()
+            .filter(|k| !visited_dirs.contains(k))
+            .collect();
+
+        if !stopped && artist_walk_errors.is_empty() {
+            let tx = crate::db::begin_immediate_tx(conn)?;
+            if force_full {
+                tx.execute(
+                    "DELETE FROM scan_dir_state WHERE artist_id = ?1",
+                    params![aid],
+                )?;
+            } else {
+                for gone in &removed_dirs {
+                    tx.execute(
+                        "DELETE FROM scan_dir_state WHERE artist_id = ?1 AND dir_path = ?2",
+                        params![aid, gone],
+                    )?;
+                }
+            }
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO scan_dir_state
+                        (artist_id, dir_path, dir_mtime, entry_count, subdir_count, media_count, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(artist_id, dir_path) DO UPDATE SET
+                        dir_mtime=excluded.dir_mtime,
+                        entry_count=excluded.entry_count,
+                        subdir_count=excluded.subdir_count,
+                        media_count=excluded.media_count,
+                        updated_at=excluded.updated_at",
+                )?;
+                for (dp, dm, ec, sc, mc) in &updated_dir_rows {
+                    stmt.execute(params![aid, dp, dm, ec, sc, mc, now])?;
+                }
+            }
+            tx.commit()?;
+        }
+
+        let is_clean_stable = db_missing == 0
+            && artist_new == 0
+            && matched_active == db_active
+            && removed_dirs.is_empty()
+            && artist_walk_errors.is_empty()
+            && !stopped;
+
+        if is_clean_stable {
+            presence.discard();
+        } else if !stopped && artist_walk_errors.is_empty() {
+            let has_stale_seen = conn
+                .prepare_cached("SELECT 1 FROM scan_seen WHERE artist_id = ?1 LIMIT 1")?
+                .query_row(params![aid], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if has_stale_seen {
+                delete_scan_seen_chunked(conn, None, Some(aid))?;
+            }
+            presence.flush_to_persistent_scan_seen(conn, &scan_id, aid)?;
+            // Mark missing items not seen in this artist scan via BEGIN IMMEDIATE.
+            let tx_miss = crate::db::begin_immediate_tx(conn)?;
+            let _ = tx_miss.execute(
+                "UPDATE items SET missing = 1
+                 WHERE artist_id = ?1 AND COALESCE(missing, 0) = 0
+                   AND file_path NOT IN (
+                       SELECT file_path FROM scan_seen WHERE scan_id = ?2 AND artist_id = ?1
+                   )",
+                params![aid, &scan_id],
+            )?;
+            tx_miss.commit()?;
+            let _ = delete_scan_seen_chunked(conn, Some(&scan_id), Some(aid));
+        } else {
+            presence.discard();
+        }
+        let _ = artist_skipped_any;
+        new_candidates += artist_new;
+        updated_items += artist_upd;
+        scanned += 1;
+        for err in artist_walk_errors {
+            scan_errors.push(err);
+        }
+    }
+
+    stats.fallback_reasons.sort();
+    stats.fallback_reasons.dedup();
+
+    let phase = if stopped {
+        "stopped"
+    } else if !scan_errors.is_empty() {
+        "partial"
+    } else {
+        "complete"
+    };
+    let summary = json!({
+        "ok": !stopped && scan_errors.is_empty(),
+        "phase": phase,
+        "scanned": scanned,
+        "new_candidates": new_candidates,
+        "updated_items": updated_items,
+        "errors": scan_errors.sample,
+    });
+    Ok((summary, stats))
 }

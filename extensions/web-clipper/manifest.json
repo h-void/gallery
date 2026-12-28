@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "Gallery Web Clipper",
+  "version": "1.0.0",
+  "description": "Clip illustrations from Pixiv, X (Twitter), Fanbox, Danbooru, and ArtStation into your local Gallery with real-time duplicate detection and automatic artist routing.",
+  "permissions": [
+    "contextMenus",
+    "storage",
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://localhost/*",
+    "http://127.0.0.1/*",
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Gallery Web Clipper"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.pixiv.net/*",
+        "https://x.com/*",
+        "https://twitter.com/*",
+        "https://*.fanbox.cc/*",
+        "https://www.fanbox.cc/*",
+        "https://danbooru.donmai.us/*",
+        "https://www.artstation.com/*"
+      ],
+      "js": [
+        "shared.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

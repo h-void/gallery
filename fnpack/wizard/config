@@ -1,0 +1,120 @@
+[
+  {
+    "stepTitle": "AI 角色识别与推理配置",
+    "items": [
+      {
+        "type": "switch",
+        "field": "wizard_character_recognition_enabled",
+        "label": "启用 AI 角色识别",
+        "initValue": "true"
+      },
+      {
+        "type": "select",
+        "field": "wizard_character_recognition_provider",
+        "label": "推理后端",
+        "initValue": "auto",
+        "options": [
+          {
+            "label": "自动选择（CUDA / OpenVINO / CPU）",
+            "value": "auto"
+          },
+          {
+            "label": "Intel OpenVINO GPU",
+            "value": "openvino"
+          },
+          {
+            "label": "NVIDIA CUDA",
+            "value": "cuda"
+          },
+          {
+            "label": "仅 CPU",
+            "value": "cpu"
+          }
+        ]
+      },
+      {
+        "type": "switch",
+        "field": "wizard_onnxruntime_auto_download",
+        "label": "自动下载缺失模型与 CUDA 运行时",
+        "initValue": "true"
+      },
+      {
+        "type": "text",
+        "field": "wizard_character_model_idle_timeout",
+        "label": "模型空闲卸载秒数",
+        "initValue": "600",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入模型空闲卸载秒数（0 表示常驻不卸载）"
+          },
+          {
+            "pattern": "^[0-9]+$",
+            "message": "仅支持非负整数"
+          }
+        ]
+      },
+      {
+        "type": "tips",
+        "helpText": "离线环境可关闭自动下载；推理后端设为 auto 时按 CUDA → OpenVINO GPU → CPU 顺序选择。"
+      }
+    ]
+  },
+  {
+    "stepTitle": "后台任务与存储维护",
+    "items": [
+      {
+        "type": "text",
+        "field": "wizard_scan_interval",
+        "label": "后台全库扫描周期（秒）",
+        "initValue": "21600",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入全库扫描周期秒数（0 表示关闭定时扫描）"
+          },
+          {
+            "pattern": "^[0-9]+$",
+            "message": "仅支持非负整数"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_db_backup_retention",
+        "label": "数据库备份保留份数",
+        "initValue": "8",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入数据库备份保留份数"
+          },
+          {
+            "pattern": "^[1-9][0-9]*$",
+            "message": "请输入大于 0 的整数"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_hash_max_mbps",
+        "label": "哈希限速（MB/s，0 不限速）",
+        "initValue": "0",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入哈希限速（0 表示不限速）"
+          },
+          {
+            "pattern": "^[0-9]+$",
+            "message": "仅支持非负整数"
+          }
+        ]
+      },
+      {
+        "type": "tips",
+        "helpText": "保存后将原子更新 gallery/data/runtime.env；重启应用后新参数生效。"
+      }
+    ]
+  }
+]

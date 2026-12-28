@@ -24,8 +24,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools import build_fnpack
-from tools import build_rust_accel
+from tools import build_fnpack  # noqa: E402
+from tools import build_rust_accel  # noqa: E402
 
 
 def _build_rust() -> Path:

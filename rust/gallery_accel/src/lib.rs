@@ -1,89 +1,88 @@
 extern crate self as gallery_accel;
+#[macro_use]
+extern crate gallery_core;
 
 use serde_json::{json, Value};
 
-#[macro_use]
-pub mod logging;
+pub use gallery_core::{
+    archive_format, character_clusters, content_hash, event_bus, fs_util, log_error, log_info,
+    log_warn, logging, media_roots, media_type, natural_sort, pinyin_search, route_params,
+};
 
-mod archive_format;
 pub mod archive_ops;
 mod archive_profiles;
 mod artist_folder_move;
 mod artist_profile_links;
-mod artist_reference_scores;
-mod artist_references;
-mod artist_stats;
-mod artists;
+pub mod artists;
 pub mod character_ccip;
 pub mod character_cleanup;
-pub mod character_clusters;
 pub mod character_organize;
 mod character_references;
 mod character_summary;
 mod character_summary_tags;
 mod characters;
-mod content_hash;
-mod db;
+pub mod db;
 pub mod db_backup;
 mod db_housekeeping;
 mod db_identity;
-mod dimensions;
+pub mod db_ops_analytics;
+pub mod dimensions;
 mod duplicate_artists;
 pub mod evidence_audit;
 pub mod folder_archive;
-mod folder_paths;
 mod folder_tree;
-mod folders;
-pub mod fs_util;
 pub mod hash_run;
-mod hash_status;
-mod image_preview;
+pub mod image_preview;
+pub mod ingest_clipper;
 pub mod ingest_publish;
-mod item_dates;
-mod item_detail;
-mod item_detail_tags;
+pub mod item_dates;
+pub mod item_detail;
+pub mod item_stacks;
 mod items;
 mod link_index;
-mod maintenance;
-mod media_roots;
+pub mod mcp_schema;
 pub mod media_serve;
-pub mod media_type;
+pub mod metadata_extract;
+pub mod metadata_migrate;
+pub mod metadata_store;
+pub mod metrics;
+pub mod ml_embeddings_store;
 pub mod model_config;
-mod move_context;
-mod move_filters;
-mod move_group_logic;
-mod move_groups;
-mod move_history;
-mod move_rows;
 mod moves;
-mod natural_sort;
+pub mod multi_source_bridge;
 pub mod netdisk;
 pub mod netdisk_import;
-mod operation_folder_renames;
-mod operation_helpers;
+pub mod notifications;
+pub mod opds;
 mod operations;
-mod path_display;
+pub mod organize_primitives;
 pub mod pawchive;
 pub mod pawchive_groups;
 pub mod pawchive_import;
 pub mod pawchive_pairing;
 pub mod pawchive_pairing_write;
 pub mod pawchive_throttle;
-pub mod pinyin_search;
+pub mod perceptual_hash;
+pub mod pools;
 pub mod product_ui;
 pub mod recognition_status;
-mod recycle;
-pub mod route_params;
-pub mod routes;
+pub mod recycle;
+pub mod remote_backup;
+pub mod reverse_lookup;
 pub mod runtime_prepare;
 pub mod scan;
-mod scan_candidates_write;
+pub mod scan_candidates_write;
+pub mod sfw_filter;
 mod similarity;
 mod tag_search;
+pub mod tag_taxonomy;
 mod tags;
-mod tags_write;
+pub mod tags_write;
+pub mod task_summary;
+pub mod ugoira;
+pub mod wd14_tagger;
 pub mod work_naming;
-mod workers;
+pub mod workers;
 
 
 pub use archive_profiles::{
@@ -97,11 +96,9 @@ pub use artist_folder_move::{
 pub use artist_profile_links::{
     artist_profile_links_response, create_artist_profile_link, delete_artist_profile_link,
 };
-pub use artist_reference_scores::artist_reference_scores_response;
-pub use artist_references::artist_references_response;
-pub use artist_stats::artist_stats_response;
 pub use artists::{
-    artist_detail_response, artists_response, artists_response_cached, invalidate_artists_cache,
+    artist_detail_response, artist_reference_scores_response, artist_references_response,
+    artist_stats_response, artists_response, artists_response_cached, invalidate_artists_cache,
 };
 pub use character_cleanup::cleanup_character_references;
 pub use character_references::character_references_response;
@@ -113,44 +110,44 @@ pub use db::{
 };
 pub use dimensions::backfill_item_dimensions;
 pub use duplicate_artists::duplicate_artists_response;
+pub use event_bus::{EventBus, EventBusStats, GalleryEvent, EVENT_NOTIFICATION, EVENT_TASK};
 pub use folder_archive::{
     create_db_backup, execute_folder_renames, folder_archive_failed_plans_count,
-    folder_error_artists, folder_rename_auto_enabled, list_folder_renames, recheck_plan,
-    run_folder_rename_all_now, run_folder_rename_auto_after_full_scan, set_folder_rename_auto,
-    undo_folder_rename_plan, upsert_folder_rename_plans,
+    folder_error_artists, folder_rename_auto_enabled, folder_rename_auto_response,
+    list_folder_renames, recheck_plan, run_folder_rename_all_now,
+    run_folder_rename_auto_after_full_scan, set_folder_rename_auto, undo_folder_rename_plan,
+    upsert_folder_rename_plans,
 };
-pub use folder_paths::folder_paths_response;
-pub use folders::folders_response;
-pub use hash_run::{run_hash_batch_with_budget, run_hash_batch_with_roots, HashCommitBudget};
-pub use hash_status::hash_status_response;
+pub use folder_tree::{folder_paths_response, folders_response};
+pub use hash_run::{
+    env_hash_max_mbps, hash_status_response, run_hash_batch_with_budget_and_mbps,
+    set_runtime_hash_max_mbps, HashCommitBudget, IoPriorityIdleGuard,
+};
 pub use image_preview::{
     clamp_max_edge, existing_preview_cache_file, image_preview_bytes,
-    image_preview_bytes_from_memory, DEFAULT_MAX_EDGE as IMAGE_PREVIEW_DEFAULT_MAX_EDGE,
+    image_preview_bytes_from_memory, image_preview_bytes_with_format,
+    preview_format_from_env_and_accept, PreviewFormat,
+    DEFAULT_MAX_EDGE as IMAGE_PREVIEW_DEFAULT_MAX_EDGE,
 };
 pub use item_dates::update_item_dates_response;
 pub use item_detail::item_detail_response;
-pub use items::items_page_cursor_query_response;
-pub use items::items_page_cursor_query_response_ext;
-pub use items::items_page_cursor_query_response_with_undated;
-pub use items::items_page_query_response;
-pub use items::items_page_query_response_ext;
-pub use items::items_page_query_response_with_undated;
-pub use items::set_item_favorite_response;
+pub use items::{
+    items_page_query_response_with_undated, query_items_page, set_item_favorite_response,
+    ItemsPageQuery,
+};
 pub use link_index::{
     artist_links_response, reindex_artist_links, reindex_scanned_artist_links,
     reindex_scanned_items_links,
 };
-pub use maintenance::folder_rename_auto_response;
 pub use media_roots::{env_media_roots, path_under_authorized_roots, MediaRoots};
 pub use media_serve::{
     content_hash_allowed, delete_folder_to_recycle, delete_item_to_recycle, delete_to_recycle,
-    preview_jpeg_allowed, resolve_allowed_path, serve_file_response, serve_text,
-    serve_transcoded_hls, serve_transcoded_hls_segment, serve_video_compatible, serve_video_hls,
-    start_video_transcode, video_frame_jpeg, video_transcode_status,
+    preview_jpeg_allowed, preview_webp_allowed, resolve_allowed_path, serve_file_response,
+    serve_text, serve_transcoded_hls, serve_transcoded_hls_segment, serve_video_compatible,
+    serve_video_hls, start_video_transcode, video_frame_jpeg, video_transcode_status,
 };
-pub use move_groups::move_candidate_groups_response;
-pub use move_history::move_history_response;
-pub use moves::move_candidates_response;
+pub use metrics::{collect_metrics, render_prometheus, PROMETHEUS_CONTENT_TYPE};
+pub use moves::{move_candidate_groups_response, move_candidates_response, move_history_response};
 pub use netdisk::{
     bridge_move_is_isolated, bridge_script_revision, bridge_task_view, create_adhoc_bridge_task,
     create_bridge_task, default_bridge_identity, ensure_netdisk_bridge_schema,
@@ -168,6 +165,12 @@ pub use netdisk::{
     NETDISK_BRIDGE_PAYLOAD_MAX_BYTES, NETDISK_LOADER_VERSION, NETDISK_PROTOCOL_VERSION,
     NETDISK_SCRIPT_VERSION,
 };
+pub use notifications::{
+    allow_private_webhooks_from_env, load_notification_settings,
+    merge_notification_settings_update, redacted_settings_value, save_notification_settings,
+    spawn_background_notification, NotificationDispatcher, NotificationEventKind,
+    NotificationStats,
+};
 pub use operations::operation_history_response;
 pub use pawchive::{
     accept_legacy_scope, add_subscription_from_url, add_subscription_from_url_with_parent,
@@ -175,13 +178,14 @@ pub use pawchive::{
     demand_set, demand_set_for_work, finish_pawchive_sync, get_pawchive_settings, get_subscription,
     link_evidence_to_items, list_artist_posts_page, list_filtered_post_ids, list_pawchive_events,
     list_post_attempts, list_post_candidates, list_subscription_posts, list_subscriptions,
-    pawchive_http_client, pawchive_redirect_policy, pawchive_round_due, pawchive_sync_status,
-    plan_manual_post, record_external_receipt, record_post_decision, record_selection,
-    record_selection_for_filter, required_resources, run_manual_attempt, run_pawchive_reconcile,
-    run_pawchive_sync, save_pawchive_settings, schedule_round_order, set_subscription_mode,
-    subscription_summary, toggle_subscription, try_begin_pawchive_sync, verify_post_files,
-    AttemptError, AttemptOutcome, CancelOutcome, DecisionOutcome, DemandSet, ExternalReceipt,
-    FilterSelectionOutcome, LegacyScopeOutcome, ManualPostPlan, PawchiveSettings,
+    pawchive_daily_summary, pawchive_daily_summary_at, pawchive_http_client,
+    pawchive_redirect_policy, pawchive_round_due, pawchive_sync_status, plan_manual_post,
+    record_external_receipt, record_post_decision, record_selection, record_selection_for_filter,
+    required_resources, run_manual_attempt, run_pawchive_reconcile, run_pawchive_sync,
+    save_pawchive_settings, schedule_round_order, set_subscription_mode, subscription_summary,
+    toggle_subscription, try_begin_pawchive_sync, verify_post_files, AttemptError, AttemptOutcome,
+    CancelOutcome, DecisionOutcome, DemandSet, ExternalReceipt, FilterSelectionOutcome,
+    LegacyScopeOutcome, ManualPostPlan, PawchiveDailySummaryQuery, PawchiveSettings,
     PawchiveSyncStatus, PostAssessment, PostAttemptSummary, PostDecisionAction, PostListFilter,
     PostState, ReceiptOutcome, RoundQueue, ScheduledPost, SelectionError, SelectionOutcome,
     StablePostPage, StablePostRow, SubscriptionMode, SyncTrigger, LEDGER_REASON_UNKNOWN_WORK,
@@ -208,15 +212,13 @@ pub use pawchive_pairing_write::{
 };
 pub use pinyin_search::{search_text_for_values, text_matches_search};
 pub use product_ui::{
-    auto_resolve_move_candidates, auto_resolve_move_candidates_with_roots,
-    cancel_character_import_job, cleanup_stale_tag_single_references, confirm_all_artist_plans,
-    confirm_artist_suggestion, delete_character_reference, discover_character_reference_candidates,
-    folder_rename_auto_run, get_character_import_job, merge_move_candidate_group,
-    merge_move_candidate_group_with_roots, operation_log_response,
+    auto_resolve_move_candidates_with_roots, cancel_character_import_job,
+    cleanup_stale_tag_single_references, confirm_all_artist_plans, confirm_artist_suggestion,
+    delete_character_reference, discover_character_reference_candidates, folder_rename_auto_run,
+    get_character_import_job, merge_move_candidate_group_with_roots, operation_log_response,
     purge_pseudo_tag_single_references, rebuild_character_index, reconfirm_plan,
     run_idle_character_import_once, spawn_character_import_idle_worker,
-    spawn_character_import_job_with_roots, start_character_import_job,
-    start_character_import_job_with_roots, unconfirm_all_artist_plans, unconfirm_plan,
+    spawn_character_import_job_with_roots, unconfirm_all_artist_plans, unconfirm_plan,
     update_folder_tags_by_name_response, update_folder_tags_response,
     verify_all_character_references, verify_character_reference,
 };
@@ -232,18 +234,13 @@ pub use recycle::{
     set_recycle_target_setting,
 };
 pub use scan::{
-    get_scan_state, reconcile_interrupted_scan, resolve_scan_scope, run_full_library_scan,
-    run_full_library_scan_claimed, run_scan, run_scan_claimed, update_scan_state, ScanControl,
-    ScanSlotGuard,
+    get_scan_state, reconcile_interrupted_scan, resolve_scan_scope, run_full_library_scan_claimed,
+    run_scan_claimed, update_scan_state, ScanControl, ScanSlotGuard,
 };
 pub use scan_candidates_write::{
-    apply_hash_unique_scan_candidate_response,
-    apply_hash_unique_scan_candidate_response_with_roots, apply_move_candidate_response,
-    apply_move_candidate_response_with_roots, apply_scan_candidate_move_response,
-    apply_scan_candidate_move_response_with_roots, create_new_item_response,
-    create_new_item_response_with_roots, ignore_move_candidate_response,
-    mark_move_candidate_new_response, resolve_existing_scan_candidate_response,
-    resolve_existing_scan_candidate_response_with_roots, resolve_scan_candidate_response,
+    apply_hash_unique_scan_candidate_response_with_roots, apply_move_candidate_response_with_roots,
+    apply_scan_candidate_move_response_with_roots, create_new_item_response_with_roots,
+    ignore_move_candidate_response, resolve_existing_scan_candidate_response_with_roots,
     scan_candidates_response,
 };
 pub use similarity::{cluster_scores_response, MAX_CLUSTER_SCORE_VECTORS};
@@ -253,6 +250,7 @@ pub use tags_write::{
     create_tag, delete_tag, propagate_hash_tags_response, update_item_tags_by_name_response,
     update_item_tags_response, update_tag,
 };
+pub use task_summary::{build_task_summary, task_summary_value, DimensionBackfillSnapshot};
 pub use work_naming::{
     apply_naming_migration, check_archive_coordination, naming_revision, naming_rule_sources,
     plan_naming_migration, read_organize_rule, render, switch_naming, NamingApplyError,
@@ -260,7 +258,10 @@ pub use work_naming::{
     NamingMigrationPreview, NamingMigrationPreviewRow, NamingTemplateSet, RenderedNaming,
     RenderedToken, SemanticVersion, WorkNamingContext,
 };
-pub use workers::{spawn_configured_workers, WorkerStatus};
+pub use workers::{
+    load_worker_schedule, merge_worker_schedule_update, save_worker_schedule,
+    spawn_configured_workers_with_events, QuietHoursMode, WorkerScheduleSettings, WorkerStatus,
+};
 
 pub const MAX_PAGINATION_LIMIT: i64 = 500;
 pub const DEFAULT_PAGINATION_LIMIT: i64 = 100;

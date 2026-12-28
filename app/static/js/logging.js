@@ -6,6 +6,7 @@ import { $, $$ } from './utils.js';
 import { state } from './store.js';
 import { t } from './i18n.js';
 import { installPageUnloadTracking } from './api.js';
+import { withBasePath } from './base_path.js';
 
 const FRONTEND_ERROR_LOG_LIMIT = 20;
 const FRONTEND_ERROR_DEDUPE_MS = 30000;
@@ -50,13 +51,14 @@ function findFirstVisibleCardBinary(cards, containerRect) {
 
 export function logUiAction(event, data = {}) {
   const payload = JSON.stringify({event, data});
+  const uiLogUrl = withBasePath('/api/ui-log');
   try {
     if (navigator.sendBeacon) {
       const blob = new Blob([payload], {type:'application/json'});
-      if (navigator.sendBeacon('/api/ui-log', blob)) return;
+      if (navigator.sendBeacon(uiLogUrl, blob)) return;
     }
   } catch (e) {}
-  fetch('/api/ui-log', {
+  fetch(uiLogUrl, {
     method:'POST',
     headers:{'Content-Type':'application/json'},
     body: payload,

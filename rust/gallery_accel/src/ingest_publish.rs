@@ -6,7 +6,7 @@
 //! atomic non-overwriting publish, and handoff to library scanning.
 
 use std::collections::HashSet;
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -15,6 +15,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::db::{query_opt, query_vec};
+use crate::fs_util::file_identity;
 use crate::media_roots::{path_under_authorized_roots, MediaRoots};
 
 /// Current processing stage of a published download file.
@@ -120,17 +122,6 @@ pub fn ensure_ingest_publish_schema(conn: &Connection) -> Result<()> {
         "#,
     )?;
     Ok(())
-}
-
-#[cfg(unix)]
-fn file_identity(metadata: &Metadata) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    Some((metadata.dev(), metadata.ino()))
-}
-
-#[cfg(not(unix))]
-fn file_identity(_metadata: &Metadata) -> Option<(u64, u64)> {
-    None
 }
 
 #[cfg(unix)]
@@ -404,16 +395,7 @@ pub(crate) fn open_authorized_publish_dir(
     })
 }
 
-/// Whether the file at `path` is exactly the artifact this job describes.
-///
-/// Used to recognise this job's own earlier publish after an interrupted run.
-/// Length alone would accept a different file that happens to be the same size,
-/// and this is the path a crash recovery takes, so the content is checked.
-fn file_matches_artifact(path: &Path, expected_length: u64, expected_blake3: &str) -> Result<bool> {
-    let metadata = std::fs::metadata(path)?;
-    if !metadata.is_file() || metadata.len() != expected_length {
-        return Ok(false);
-    }
+fn compute_file_blake3(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -424,50 +406,16 @@ fn file_matches_artifact(path: &Path, expected_length: u64, expected_blake3: &st
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(hasher
-        .finalize()
-        .to_hex()
-        .to_string()
-        .eq_ignore_ascii_case(expected_blake3))
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
-#[cfg(target_os = "linux")]
-fn rename_noreplace_linux(temp: &Path, target: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::raw::{c_char, c_int, c_uint};
-    use std::os::unix::ffi::OsStrExt;
-
-    const RENAME_NOREPLACE: c_uint = 1;
-
-    unsafe extern "C" {
-        fn renameat2(
-            olddirfd: c_int,
-            oldpath: *const c_char,
-            newdirfd: c_int,
-            newpath: *const c_char,
-            flags: c_uint,
-        ) -> c_int;
+/// Whether the file at `path` is exactly the artifact this job describes.
+fn file_matches_artifact(path: &Path, expected_length: u64, expected_blake3: &str) -> Result<bool> {
+    let metadata = std::fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() != expected_length {
+        return Ok(false);
     }
-
-    let temp_c = CString::new(temp.as_os_str().as_bytes())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let target_c = CString::new(target.as_os_str().as_bytes())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-
-    let res = unsafe {
-        renameat2(
-            libc::AT_FDCWD,
-            temp_c.as_ptr(),
-            libc::AT_FDCWD,
-            target_c.as_ptr(),
-            RENAME_NOREPLACE,
-        )
-    };
-    if res == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    Ok(compute_file_blake3(path)?.eq_ignore_ascii_case(expected_blake3))
 }
 
 /// Publish a generated file, replacing whatever already occupies the name.
@@ -488,14 +436,6 @@ pub(crate) fn publish_generated_file(temp: &Path, target: &Path) -> Result<()> {
 }
 
 /// Move `temp` onto `target` atomically without ever replacing an existing file.
-///
-/// `hard_link` is an atomic create-if-absent across POSIX filesystems.
-/// On mounts that refuse hard-link (e.g. exFAT or cross-directory constraints),
-/// Linux uses `renameat2(..., RENAME_NOREPLACE)` to atomically publish without
-/// creating any empty placeholder file or risking overwriting a concurrent entrant.
-/// Windows has no atomic non-replacing rename in `std`, so the name is
-/// reserved with an exclusive `create_new` first and the rename then replaces
-/// only that empty reservation; a failed rename removes it again.
 pub(crate) fn publish_noreplace(temp: &Path, target: &Path) -> Result<()> {
     match std::fs::hard_link(temp, target) {
         Ok(()) => {
@@ -508,32 +448,21 @@ pub(crate) fn publish_noreplace(temp: &Path, target: &Path) -> Result<()> {
         Err(link_error) => {
             #[cfg(target_os = "linux")]
             {
-                match rename_noreplace_linux(temp, target) {
+                match crate::fs_util::rename_no_overwrite(temp, target) {
                     Ok(()) => Ok(()),
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                        Err(anyhow!(
-                            "target path already exists: refuse to overwrite {target:?}"
-                        ))
-                    }
-                    Err(rename_error) => {
-                        Err(anyhow!(
-                            "cannot publish {temp:?} to {target:?} without overwrite: \
-                             hard link failed ({link_error}); rename_noreplace failed ({rename_error})"
-                        ))
-                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(anyhow!(
+                        "target path already exists: refuse to overwrite {target:?}"
+                    )),
+                    Err(rename_error) => Err(anyhow!(
+                        "cannot publish {temp:?} to {target:?} without overwrite: \
+                         hard link failed ({link_error}); rename_noreplace failed ({rename_error})"
+                    )),
                 }
             }
             #[cfg(windows)]
             {
-                // std's `fs::rename` maps to `MOVEFILE_REPLACE_EXISTING` here
-                // and would silently replace an entrant created after any
-                // `target.exists()` pre-check. Reserve the name exclusively
-                // first: the placeholder is an empty file this pass owns, so
-                // the rename that follows can only ever replace ourselves.
-                if let Err(reserve_error) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(target)
+                if let Err(reserve_error) =
+                    OpenOptions::new().write(true).create_new(true).open(target)
                 {
                     if reserve_error.kind() == std::io::ErrorKind::AlreadyExists {
                         return Err(anyhow!(
@@ -542,13 +471,11 @@ pub(crate) fn publish_noreplace(temp: &Path, target: &Path) -> Result<()> {
                     }
                     return Err(anyhow!(
                         "cannot publish {temp:?} to {target:?} without overwrite: \
-                             hard link failed ({link_error}); reserve failed ({reserve_error})"
+                         hard link failed ({link_error}); reserve failed ({reserve_error})"
                     ));
                 }
                 match std::fs::rename(temp, target) {
                     Ok(()) => Ok(()),
-                    // The reservation is ours; a failure here must take the
-                    // empty placeholder back with it.
                     Err(err) => {
                         let _ = std::fs::remove_file(target);
                         if err.kind() == std::io::ErrorKind::AlreadyExists {
@@ -558,7 +485,7 @@ pub(crate) fn publish_noreplace(temp: &Path, target: &Path) -> Result<()> {
                         } else {
                             Err(anyhow!(
                                 "cannot publish {temp:?} to {target:?} without overwrite: \
-                             hard link failed ({link_error}); rename failed ({err})"
+                                 hard link failed ({link_error}); rename failed ({err})"
                             ))
                         }
                     }
@@ -911,18 +838,42 @@ fn publish_completed_file_inner(
         .optional()?;
 
     let mut effective_expected_blake3 = req.expected_blake3.to_string();
-    let compute_source_hash_once = || -> Result<String> {
-        let mut src = File::open(req.source_path)?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = src.read(&mut buf)?;
-            if n == 0 {
-                break;
+    let record_error = |id: i64, message: &str| {
+        let _ = conn.execute(
+            "UPDATE download_publish_jobs SET error_message = ?1, updated_at = strftime('%s','now') WHERE id = ?2",
+            params![message, id],
+        );
+    };
+    let verify_terminal_job = |id: i64,
+                               stage: PublishStage,
+                               expected_hash: &str|
+     -> Result<Option<PublishResult>> {
+        if req.target_path.is_file() {
+            if file_matches_artifact(req.target_path, req.expected_length, expected_hash)? {
+                return Ok(Some(PublishResult {
+                    job_id: id,
+                    published_path: req.target_path.to_path_buf(),
+                    stage,
+                    blake3_hash: expected_hash.to_string(),
+                    file_length: req.expected_length,
+                }));
             }
-            hasher.update(&buf[..n]);
+            let message = format!(
+                "target path holds a different file: refuse to overwrite {:?}",
+                req.target_path
+            );
+            record_error(id, &message);
+            return Err(anyhow!("{message}"));
         }
-        Ok(hasher.finalize().to_hex().to_string())
+        if stage == PublishStage::Ingested {
+            let message = format!(
+                "ingested job {id} target file is missing; refusing to regress terminal stage: {:?}",
+                req.target_path
+            );
+            record_error(id, &message);
+            return Err(anyhow!("{message}"));
+        }
+        Ok(None)
     };
 
     let job_id = match existing {
@@ -938,52 +889,13 @@ fn publish_completed_file_inner(
                         if !stored_blake3.is_empty() && stage != PublishStage::Failed {
                             stored_blake3
                         } else {
-                            compute_source_hash_once()?
+                            compute_file_blake3(req.source_path)?
                         };
                 }
             }
             if matches!(stage, PublishStage::Published | PublishStage::Ingested) {
-                if req.target_path.is_file() {
-                    if file_matches_artifact(
-                        req.target_path,
-                        req.expected_length,
-                        &effective_expected_blake3,
-                    )? {
-                        return Ok(PublishResult {
-                            job_id: id,
-                            published_path: req.target_path.to_path_buf(),
-                            stage,
-                            blake3_hash: effective_expected_blake3,
-                            file_length: req.expected_length,
-                        });
-                    }
-                    let message = format!(
-                        "target path holds a different file: refuse to overwrite {:?}",
-                        req.target_path
-                    );
-                    let _ = conn.execute(
-                        "UPDATE download_publish_jobs
-                         SET error_message = ?1, updated_at = strftime('%s','now')
-                         WHERE id = ?2",
-                        params![message, id],
-                    );
-                    return Err(anyhow!("{}", message));
-                }
-                if stage == PublishStage::Ingested {
-                    // `ingested` is strictly terminal: never regress it back
-                    // to `verified` even when the indexed library file moved or
-                    // vanished on disk.
-                    let message = format!(
-                        "ingested job {id} target file is missing; refusing to regress terminal stage: {:?}",
-                        req.target_path
-                    );
-                    let _ = conn.execute(
-                        "UPDATE download_publish_jobs
-                         SET error_message = ?1, updated_at = strftime('%s','now')
-                         WHERE id = ?2",
-                        params![message, id],
-                    );
-                    return Err(anyhow!("{}", message));
+                if let Some(res) = verify_terminal_job(id, stage, &effective_expected_blake3)? {
+                    return Ok(res);
                 }
             } else if req.target_path.is_file() {
                 if file_matches_artifact(
@@ -1019,18 +931,9 @@ fn publish_completed_file_inner(
                     "target path already exists: refuse to overwrite {:?}",
                     req.target_path
                 );
-                let _ = conn.execute(
-                    "UPDATE download_publish_jobs
-                     SET error_message = ?1, updated_at = strftime('%s','now')
-                     WHERE id = ?2",
-                    params![message, id],
-                );
-                return Err(anyhow!("{}", message));
+                record_error(id, &message);
+                return Err(anyhow!("{message}"));
             }
-            // Perform the CAS transition *before* touching `_private_temp_path`
-            // so a concurrent publisher whose stage moved under us never loses
-            // its active `.part` file. Keep `target_path`, `expected_length`,
-            // and `expected_blake3` aligned with this retry's request.
             let re_staged = conn.execute(
                 "UPDATE download_publish_jobs
                  SET stage = 'verified',
@@ -1063,49 +966,15 @@ fn publish_completed_file_inner(
                     if !winner_hash.is_empty() {
                         effective_expected_blake3 = winner_hash;
                     } else if req.target_path.is_file() {
-                        effective_expected_blake3 = compute_source_hash_once()?;
+                        effective_expected_blake3 = compute_file_blake3(req.source_path)?;
                     }
                 }
                 match PublishStage::parse(&current_stage) {
                     Some(stage @ (PublishStage::Published | PublishStage::Ingested)) => {
-                        if req.target_path.is_file() {
-                            if file_matches_artifact(
-                                req.target_path,
-                                req.expected_length,
-                                &effective_expected_blake3,
-                            )? {
-                                return Ok(PublishResult {
-                                    job_id: id,
-                                    published_path: req.target_path.to_path_buf(),
-                                    stage,
-                                    blake3_hash: effective_expected_blake3,
-                                    file_length: req.expected_length,
-                                });
-                            }
-                            let message = format!(
-                                "target path holds a different file: refuse to overwrite {:?}",
-                                req.target_path
-                            );
-                            let _ = conn.execute(
-                                "UPDATE download_publish_jobs
-                                 SET error_message = ?1, updated_at = strftime('%s','now')
-                                 WHERE id = ?2",
-                                params![message, id],
-                            );
-                            return Err(anyhow!("{}", message));
-                        }
-                        if stage == PublishStage::Ingested {
-                            let message = format!(
-                                "ingested job {id} target file is missing; refusing to regress terminal stage: {:?}",
-                                req.target_path
-                            );
-                            let _ = conn.execute(
-                                "UPDATE download_publish_jobs
-                                 SET error_message = ?1, updated_at = strftime('%s','now')
-                                 WHERE id = ?2",
-                                params![message, id],
-                            );
-                            return Err(anyhow!("{}", message));
+                        if let Some(res) =
+                            verify_terminal_job(id, stage, &effective_expected_blake3)?
+                        {
+                            return Ok(res);
                         }
                         return Err(anyhow!(
                             "publish job {id} target disappeared after concurrent {current_stage} transition"
@@ -1499,37 +1368,39 @@ pub fn mark_job_ingested(conn: &Connection, job_id: i64, item_id: i64) -> Result
     }
 }
 
+const PUBLISH_JOB_COLS: &str =
+    "id, engine, source_job_id, manifest_version, source_identity, expected_length, \
+     expected_blake3, target_path, private_temp_path, stage, item_id, error_message, \
+     created_at, updated_at";
+
+fn map_publish_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<PublishJob> {
+    let stage_str: String = row.get(9)?;
+    Ok(PublishJob {
+        id: row.get(0)?,
+        engine: row.get(1)?,
+        source_job_id: row.get(2)?,
+        manifest_version: row.get(3)?,
+        source_identity: row.get(4)?,
+        expected_length: row.get::<_, i64>(5)? as u64,
+        expected_blake3: row.get(6)?,
+        target_path: row.get(7)?,
+        private_temp_path: row.get(8)?,
+        stage: PublishStage::parse(&stage_str).unwrap_or(PublishStage::Failed),
+        item_id: row.get(10)?,
+        error_message: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
+}
+
 /// Fetch a recorded publish job by ID.
 pub fn get_publish_job(conn: &Connection, job_id: i64) -> Result<Option<PublishJob>> {
-    conn.query_row(
-        "SELECT id, engine, source_job_id, manifest_version, source_identity, expected_length,
-                expected_blake3, target_path, private_temp_path, stage, item_id, error_message,
-                created_at, updated_at
-         FROM download_publish_jobs WHERE id = ?1",
+    query_opt(
+        conn,
+        &format!("SELECT {PUBLISH_JOB_COLS} FROM download_publish_jobs WHERE id = ?1"),
         params![job_id],
-        |row| {
-            let stage_str: String = row.get(9)?;
-            let stage = PublishStage::parse(&stage_str).unwrap_or(PublishStage::Failed);
-            Ok(PublishJob {
-                id: row.get(0)?,
-                engine: row.get(1)?,
-                source_job_id: row.get(2)?,
-                manifest_version: row.get(3)?,
-                source_identity: row.get(4)?,
-                expected_length: row.get::<_, i64>(5)? as u64,
-                expected_blake3: row.get(6)?,
-                target_path: row.get(7)?,
-                private_temp_path: row.get(8)?,
-                stage,
-                item_id: row.get(10)?,
-                error_message: row.get(11)?,
-                created_at: row.get(12)?,
-                updated_at: row.get(13)?,
-            })
-        },
+        map_publish_job,
     )
-    .optional()
-    .map_err(Into::into)
 }
 
 /// Query jobs by engine with limit.
@@ -1538,32 +1409,12 @@ pub fn list_publish_jobs_by_engine(
     engine: &str,
     limit: i64,
 ) -> Result<Vec<PublishJob>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, engine, source_job_id, manifest_version, source_identity, expected_length,
-                expected_blake3, target_path, private_temp_path, stage, item_id, error_message,
-                created_at, updated_at
-         FROM download_publish_jobs WHERE engine = ?1 ORDER BY id DESC LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(params![engine, limit], |row| {
-        let stage_str: String = row.get(9)?;
-        let stage = PublishStage::parse(&stage_str).unwrap_or(PublishStage::Failed);
-        Ok(PublishJob {
-            id: row.get(0)?,
-            engine: row.get(1)?,
-            source_job_id: row.get(2)?,
-            manifest_version: row.get(3)?,
-            source_identity: row.get(4)?,
-            expected_length: row.get::<_, i64>(5)? as u64,
-            expected_blake3: row.get(6)?,
-            target_path: row.get(7)?,
-            private_temp_path: row.get(8)?,
-            stage,
-            item_id: row.get(10)?,
-            error_message: row.get(11)?,
-            created_at: row.get(12)?,
-            updated_at: row.get(13)?,
-        })
-    })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
+    query_vec(
+        conn,
+        &format!(
+            "SELECT {PUBLISH_JOB_COLS} FROM download_publish_jobs WHERE engine = ?1 ORDER BY id DESC LIMIT ?2"
+        ),
+        params![engine, limit],
+        map_publish_job,
+    )
 }

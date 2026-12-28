@@ -1,5 +1,7 @@
 // API client and URL builders (the former core.js API object).
 
+import { withBasePath, stripBasePath } from './base_path.js';
+
 const API_TIMEOUT_MS = 15000;
 const KEEPALIVE_MAX_BYTES = 60000;
 let utf8Encoder = null;
@@ -17,17 +19,42 @@ function utf8ByteLength(text) {
 
 let pageUnloading = false;
 let unloadResetTimer = null;
+const responseRequestPaths = new WeakMap();
+const lastDeleteFileResponses = new Map();
+
+function recordDeleteFileResponseFromUrl(url, body) {
+  try {
+    const qIdx = url.indexOf('?');
+    if (qIdx < 0) return;
+    const params = new URLSearchParams(url.slice(qIdx + 1));
+    const filePath = params.get('path');
+    if (!filePath) return;
+    lastDeleteFileResponses.set(filePath, body);
+    if (lastDeleteFileResponses.size > 32) {
+      const oldest = lastDeleteFileResponses.keys().next().value;
+      if (oldest !== undefined) lastDeleteFileResponses.delete(oldest);
+    }
+  } catch (_) {}
+}
+
+export function consumeLastDeleteFileResponse(filePath) {
+  if (!filePath) return null;
+  const key = String(filePath);
+  if (!lastDeleteFileResponses.has(key)) return null;
+  const body = lastDeleteFileResponses.get(key);
+  lastDeleteFileResponses.delete(key);
+  return body;
+}
+
+export function clearLastDeleteFileResponses() {
+  lastDeleteFileResponses.clear();
+}
 
 function clearUnloadResetTimer() {
   if (unloadResetTimer !== null) {
     clearTimeout(unloadResetTimer);
     unloadResetTimer = null;
   }
-}
-
-export function setPageUnloading(value) {
-  clearUnloadResetTimer();
-  pageUnloading = Boolean(value);
 }
 
 export function installPageUnloadTracking() {
@@ -62,6 +89,7 @@ export function installPageUnloadTracking() {
 
 function requestOptionsWithTimeout(options = {}) {
   const {timeoutMs, ...rest} = options || {};
+  delete rest.skipInitializingRetry;
   if (typeof AbortSignal === 'undefined' || typeof AbortSignal.timeout !== 'function') {
     return rest;
   }
@@ -109,7 +137,7 @@ function normalizedFetchError(error) {
 }
 
 function fetchWithTimeout(path, options = {}) {
-  return fetch(path, requestOptionsWithTimeout(options)).catch(error => {
+  return fetch(withBasePath(path), requestOptionsWithTimeout(options)).catch(error => {
     throw normalizedFetchError(error);
   });
 }
@@ -119,22 +147,29 @@ function fetchWithTimeout(path, options = {}) {
 // 刷新；这里做有上限的短退避重试，让请求搭过窗口的尾巴。上限 4 次
 // （1s/2s/4s/8s，最坏约 15s）后按原样抛出，不掩盖真正的服务故障。
 export const initializingRetry = {max: 4, baseMs: 1000};
+export const bootGatePoll = {intervalMs: 2000, maxConsecutiveErrors: 5};
+
+let initializingListener = null;
+
+export function setInitializingListener(fn) {
+  initializingListener = typeof fn === 'function' ? fn : null;
+}
+
+export function isInitializingError(error) {
+  if (!error) return false;
+  if (error.status === 503 && (error.body?.error === 'initializing' || error.message === 'initializing')) {
+    return true;
+  }
+  return error.message === 'initializing';
+}
 
 function abortableSleep(ms, signal) {
-  if (signal && signal.aborted) {
-    const error = new Error('请求已中断');
-    error.name = 'AbortError';
-    error.code = 20;
-    return Promise.reject(error);
-  }
+  if (signal && signal.aborted) return Promise.reject(makeAbortError());
   return new Promise((resolve, reject) => {
     let timer = null;
     const onAbort = () => {
       clearTimeout(timer);
-      const error = new Error('请求已中断');
-      error.name = 'AbortError';
-      error.code = 20;
-      reject(error);
+      reject(makeAbortError());
     };
     timer = setTimeout(() => {
       if (signal) signal.removeEventListener('abort', onAbort);
@@ -145,20 +180,49 @@ function abortableSleep(ms, signal) {
 }
 
 async function requestWithInitializingRetry(path, options = {}) {
+  const skipInitializingRetry = Boolean(options?.skipInitializingRetry);
   let delay = initializingRetry.baseMs;
   for (let attempt = 0; ; attempt++) {
     const r = await fetchWithTimeout(path, options);
-    if (r.status === 503 && attempt < initializingRetry.max) {
+    if (r.status === 503) {
       let body = {};
       try { body = await r.clone().json(); } catch (e) { body = {}; }
       if (body && body.error === 'initializing') {
-        await abortableSleep(delay, options.signal);
-        delay *= 2;
-        continue;
+        if (initializingListener) {
+          try { initializingListener(body, path); } catch (_) {}
+        }
+        if (!skipInitializingRetry && attempt < initializingRetry.max) {
+          await abortableSleep(delay, options.signal);
+          delay *= 2;
+          continue;
+        }
       }
+    }
+    if (r && typeof r === 'object') {
+      try { responseRequestPaths.set(r, String(path || '')); } catch (_) {}
     }
     return r;
   }
+}
+
+function withQueryUrl(base, params) {
+  const query = params instanceof URLSearchParams ? params.toString() : String(params || '');
+  return withBasePath(query ? `${base}?${query}` : base);
+}
+
+function fileQueryUrl(base, filePath, extras = '') {
+  return withBasePath(`${base}?path=${encodeURIComponent(filePath)}${extras}`);
+}
+
+function limitQueryUrl(base, limit = 30) {
+  return withBasePath(limit ? `${base}?limit=${encodeURIComponent(String(limit))}` : base);
+}
+
+function makeAbortError(cause) {
+  const error = cause ? new Error('请求已中断', { cause }) : new Error('请求已中断');
+  error.name = 'AbortError';
+  error.code = 20;
+  return error;
 }
 
 export const API = {
@@ -179,6 +243,10 @@ export const API = {
       error.detail = detail;
       error.body = body;
       throw error;
+    }
+    const reqPath = r && typeof r === 'object' ? stripBasePath(responseRequestPaths.get(r) || '') : '';
+    if (reqPath && reqPath.startsWith('/api/file/delete?') && body && typeof body === 'object') {
+      recordDeleteFileResponseFromUrl(reqPath, body);
     }
     return body;
   },
@@ -238,50 +306,122 @@ export const API = {
     return this.parseResponse(r);
   },
   fileUrl(filePath, version) {
-    let url = '/api/file?path=' + encodeURIComponent(filePath);
-    if (version) url += '&v=' + encodeURIComponent(version);
-    return url;
+    return fileQueryUrl('/api/file', filePath, version ? `&v=${encodeURIComponent(version)}` : '');
   },
-  previewUrl(filePath, version, maxEdge) {
-    let url = '/api/file/preview?path=' + encodeURIComponent(filePath);
-    if (version) url += '&v=' + encodeURIComponent(version);
-    if (maxEdge) url += '&max=' + encodeURIComponent(String(maxEdge));
-    return url;
+  previewUrl: (filePath, version, maxEdge) => fileQueryUrl(
+    '/api/file/preview',
+    filePath,
+    (version ? `&v=${encodeURIComponent(version)}` : '') + (maxEdge ? `&max=${encodeURIComponent(String(maxEdge))}` : ''),
+  ),
+  videoFrameUrl: (filePath, version) => fileQueryUrl(
+    '/api/file/video-frame',
+    filePath,
+    `&t=0.1${version ? `&v=${encodeURIComponent(version)}` : ''}`,
+  ),
+  artistProfileLinkUrl: (artistId, linkId) => (
+    withBasePath(`/api/artists/${encodeURIComponent(artistId)}/profile-links/${encodeURIComponent(linkId)}`)
+  ),
+  itemSimilarUrl: (id, params) => withQueryUrl(`/api/items/${encodeURIComponent(id)}/similar`, params),
+  stacksUrl: params => withQueryUrl('/api/stacks', params),
+  itemMetadataUrl(itemId, { refresh = false, includeWorkflow = false } = {}) {
+    const params = new URLSearchParams();
+    if (refresh) params.set('refresh', '1');
+    if (includeWorkflow) params.set('include_workflow', '1');
+    return withQueryUrl(`/api/items/${encodeURIComponent(itemId)}/metadata`, params);
   },
-  streamUrl(filePath) {
-    return '/api/file/stream?path=' + encodeURIComponent(filePath);
+  metadataSearchUrl: params => withQueryUrl('/api/metadata/search', params),
+  mcpApprovalsUrl(status = 'pending', limit = 50) {
+    const params = new URLSearchParams();
+    if (status && status !== 'all') params.set('status', String(status));
+    if (limit) params.set('limit', String(limit));
+    return withQueryUrl('/api/mcp/approvals', params);
   },
-  videoFrameUrl(filePath, version) {
-    let url = '/api/file/video-frame?path=' + encodeURIComponent(filePath) + '&t=0.1';
-    if (version) url += '&v=' + encodeURIComponent(version);
-    return url;
+  setItemStars(itemId, stars, options = {}) {
+    return this.putJson(this.itemStarsUrl(itemId), { stars: normalizeStars(stars) }, options);
   },
-  videoCompatibleUrl(filePath) {
-    return '/api/file/video-compatible?path=' + encodeURIComponent(filePath);
+  setItemsStarsBatch(itemIds, stars, options = {}) {
+    return this.postJson(this.itemsStarsBatchUrl(), { item_ids: itemIds, stars: normalizeStars(stars) }, options);
   },
-  videoHlsUrl(filePath) {
-    return '/api/file/video-hls?path=' + encodeURIComponent(filePath);
-  },
-  videoTranscodeUrl(filePath) {
-    return '/api/file/video-transcode?path=' + encodeURIComponent(filePath);
-  },
-  videoTranscodeStatusUrl(filePath) {
-    return '/api/file/video-transcode-status?path=' + encodeURIComponent(filePath);
-  },
-  videoTranscodedUrl(filePath) {
-    return '/api/file/video-transcoded?path=' + encodeURIComponent(filePath);
-  },
-  textUrl(filePath) {
-    return '/api/file/text?path=' + encodeURIComponent(filePath);
-  },
-  deleteFileUrl(filePath) {
-    return '/api/file/delete?path=' + encodeURIComponent(filePath);
-  },
-  artistLinksUrl(artistId) { return `/api/artists/${encodeURIComponent(artistId)}/links`; },
-  artistLinksReindexUrl(artistId) { return `/api/artists/${encodeURIComponent(artistId)}/links/reindex`; },
-  artistProfileLinksUrl(artistId) { return `/api/artists/${encodeURIComponent(artistId)}/profile-links`; },
-  artistProfileLinkUrl(artistId, linkId) { return `/api/artists/${encodeURIComponent(artistId)}/profile-links/${encodeURIComponent(linkId)}`; }
+  organizeAuditUrl: (limit = 30) => limitQueryUrl('/api/organize/audit', limit),
+  coldStorageJobsUrl: (limit = 30) => limitQueryUrl('/api/sources/compress-cold-storage/jobs', limit),
 };
+
+const FILE_PATH_URLS = {
+  streamUrl: '/api/file/stream',
+  videoCompatibleUrl: '/api/file/video-compatible',
+  videoHlsUrl: '/api/file/video-hls',
+  videoTranscodeUrl: '/api/file/video-transcode',
+  videoTranscodeStatusUrl: '/api/file/video-transcode-status',
+  videoTranscodedUrl: '/api/file/video-transcoded',
+  textUrl: '/api/file/text',
+  deleteFileUrl: '/api/file/delete',
+};
+const STATIC_API_URLS = {
+  tasksSummaryUrl: '/api/tasks/summary',
+  eventsStreamUrl: '/api/events/stream',
+  workersScheduleUrl: '/api/workers/schedule',
+  recycleRestoreBatchUrl: '/api/recycle/restore-batch',
+  phashStatusUrl: '/api/phash/status',
+  phashBackfillUrl: '/api/phash/backfill',
+  stacksAutoGroupUrl: '/api/stacks/auto-group',
+  sfwSettingsUrl: '/api/sfw/settings',
+  ccipEmbeddingsStatusUrl: '/api/characters/embeddings/status',
+  ccipPreembedUrl: '/api/characters/embeddings/preembed',
+  clusterCooldownsUrl: '/api/characters/clusters/cooldowns',
+  wd14StatusUrl: '/api/wd14/status',
+  wd14SettingsUrl: '/api/wd14/settings',
+  wd14TagBatchUrl: '/api/wd14/tag-batch',
+  mcpSettingsUrl: '/api/mcp/settings',
+  notificationsSettingsUrl: '/api/notifications/settings',
+  notificationsTestUrl: '/api/notifications/test',
+  itemsStarsBatchUrl: '/api/items/stars-batch',
+  reverseLookupSettingsUrl: '/api/reverse-lookup/settings',
+  ingestSettingsUrl: '/api/ingest/settings',
+  ingestTokenRotateUrl: '/api/ingest/token/rotate',
+  bridgeSourcesUrl: '/api/bridges/sources',
+  aria2SettingsUrl: '/api/bridges/aria2/settings',
+  aria2StatusUrl: '/api/bridges/aria2/status',
+  aria2DispatchUrl: '/api/bridges/aria2/dispatch',
+  artistMergePreviewUrl: '/api/organize/artists/merge/preview',
+  artistMergeExecuteUrl: '/api/organize/artists/merge/execute',
+  crossArtistMovePreviewUrl: '/api/organize/items/cross-artist-move/preview',
+  crossArtistMoveExecuteUrl: '/api/organize/items/cross-artist-move/execute',
+  coldStorageAsyncUrl: '/api/sources/compress-cold-storage/async',
+};
+const ID_API_URLS = {
+  artistLinksUrl: ['/api/artists/', '/links'],
+  artistLinksReindexUrl: ['/api/artists/', '/links/reindex'],
+  artistProfileLinksUrl: ['/api/artists/', '/profile-links'],
+  artistArchivePasswordsUrl: ['/api/artists/', '/archive-passwords'],
+  recycleRestoreUrl: ['/api/recycle/', '/restore'],
+  stackUrl: ['/api/stacks/', ''],
+  stackResolveQualityUrl: ['/api/stacks/', '/resolve-quality'],
+  itemAutoTagsUrl: ['/api/items/', '/auto-tags'],
+  itemRatingUrl: ['/api/items/', '/rating'],
+  mcpApprovalApproveUrl: ['/api/mcp/approvals/', '/approve'],
+  mcpApprovalRejectUrl: ['/api/mcp/approvals/', '/reject'],
+  itemStarsUrl: ['/api/items/', '/stars'],
+  itemReverseLookupUrl: ['/api/items/', '/reverse-lookup'],
+  itemApplySourceUrl: ['/api/items/', '/apply-source'],
+  bridgeSourceUrl: ['/api/bridges/sources/', ''],
+  bridgeSourcePollUrl: ['/api/bridges/sources/', '/poll'],
+  organizeAuditUndoUrl: ['/api/organize/audit/', '/undo'],
+};
+for (const [k, p] of Object.entries(FILE_PATH_URLS)) API[k] = fp => fileQueryUrl(p, fp);
+for (const [k, p] of Object.entries(STATIC_API_URLS)) API[k] = () => withBasePath(p);
+for (const [k, [pre, suf]] of Object.entries(ID_API_URLS)) {
+  API[k] = id => withBasePath(`${pre}${encodeURIComponent(id)}${suf}`);
+}
+
+export function normalizeStars(value) {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(5, n);
+}
+
+export function isEndpointUnavailableError(error) {
+  return Boolean(error && (error.status === 404 || error.status === 405 || error.status === 501));
+}
 
 // Folder-rename plan refresh is expensive (auto-discover + target recompute for
 // a whole artist), and tag/date edits fire it from several places. Collapse a

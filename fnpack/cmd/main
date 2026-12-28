@@ -118,8 +118,105 @@ repair_runtime_permissions() {
     find "${DATA_DIR}/db-backups" -maxdepth 2 -type f -exec chmod u+rw {} + 2>/dev/null || true
 }
 
+load_runtime_env() {
+    env_file="$1"
+    if [ ! -f "$env_file" ] || [ -L "$env_file" ] || [ ! -r "$env_file" ]; then
+        return 0
+    fi
+    rt_char_enabled=""
+    rt_char_provider=""
+    rt_ort_auto_download=""
+    rt_idle_timeout=""
+    rt_scan_interval=""
+    rt_backup_retention=""
+    rt_hash_max_mbps=""
+    cr="$(printf '\r')"
+    while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+        line="${raw_line%$cr}"
+        case "$line" in
+            ""|\#*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+        key="${line%%=*}"
+        val="${line#*=}"
+        # Strict allowlist: never `source` or `eval` runtime.env, and never allow
+        # overriding TRIM_*, PATH, PORT, DATA_DIR, LD_* or binary/permission vars.
+        case "$key" in
+            CHARACTER_RECOGNITION_ENABLED)
+                case "$val" in
+                    0|1) rt_char_enabled="$val" ;;
+                    *) log "Gallery runtime.env ignored invalid $key value." ;;
+                esac
+                ;;
+            CHARACTER_RECOGNITION_PROVIDER)
+                case "$val" in
+                    auto|openvino|cuda|cpu) rt_char_provider="$val" ;;
+                    *) log "Gallery runtime.env ignored invalid $key value." ;;
+                esac
+                ;;
+            ONNXRUNTIME_AUTO_DOWNLOAD)
+                case "$val" in
+                    0|1) rt_ort_auto_download="$val" ;;
+                    *) log "Gallery runtime.env ignored invalid $key value." ;;
+                esac
+                ;;
+            CHARACTER_MODEL_IDLE_TIMEOUT_SECONDS)
+                case "$val" in
+                    ""|*[!0-9]*|???????????*) log "Gallery runtime.env ignored invalid $key value." ;;
+                    *) rt_idle_timeout="$val" ;;
+                esac
+                ;;
+            SCAN_INTERVAL)
+                case "$val" in
+                    ""|*[!0-9]*|???????????*) log "Gallery runtime.env ignored invalid $key value." ;;
+                    *) rt_scan_interval="$val" ;;
+                esac
+                ;;
+            DB_BACKUP_RETENTION)
+                case "$val" in
+                    ""|*[!0-9]*|???????????*) log "Gallery runtime.env ignored invalid $key value." ;;
+                    *) rt_backup_retention="$val" ;;
+                esac
+                ;;
+            HASH_MAX_MBPS)
+                case "$val" in
+                    ""|*[!0-9]*|???????????*) log "Gallery runtime.env ignored invalid $key value." ;;
+                    *) rt_hash_max_mbps="$val" ;;
+                esac
+                ;;
+            *)
+                log "Gallery runtime.env ignored disallowed key: $key"
+                ;;
+        esac
+    done < "$env_file"
+
+    if [ -n "$rt_char_enabled" ]; then
+        export CHARACTER_RECOGNITION_ENABLED="${CHARACTER_RECOGNITION_ENABLED:-$rt_char_enabled}"
+    fi
+    if [ -n "$rt_char_provider" ]; then
+        export CHARACTER_RECOGNITION_PROVIDER="${CHARACTER_RECOGNITION_PROVIDER:-$rt_char_provider}"
+    fi
+    if [ -n "$rt_ort_auto_download" ]; then
+        export ONNXRUNTIME_AUTO_DOWNLOAD="${ONNXRUNTIME_AUTO_DOWNLOAD:-$rt_ort_auto_download}"
+    fi
+    if [ -n "$rt_idle_timeout" ]; then
+        export CHARACTER_MODEL_IDLE_TIMEOUT_SECONDS="${CHARACTER_MODEL_IDLE_TIMEOUT_SECONDS:-$rt_idle_timeout}"
+    fi
+    if [ -n "$rt_scan_interval" ]; then
+        export SCAN_INTERVAL="${SCAN_INTERVAL:-$rt_scan_interval}"
+    fi
+    if [ -n "$rt_backup_retention" ]; then
+        export DB_BACKUP_RETENTION="${DB_BACKUP_RETENTION:-$rt_backup_retention}"
+    fi
+    if [ -n "$rt_hash_max_mbps" ]; then
+        export HASH_MAX_MBPS="${HASH_MAX_MBPS:-$rt_hash_max_mbps}"
+    fi
+}
+
 prepare_env() {
     export DATA_DIR="${DATA_DIR:-${DEFAULT_DATA_DIR}}"
+    load_runtime_env "${DATA_DIR}/runtime.env"
     export IMAGE_PREVIEW_CACHE_DIR="${IMAGE_PREVIEW_CACHE_DIR:-${DEFAULT_PREVIEW_DIR}}"
     # ponytail: 128 Mi-pixel ceiling; use a memory-bounded downscaling decoder if huge images become common instead of raising it.
     export IMAGE_PREVIEW_MAX_SOURCE_PIXELS="${IMAGE_PREVIEW_MAX_SOURCE_PIXELS:-134217728}"
@@ -186,6 +283,7 @@ prepare_env() {
     export SCAN_INTERVAL="${SCAN_INTERVAL:-21600}"
     export HASH_INTERVAL="${HASH_INTERVAL:-30}"
     export HASH_BATCH_SIZE="${HASH_BATCH_SIZE:-500}"
+    export HASH_MAX_MBPS="${HASH_MAX_MBPS:-0}"
     export DB_BACKUP_INTERVAL="${DB_BACKUP_INTERVAL:-43200}"
     export DB_BACKUP_RETENTION="${DB_BACKUP_RETENTION:-8}"
     export DB_BACKUP_ON_START="${DB_BACKUP_ON_START:-0}"

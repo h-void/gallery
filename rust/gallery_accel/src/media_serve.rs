@@ -1,11 +1,14 @@
-//! Native media serve (file/stream/text/delete + video frame via ffmpeg).
+//! Native media serve (file/stream/text/delete + video frame via ffmpeg) and shared media plumbing.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
+use std::hash::Hash;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex as StdMutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use axum::body::Body;
@@ -13,118 +16,820 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use serde_json::{json, Value};
 use tokio::fs::File;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio_util::io::ReaderStream;
 
-use std::collections::HashSet;
-
-use rusqlite::OptionalExtension;
-
 use crate::fs_util::safe_canonicalize;
-use crate::image_preview::clamp_max_edge;
 #[cfg(not(target_os = "linux"))]
 use crate::media_roots::path_under_authorized_roots;
 use crate::media_roots::{is_persistent_data_path, MediaRoots};
 use crate::media_type::media_type_for_file;
+pub(crate) use crate::model_config::non_empty_env as env_non_empty;
+use crate::model_config::{
+    env_parse as raw_env_parse, lock_unpoison, query_all, query_opt_val, sql_placeholders,
+};
 
 const TEXT_PREVIEW_MAX_BYTES: u64 = 512 * 1024;
 const TRANSCODE_MARKER_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
-/// Single-frame extraction is a seek + one decode; anything longer means the
-/// input is broken and the request should fail bounded instead of hanging.
 const VIDEO_FRAME_EXTRACT_TIMEOUT: Duration = Duration::from_secs(30);
 const VIDEO_FRAME_CACHE_VERSION: u32 = 1;
 const DEFAULT_VIDEO_FRAME_CACHE_MAX_BYTES: u64 = 2_000_000_000;
 const DEFAULT_VIDEO_TRANSCODE_CACHE_MAX_BYTES: u64 = 900_000_000;
 const VIDEO_FRAME_CACHE_CLEANUP_INTERVAL: u64 = 300;
 static VIDEO_FRAME_CACHE_LAST_CLEANUP: AtomicU64 = AtomicU64::new(0);
+static ATOMIC_PART_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn ffmpeg_gate() -> &'static (StdMutex<usize>, Condvar) {
-    static GATE: OnceLock<(StdMutex<usize>, Condvar)> = OnceLock::new();
-    GATE.get_or_init(|| (StdMutex::new(0), Condvar::new()))
+const FFMPEG_SLOT_WAIT: Duration = Duration::from_secs(60);
+const TRANSCODE_TOTAL_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+
+// ---------------------------------------------------------------------------
+// Shared env, time, concurrency, cache & bounded subprocess primitives
+// ---------------------------------------------------------------------------
+
+pub(crate) fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
-fn ffmpeg_max_concurrency() -> usize {
-    static LIMIT: OnceLock<usize> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var("FFMPEG_MAX_CONCURRENCY")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(2)
+pub(crate) fn now_unix_secs_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+pub(crate) fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
+    raw_env_parse(key).unwrap_or(default)
+}
+
+pub(crate) fn env_parse_pos<T: std::str::FromStr + PartialOrd + Default>(
+    key: &str,
+    default: T,
+) -> T {
+    raw_env_parse::<T>(key)
+        .filter(|v| *v > T::default())
+        .unwrap_or(default)
+}
+
+pub(crate) fn resolve_cache_dir(
+    primary_env: &str,
+    preview_subdir: Option<&str>,
+    fallback: Option<PathBuf>,
+) -> Option<PathBuf> {
+    env_non_empty(primary_env)
+        .map(PathBuf::from)
+        .or_else(|| {
+            let sub = preview_subdir?;
+            env_non_empty("IMAGE_PREVIEW_CACHE_DIR").map(|p| PathBuf::from(p).join(sub))
+        })
+        .or(fallback)
+}
+
+pub(crate) fn path_file_name_string(path: &Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+pub(crate) fn file_mtime_nanos_size(path: &Path) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((mtime, meta.len()))
+}
+
+pub(crate) fn has_ext_ci(path: &Path, exts: &[&str]) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+pub(crate) fn is_single_volume_with_ext(path: &Path, exts: &[&str]) -> bool {
+    path.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+        !crate::media_type::is_primary_part_archive(n)
+            && !crate::media_type::is_secondary_archive_volume(n)
+            && has_ext_ci(path, exts)
     })
 }
 
-/// Bounded wait for a free ffmpeg slot. Queueing is intentional, but an
-/// unbounded wait would pile blocked threads onto the blocking pool when a
-/// wedged ffmpeg process never releases its slot.
-const FFMPEG_SLOT_WAIT: Duration = Duration::from_secs(60);
-/// Hard total limit for one HLS transcode (`-codec: copy` is I/O bound and
-/// even very large files finish far inside this). A wedged ffmpeg must
-/// release its slot instead of holding it for the process lifetime.
-const TRANSCODE_TOTAL_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
-
-/// Bounds concurrent ffmpeg child processes across every spawn site. Requests
-/// queue for a free slot instead of being rejected, so a burst of uncached
-/// videos cannot fan out into unbounded transcode/frame processes.
-pub(crate) struct FfmpegSlotGuard;
-
-impl FfmpegSlotGuard {
-    pub(crate) fn acquire_blocking() -> Result<Self> {
-        let (lock, condvar) = ffmpeg_gate();
-        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let deadline = std::time::Instant::now() + FFMPEG_SLOT_WAIT;
-        while *active >= ffmpeg_max_concurrency() {
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                anyhow::bail!(
-                    "ffmpeg concurrency slot busy for over {FFMPEG_SLOT_WAIT:?}; request rejected"
-                );
-            }
-            let (guard, _timeout) = condvar
-                .wait_timeout(active, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            active = guard;
+/// Normalize and reject unsafe/junk ZIP entry paths shared by ugoira and OPDS reader.
+pub(crate) fn sanitize_zip_entry_path(raw: &str, reject_special: bool) -> Option<String> {
+    let normalized = raw.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.contains('\0')
+        || (reject_special
+            && (trimmed.starts_with('@') || trimmed.chars().any(|c| matches!(c, ':' | '*' | '?'))))
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg == ".." || seg.eq_ignore_ascii_case("__MACOSX") {
+            return None;
         }
-        *active += 1;
-        Ok(FfmpegSlotGuard)
+        if !seg.is_empty() && seg != "." {
+            parts.push(seg);
+        }
+    }
+    let fb = parts.first()?.as_bytes();
+    if fb.len() >= 2 && fb[0].is_ascii_alphabetic() && fb[1] == b':' {
+        return None;
+    }
+    let base = *parts.last()?;
+    if base.starts_with("._")
+        || base.eq_ignore_ascii_case(".DS_Store")
+        || base.eq_ignore_ascii_case("Thumbs.db")
+    {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+/// Bounded in-memory cache with optional TTL, shared across root, archive, ugoira & 7z caches.
+pub(crate) struct BoundedTtlCache<K, V> {
+    inner: OnceLock<StdMutex<HashMap<K, (V, Instant)>>>,
+    max_entries: usize,
+    ttl: Option<Duration>,
+}
+
+impl<K: Eq + Hash, V: Clone> BoundedTtlCache<K, V> {
+    pub(crate) const fn new(max_entries: usize, ttl: Option<Duration>) -> Self {
+        Self {
+            inner: OnceLock::new(),
+            max_entries,
+            ttl,
+        }
+    }
+
+    fn map(&self) -> &StdMutex<HashMap<K, (V, Instant)>> {
+        self.inner.get_or_init(|| StdMutex::new(HashMap::new()))
+    }
+
+    pub(crate) fn get<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        let g = self.map().lock().ok()?;
+        let (val, at) = g.get(key)?;
+        self.ttl
+            .is_none_or(|t| at.elapsed() < t)
+            .then(|| val.clone())
+    }
+
+    pub(crate) fn insert(&self, key: K, val: V) {
+        if let Ok(mut g) = self.map().lock() {
+            if g.len() >= self.max_entries {
+                g.clear();
+            }
+            g.insert(key, (val, Instant::now()));
+        }
     }
 }
 
-impl Drop for FfmpegSlotGuard {
-    fn drop(&mut self) {
-        let (lock, condvar) = ffmpeg_gate();
-        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *active -= 1;
-        condvar.notify_one();
+pub(crate) fn blake3_file_key(
+    canonical: &Path,
+    prefix: &[u8],
+    suffix: &[u8],
+) -> Option<(String, u64)> {
+    let (modified, size) = file_mtime_nanos_size(canonical)?;
+    let mut h = blake3::Hasher::new();
+    h.update(prefix);
+    h.update(canonical.to_string_lossy().as_bytes());
+    h.update(&size.to_le_bytes());
+    h.update(&modified.to_le_bytes());
+    h.update(suffix);
+    Some((h.finalize().to_hex().to_string(), size))
+}
+
+pub(crate) fn touch_atime_file(dir: &Path) {
+    let _ = std::fs::write(dir.join(".atime"), now_unix_secs().to_string());
+}
+
+pub(crate) fn next_temp_seq() -> u64 {
+    ATOMIC_PART_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Bounded blocking concurrency gate shared across ffmpeg, 7z and preview decode slots.
+pub(crate) struct SlotGate {
+    active: StdMutex<usize>,
+    cv: Condvar,
+}
+
+impl SlotGate {
+    pub(crate) const fn new() -> Self {
+        Self {
+            active: StdMutex::new(0),
+            cv: Condvar::new(),
+        }
     }
+
+    pub(crate) fn acquire(&'static self, limit: usize, wait: Duration) -> Option<SlotGuard> {
+        let mut active = lock_unpoison(&self.active);
+        let deadline = Instant::now() + wait;
+        while *active >= limit {
+            let rem = deadline.checked_duration_since(Instant::now())?;
+            active = self
+                .cv
+                .wait_timeout(active, rem)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        *active += 1;
+        Some(SlotGuard(self))
+    }
+}
+
+pub(crate) struct SlotGuard(&'static SlotGate);
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        let mut active = lock_unpoison(&self.0.active);
+        *active = active.saturating_sub(1);
+        self.0.cv.notify_one();
+    }
+}
+
+pub(crate) type FlightSignal = Arc<(StdMutex<bool>, Condvar)>;
+
+pub(crate) struct FlightGuard<K: Eq + Hash + Clone + 'static> {
+    map: &'static StdMutex<HashMap<K, FlightSignal>>,
+    key: K,
+    signal: FlightSignal,
+}
+
+impl<K: Eq + Hash + Clone + 'static> Drop for FlightGuard<K> {
+    fn drop(&mut self) {
+        lock_unpoison(self.map).remove(&self.key);
+        let (done, cv) = &*self.signal;
+        *lock_unpoison(done) = true;
+        cv.notify_all();
+    }
+}
+
+pub(crate) enum FlightTicket<K: Eq + Hash + Clone + 'static> {
+    Leader(FlightGuard<K>),
+    Follower(FlightSignal),
+}
+
+pub(crate) struct InFlightMap<K: Eq + Hash + Clone + 'static>(
+    OnceLock<StdMutex<HashMap<K, FlightSignal>>>,
+);
+
+impl<K: Eq + Hash + Clone + 'static> InFlightMap<K> {
+    pub(crate) const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    pub(crate) fn claim(&'static self, key: K) -> FlightTicket<K> {
+        let mutex = self.0.get_or_init(|| StdMutex::new(HashMap::new()));
+        let mut map = lock_unpoison(mutex);
+        if let Some(existing) = map.get(&key) {
+            return FlightTicket::Follower(Arc::clone(existing));
+        }
+        let signal = Arc::new((StdMutex::new(false), Condvar::new()));
+        map.insert(key.clone(), Arc::clone(&signal));
+        FlightTicket::Leader(FlightGuard {
+            map: mutex,
+            key,
+            signal,
+        })
+    }
+}
+
+pub(crate) fn wait_flight_signal(signal: &FlightSignal, timeout: Duration) -> bool {
+    let (done, cv) = &**signal;
+    let mut finished = lock_unpoison(done);
+    let deadline = Instant::now() + timeout;
+    while !*finished {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        finished = cv
+            .wait_timeout(finished, rem)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    true
+}
+
+pub(crate) struct AtomicFlagGuard(pub &'static AtomicBool);
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn spawn_cache_gc(
+    name: &str,
+    guard: AtomicFlagGuard,
+    f: impl FnOnce() + Send + 'static,
+) {
+    {
+        let _ = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let _guard = guard;
+                f();
+            });
+    }
+}
+
+pub(crate) fn try_enter_cache_gc(
+    in_flight: &'static AtomicBool,
+    periodic: Option<(&'static AtomicU64, u64)>,
+) -> Option<AtomicFlagGuard> {
+    let now = now_unix_secs();
+    if let Some((last_atom, interval)) = periodic {
+        let last = last_atom.load(Ordering::Relaxed);
+        if last > 0 && now.saturating_sub(last) < interval {
+            return None;
+        }
+    }
+    in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()?;
+    let guard = AtomicFlagGuard(in_flight);
+    if let Some((last_atom, interval)) = periodic {
+        let last = last_atom.load(Ordering::Relaxed);
+        if last > 0 && now.saturating_sub(last) < interval {
+            return None;
+        }
+        last_atom
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .ok()?;
+    }
+    Some(guard)
+}
+
+/// RAII cleanup guard for temporary staging files or directories.
+pub(crate) struct TempPathGuard {
+    path: PathBuf,
+    is_dir: bool,
+    active: bool,
+}
+
+impl TempPathGuard {
+    fn new(path: PathBuf, is_dir: bool) -> Self {
+        Self {
+            path,
+            is_dir,
+            active: true,
+        }
+    }
+    pub(crate) fn file(path: PathBuf) -> Self {
+        Self::new(path, false)
+    }
+    pub(crate) fn dir(path: PathBuf) -> Self {
+        Self::new(path, true)
+    }
+    pub(crate) fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if self.is_dir {
+            let _ = std::fs::remove_dir_all(&self.path);
+        } else {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub(crate) fn write_file_atomic(target: &Path, bytes: &[u8], windows_replace_retry: bool) -> bool {
+    let (Some(parent), Some(fname)) = (
+        target.parent(),
+        target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty()),
+    ) else {
+        return false;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let tmp = parent.join(format!(
+        "{fname}.part-{}-{}",
+        std::process::id(),
+        next_temp_seq()
+    ));
+    let published = std::fs::write(&tmp, bytes).is_ok() && {
+        if std::fs::rename(&tmp, target).is_ok() {
+            true
+        } else if cfg!(windows) && windows_replace_retry {
+            let _ = std::fs::remove_file(target);
+            std::fs::rename(&tmp, target).is_ok()
+        } else {
+            false
+        }
+    };
+    if !published {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    published
+}
+
+pub(crate) fn lru_target_bytes(max_bytes: u64, reserve_bytes: u64) -> u64 {
+    max_bytes
+        .saturating_mul(9)
+        .checked_div(10)
+        .unwrap_or(0)
+        .saturating_sub(reserve_bytes)
+}
+
+fn evict_lru_entries<F: FnMut(&Path) -> std::io::Result<()>>(
+    mut entries: Vec<(SystemTime, u64, PathBuf)>,
+    total: &mut u64,
+    target: u64,
+    mut remove: F,
+) -> usize {
+    if *total <= target {
+        return 0;
+    }
+    entries.sort_by_key(|(ts, _, _)| *ts);
+    let mut removed = 0usize;
+    for (_, size, path) in entries {
+        if *total <= target {
+            break;
+        }
+        if remove(&path).is_ok() {
+            *total = total.saturating_sub(size);
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Sweep stale `.part` leftovers and evict oldest files matching `ext` to stay
+/// within 90% of `max_bytes` minus `reserve_bytes`. Returns `(removed, remaining_bytes)`.
+pub(crate) fn cleanup_lru_files(
+    root: &Path,
+    max_depth: usize,
+    ext: &str,
+    max_bytes: u64,
+    reserve_bytes: u64,
+) -> std::io::Result<(usize, u64)> {
+    cleanup_lru_files_exts(root, max_depth, &[ext], max_bytes, reserve_bytes)
+}
+
+pub(crate) fn cleanup_lru_files_exts(
+    root: &Path,
+    max_depth: usize,
+    exts: &[&str],
+    max_bytes: u64,
+    reserve_bytes: u64,
+) -> std::io::Result<(usize, u64)> {
+    let trim_entries = max_bytes > 0;
+    let (mut total, mut entries, now) = (0u64, Vec::new(), SystemTime::now());
+    for entry in walkdir::WalkDir::new(root)
+        .max_depth(max_depth)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+    {
+        let name = entry.file_name().to_string_lossy();
+        if name.ends_with(".part") || name.contains(".part-") {
+            if entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= Duration::from_secs(300))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+            continue;
+        }
+        if !entry
+            .path()
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| exts.contains(&e))
+        {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let size = meta.len();
+        total = total.saturating_add(size);
+        if trim_entries {
+            entries.push((
+                meta.modified().unwrap_or(UNIX_EPOCH),
+                size,
+                entry.into_path(),
+            ));
+        }
+    }
+    if !trim_entries {
+        return Ok((0, total));
+    }
+    let removed = evict_lru_entries(
+        entries,
+        &mut total,
+        lru_target_bytes(max_bytes, reserve_bytes),
+        |p| std::fs::remove_file(p),
+    );
+    Ok((removed, total))
+}
+
+/// Evict least-recently-used subdirectories under `root` (by `.atime` / file mtime).
+pub(crate) fn cleanup_lru_dirs<F: FnMut(&Path) -> bool>(
+    root: &Path,
+    max_bytes: u64,
+    reserve_bytes: u64,
+    mut should_skip: F,
+) -> std::io::Result<usize> {
+    if max_bytes == 0 || !root.is_dir() {
+        return Ok(0);
+    }
+    let (mut total, mut dirs) = (0u64, Vec::new());
+    for entry in std::fs::read_dir(root)? {
+        let path = entry?.path();
+        if !path.is_dir() || should_skip(&path) {
+            continue;
+        }
+        let mut dir_size = 0u64;
+        let mut last_used = path
+            .join(".atime")
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(UNIX_EPOCH);
+        for meta in walkdir::WalkDir::new(&path)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|c| c.file_type().is_file())
+            .filter_map(|c| c.metadata().ok())
+        {
+            dir_size = dir_size.saturating_add(meta.len());
+            if let Ok(mtime) = meta.modified() {
+                last_used = last_used.max(mtime);
+            }
+        }
+        total = total.saturating_add(dir_size);
+        dirs.push((last_used, dir_size, path));
+    }
+    Ok(evict_lru_entries(
+        dirs,
+        &mut total,
+        lru_target_bytes(max_bytes, reserve_bytes),
+        |p| std::fs::remove_dir_all(p),
+    ))
+}
+
+pub(crate) fn read_bounded_and_drain<R: Read>(
+    mut reader: R,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader.by_ref().take(max_bytes).read_to_end(&mut buf)?;
+    let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    Ok(buf)
+}
+
+pub(crate) fn wait_child_until(
+    child: &mut Child,
+    deadline: Instant,
+    fixed_poll: Option<Duration>,
+) -> std::io::Result<Option<ExitStatus>> {
+    let mut polls = 0u32;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let step =
+            fixed_poll.unwrap_or_else(|| Duration::from_millis(if polls < 20 { 5 } else { 25 }));
+        polls = polls.saturating_add(1);
+        std::thread::sleep(step.min(deadline - now));
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum BoundedCmdError {
+    Spawn(std::io::Error),
+    MissingPipe,
+    TimedOut,
+    OutputTooLarge,
+    Io(std::io::Error),
+}
+
+impl BoundedCmdError {
+    pub(crate) fn into_anyhow(self, label: &str, timeout: Option<Duration>) -> anyhow::Error {
+        match self {
+            Self::Spawn(e) => anyhow::Error::new(e).context(format!("spawn {label}")),
+            Self::MissingPipe => anyhow!("missing child stdio pipe for {label}"),
+            Self::TimedOut => match timeout {
+                Some(t) => anyhow!("{label} timed out after {}s", t.as_secs()),
+                None => anyhow!("{label} timed out"),
+            },
+            Self::OutputTooLarge => anyhow!("{label} output exceeded size limit"),
+            Self::Io(e) => anyhow::Error::new(e).context(format!("wait for {label}")),
+        }
+    }
+}
+
+/// Spawn `cmd` with null stdin, piped stdout, and optional piped stderr (`max_stderr > 0`),
+/// enforce `timeout` and output bounds, and always kill+reap+join on every exit path.
+pub(crate) fn run_cmd_bounded(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout: u64,
+    max_stderr: u64,
+    strict_stdout_limit: bool,
+) -> std::result::Result<Output, BoundedCmdError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(if max_stderr > 0 {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    let mut child = cmd.spawn().map_err(BoundedCmdError::Spawn)?;
+    let Some(stdout_pipe) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(BoundedCmdError::MissingPipe);
+    };
+    let stderr_drain = if max_stderr > 0 {
+        let Some(stderr_pipe) = child.stderr.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(BoundedCmdError::MissingPipe);
+        };
+        Some(std::thread::spawn(move || {
+            read_bounded_and_drain(stderr_pipe, max_stderr)
+        }))
+    } else {
+        None
+    };
+
+    fn cleanup<T>(
+        child: &mut Child,
+        stdout_t: Option<std::thread::JoinHandle<T>>,
+        stderr_t: Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>>,
+    ) {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(t) = stdout_t {
+            let _ = t.join();
+        }
+        if let Some(t) = stderr_t {
+            let _ = t.join();
+        }
+    }
+
+    fn join_pipe(h: Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>>) -> Vec<u8> {
+        h.and_then(|t| t.join().ok())
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    }
+
+    let deadline = Instant::now() + timeout;
+    if strict_stdout_limit {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stdout_t = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let res = stdout_pipe.take(max_stdout + 1).read_to_end(&mut buf);
+            let _ = tx.send((buf, res));
+        });
+        let stdout = match rx.recv_timeout(timeout) {
+            Ok((buf, Ok(_))) if buf.len() as u64 <= max_stdout => buf,
+            other => {
+                cleanup(&mut child, Some(stdout_t), stderr_drain);
+                return Err(match other {
+                    Ok((_, Ok(_))) => BoundedCmdError::OutputTooLarge,
+                    Ok((_, Err(err))) => BoundedCmdError::Io(err),
+                    Err(_) => BoundedCmdError::TimedOut,
+                });
+            }
+        };
+        let status = match wait_child_until(&mut child, deadline, None) {
+            Ok(Some(s)) => s,
+            other => {
+                cleanup(&mut child, Some(stdout_t), stderr_drain);
+                return Err(match other {
+                    Err(err) => BoundedCmdError::Io(err),
+                    _ => BoundedCmdError::TimedOut,
+                });
+            }
+        };
+        let _ = stdout_t.join();
+        return Ok(Output {
+            status,
+            stdout,
+            stderr: join_pipe(stderr_drain),
+        });
+    }
+    let stdout_t = std::thread::spawn(move || read_bounded_and_drain(stdout_pipe, max_stdout));
+    match wait_child_until(&mut child, deadline, None) {
+        Ok(Some(status)) => Ok(Output {
+            status,
+            stdout: join_pipe(Some(stdout_t)),
+            stderr: join_pipe(stderr_drain),
+        }),
+        other => {
+            cleanup(&mut child, Some(stdout_t), stderr_drain);
+            Err(match other {
+                Err(err) => BoundedCmdError::Io(err),
+                _ => BoundedCmdError::TimedOut,
+            })
+        }
+    }
+}
+
+pub(crate) enum ZipReadErr {
+    IsDir,
+    TooLarge,
+    Io,
+}
+
+pub(crate) fn read_bounded_zip_file<R: Read>(
+    entry: &mut zip::read::ZipFile<'_, R>,
+    max_bytes: u64,
+) -> std::result::Result<Vec<u8>, ZipReadErr> {
+    if entry.is_dir() {
+        return Err(ZipReadErr::IsDir);
+    }
+    if entry.size() > max_bytes {
+        return Err(ZipReadErr::TooLarge);
+    }
+    let mut buf = Vec::with_capacity((entry.size() as usize).min(4 * 1024 * 1024));
+    entry
+        .by_ref()
+        .take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| ZipReadErr::Io)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(ZipReadErr::TooLarge);
+    }
+    Ok(buf)
+}
+
+// ---------------------------------------------------------------------------
+// FFmpeg slot gate, path resolution, HTTP file serving, SFW enforcement
+// ---------------------------------------------------------------------------
+
+static FFMPEG_GATE: SlotGate = SlotGate::new();
+
+fn ffmpeg_max_concurrency() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| env_parse_pos("FFMPEG_MAX_CONCURRENCY", 2))
+}
+
+/// Bounds concurrent ffmpeg child processes across every spawn site.
+pub(crate) struct FfmpegSlotGuard(#[allow(dead_code)] SlotGuard);
+
+impl FfmpegSlotGuard {
+    pub(crate) fn acquire_blocking() -> Result<Self> {
+        FFMPEG_GATE
+            .acquire(ffmpeg_max_concurrency(), FFMPEG_SLOT_WAIT)
+            .map(Self)
+            .ok_or_else(|| {
+                anyhow!(
+                    "ffmpeg concurrency slot busy for over {FFMPEG_SLOT_WAIT:?}; request rejected"
+                )
+            })
+    }
+}
+
+pub(crate) fn err_json(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Value) {
+    (status, json!({"error": msg.into()}))
 }
 
 fn normalize_slashes(path: &str) -> String {
     path.replace('\\', "/")
 }
 
-/// Comparison key for "is this walked path the same stored path?".
-///
-/// Two differences between a stored path and one the OS walk renders have to be
-/// folded away, and a byte comparison missed the same file because of both: the
-/// verbatim prefix `WalkDir` yields on Windows (`//?/d:/…`) and the case of the
-/// drive letter (`D:/…` in the database, `d:/…` from the process). Missing either
-/// one made the loose-file walk move a file the item pass had just refused.
-/// Windows paths fold fully (NTFS is case-insensitive); on Linux nothing is
-/// case-folded, because there two paths that differ in case are two files.
 fn path_key(path: &str) -> String {
     let normalized = normalize_slashes(path);
-    let normalized = normalized
-        .strip_prefix("//?/")
-        .unwrap_or(&normalized)
-        .to_string();
+    let plain = normalized.strip_prefix("//?/").unwrap_or(&normalized);
     #[cfg(windows)]
     {
-        normalized.to_lowercase()
+        plain.to_lowercase()
     }
     #[cfg(not(windows))]
     {
-        normalized
+        plain.to_string()
     }
 }
 
@@ -132,27 +837,32 @@ fn capture_character_ref_snapshot(
     conn: &rusqlite::Connection,
     item_id: i64,
 ) -> Result<(String, String)> {
-    let mut tag_refs = Vec::new();
-    let mut non_tag_ids = Vec::new();
-    let mut stmt = conn.prepare("SELECT id, character_id, embedding, embedding_dim, embedding_model_repo_id, embedding_model_variant, embedding_model_file, embedding_updated_at, source_type, created_at FROM character_references WHERE item_id=? ORDER BY id")?;
-    let rows = stmt.query_map([item_id], |row| {
-        let id: i64 = row.get(0)?;
-        let source: String = row.get(8)?;
-        let value = json!({
-            "character_id": row.get::<_, i64>(1)?,
-            "embedding": row.get::<_, Vec<u8>>(2)?,
-            "embedding_dim": row.get::<_, i64>(3)?,
-            "embedding_model_repo_id": row.get::<_, String>(4)?,
-            "embedding_model_variant": row.get::<_, String>(5)?,
-            "embedding_model_file": row.get::<_, String>(6)?,
-            "embedding_updated_at": row.get::<_, Option<f64>>(7)?,
-            "source_type": source,
-            "created_at": row.get::<_, f64>(9)?,
-        });
-        Ok((id, value))
-    })?;
-    for row in rows {
-        let (id, value) = row?;
+    let rows = query_all(
+        conn,
+        "SELECT id, character_id, embedding, embedding_dim, embedding_model_repo_id,
+                embedding_model_variant, embedding_model_file, embedding_updated_at,
+                source_type, created_at
+         FROM character_references WHERE item_id=? ORDER BY id",
+        [item_id],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                json!({
+                    "character_id": row.get::<_, i64>(1)?,
+                    "embedding": row.get::<_, Vec<u8>>(2)?,
+                    "embedding_dim": row.get::<_, i64>(3)?,
+                    "embedding_model_repo_id": row.get::<_, String>(4)?,
+                    "embedding_model_variant": row.get::<_, String>(5)?,
+                    "embedding_model_file": row.get::<_, String>(6)?,
+                    "embedding_updated_at": row.get::<_, Option<f64>>(7)?,
+                    "source_type": row.get::<_, String>(8)?,
+                    "created_at": row.get::<_, f64>(9)?,
+                }),
+            ))
+        },
+    )?;
+    let (mut tag_refs, mut non_tag_ids) = (Vec::new(), Vec::new());
+    for (id, value) in rows {
         if value["source_type"] == "tag_single" {
             tag_refs.push(value);
         } else {
@@ -165,42 +875,19 @@ fn capture_character_ref_snapshot(
     ))
 }
 
-fn real_media_roots(roots: &MediaRoots) -> Vec<String> {
-    roots.allowed_roots()
-}
-
 fn cached_canonical_root(root: &str) -> Option<PathBuf> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::Instant;
-
-    const TTL: std::time::Duration = std::time::Duration::from_secs(15);
-    static CACHE: OnceLock<Mutex<HashMap<String, (PathBuf, Instant)>>> = OnceLock::new();
-    let mutex = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(16)));
-    if let Ok(guard) = mutex.lock() {
-        if let Some((canon, at)) = guard.get(root) {
-            if at.elapsed() < TTL {
-                return Some(canon.clone());
-            }
-        }
+    static CACHE: BoundedTtlCache<String, PathBuf> =
+        BoundedTtlCache::new(128, Some(Duration::from_secs(15)));
+    if let Some(canon) = CACHE.get(root) {
+        return Some(canon);
     }
     let canon = safe_canonicalize(Path::new(root)).ok()?;
-    if let Ok(mut guard) = mutex.lock() {
-        if guard.len() >= 128 {
-            guard.clear();
-        }
-        guard.insert(root.to_string(), (canon.clone(), Instant::now()));
-    }
+    CACHE.insert(root.to_string(), canon.clone());
     Some(canon)
 }
 
 fn is_canonical_under_allowed_root(canon: &Path, allowed: &[String]) -> bool {
     let logical = normalize_slashes(&canon.to_string_lossy());
-    // A canonical Windows path carries the `\\?\` verbatim prefix. Roots that
-    // answer the final-path query are canonicalized the same way and compare with
-    // the prefix; a root that cannot be canonicalized - a virtual alias, or any
-    // root on a volume that refuses the query, such as the ImDisk RamDisk - is
-    // configured in plain form, so that case compares without it.
     let logical_plain = logical.strip_prefix("//?/").unwrap_or(&logical);
     allowed.iter().any(|root| {
         if let Some(root_canon) = cached_canonical_root(root) {
@@ -215,19 +902,14 @@ fn is_canonical_under_allowed_root(canon: &Path, allowed: &[String]) -> bool {
     })
 }
 
-/// Resolve a media path only if it is under configured media roots / real mappings.
-///
-/// Mirrors Python `_is_path_allowed` / `_resolve_allowed_path` safety: never serve
-/// arbitrary host files (e.g. `/etc/hosts`, `C:\\Windows\\...`).
+/// Resolve a media path only if it lies under configured authorized media roots.
 pub fn resolve_allowed_path(path: &str, roots: &MediaRoots) -> Result<PathBuf> {
     let cleaned = normalize_slashes(path.trim());
     if cleaned.is_empty() || cleaned.split('/').any(|part| part == "..") {
         return Err(anyhow!("path not allowed"));
     }
-    let allowed = real_media_roots(roots);
-
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(2);
-    // Map virtual roots to real paths via MediaRoots (single env parse at startup).
+    let allowed = roots.allowed_roots();
+    let mut candidates = Vec::with_capacity(2);
     if let Ok(mapped) = roots.map_to_real(&cleaned) {
         candidates.push(mapped);
     }
@@ -235,40 +917,27 @@ pub fn resolve_allowed_path(path: &str, roots: &MediaRoots) -> Result<PathBuf> {
     if candidates.first() != Some(&fallback) {
         candidates.push(fallback);
     }
-
     for cand in candidates {
         let Ok(canonical) = safe_canonicalize(&cand) else {
             continue;
         };
-        if is_persistent_data_path(&canonical) {
-            continue;
-        }
-        if is_canonical_under_allowed_root(&canonical, &allowed) && canonical.is_file() {
-            // Callers must use this verified path rather than resolving the
-            // user-supplied path a second time after the allowlist check.
+        if !is_persistent_data_path(&canonical)
+            && is_canonical_under_allowed_root(&canonical, &allowed)
+            && canonical.is_file()
+        {
             return Ok(canonical);
         }
     }
     Err(anyhow!("file not found or not allowed"))
 }
 
-/// Content types the browser may render inline. Media directories are
-/// user-writable, so only whitelisted image/video/audio extensions keep a
-/// renderable type; everything else (HTML family, SVG, XML, unknown binaries)
-/// is served as `application/octet-stream` with `Content-Disposition:
-/// attachment`, so a planted `.html`/`.svg` can never execute script in this
-/// app's origin.
+/// Whitelist renderable image/video/audio types; force all other types to attachment download.
 pub fn inline_media_headers(full: &Path) -> (String, Option<String>) {
     const INLINE_AUDIO: &[&str] = &["mp3", "m4a", "aac", "ogg", "oga", "opus", "wav", "flac"];
-    let name = full
-        .file_name()
-        .map(|value| value.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    let category = media_type_for_file(&name);
-    if category == Some("image")
-        || category == Some("video")
-        || INLINE_AUDIO.contains(&ext.as_str())
+    let name = path_file_name_string(full);
+    let ext = name.rsplit('.').next().unwrap_or("");
+    if matches!(media_type_for_file(&name), Some("image" | "video"))
+        || INLINE_AUDIO.iter().any(|a| a.eq_ignore_ascii_case(ext))
     {
         let mime = mime_guess::from_path(full)
             .first_or_octet_stream()
@@ -294,15 +963,6 @@ pub fn attachment_disposition(name: &str) -> String {
     format!("attachment; filename=\"{fallback}\"")
 }
 
-/// One open handle together with the metadata read *from that handle*.
-///
-/// The length and the bytes have to come from the same `open`. Taking the
-/// length from a `metadata(path)` call and then opening the path again lets a
-/// replacement land between the two calls, and the response then describes a
-/// file whose bytes it is not reading: a `Content-Length` that does not match
-/// the body, or a `206` that streams the tail of a different version. The
-/// validator has the same requirement — an `ETag` derived from path metadata
-/// would be a claim about a file that may already be gone.
 struct OpenedMedia {
     file: File,
     len: u64,
@@ -321,23 +981,14 @@ impl OpenedMedia {
     }
 }
 
-/// A strong validator over the length and the modification time, so a
-/// same-size replacement at a different time is still a different version.
-///
-/// The frontend's own cache key is `size-mtime` at one-second resolution, which
-/// is why a same-size replacement inside the same second produces a
-/// byte-identical URL. The validator is what lets the client revalidate that
-/// URL instead of trusting it, and `If-Range` is what stops a range request
-/// from splicing two versions together.
 fn media_etag(len: u64, modified: Option<SystemTime>) -> String {
     let stamp = modified
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|delta| delta.as_nanos())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("\"{:x}-{:x}\"", len, stamp)
+    format!("\"{len:x}-{stamp:x}\"")
 }
 
-/// Format an instant as an HTTP-date (RFC 9110 §5.6.7 IMF-fixdate).
 fn http_date(time: SystemTime) -> String {
     let moment: chrono::DateTime<chrono::Utc> = time.into();
     moment.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
@@ -346,82 +997,45 @@ fn http_date(time: SystemTime) -> String {
 fn parse_http_date(value: &str) -> Option<SystemTime> {
     chrono::DateTime::parse_from_rfc2822(value.trim())
         .ok()
-        .map(|parsed| parsed.with_timezone(&chrono::Utc).into())
+        .map(|p| p.with_timezone(&chrono::Utc).into())
 }
 
-/// Whether the request's conditional headers say the client already holds this
-/// version, which is answered `304` rather than with a body.
-///
-/// `If-None-Match` wins when both are present, because it is the field that can
-/// tell two same-second revisions apart; `If-Modified-Since` is only consulted
-/// on its own, and a date it cannot parse is not a match.
+fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
 fn not_modified_since(headers: &HeaderMap, etag: &str, modified: Option<SystemTime>) -> bool {
-    if let Some(value) = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-    {
+    if let Some(value) = header_str(headers, header::IF_NONE_MATCH) {
         let value = value.trim();
-        if value == "*" {
-            return true;
-        }
-        // Weak comparison is the correct one here: `If-None-Match` only asks
-        // whether the representation is the same one.
-        return value.split(',').any(|candidate| {
-            let candidate = candidate.trim();
-            candidate.strip_prefix("W/").unwrap_or(candidate) == etag
-        });
+        return value == "*"
+            || value
+                .split(',')
+                .any(|c| c.trim().strip_prefix("W/").unwrap_or(c.trim()) == etag);
     }
-    let (Some(value), Some(modified)) = (
-        headers
-            .get(header::IF_MODIFIED_SINCE)
-            .and_then(|value| value.to_str().ok()),
-        modified,
-    ) else {
+    let (Some(value), Some(modified)) = (header_str(headers, header::IF_MODIFIED_SINCE), modified)
+    else {
         return false;
     };
-    // The comparison is at one-second resolution because that is the resolution
-    // of the field, so "not newer than" is the condition.
     parse_http_date(value).is_some_and(|since| {
-        modified
+        !modified
             .duration_since(since)
-            .map_or(true, |elapsed| elapsed < Duration::from_secs(1))
+            .is_ok_and(|elapsed| elapsed >= Duration::from_secs(1))
     })
 }
 
-/// Whether an `If-Range` still names the current version.
-///
-/// A range is only answered when this holds; otherwise the whole body is sent,
-/// because a `206` built from a validator that no longer matches would stitch
-/// the client's old copy to bytes from the new one.
 fn if_range_allows(value: &str, etag: &str, modified: Option<SystemTime>) -> bool {
     let value = value.trim();
     if value.starts_with('"') || value.starts_with("W/") {
-        // The field requires a strong comparison, so a weak validator never
-        // authorises a partial response.
         return !value.starts_with("W/") && value == etag;
     }
-    match (parse_http_date(value), modified) {
-        // Unlike If-Modified-Since, If-Range requires an exact date match at
-        // HTTP's second resolution. Neither an older nor a future date matches.
-        (Some(since), Some(modified)) => modified
-            .duration_since(since)
-            .is_ok_and(|elapsed| elapsed < Duration::from_secs(1)),
-        _ => false,
-    }
+    matches!(
+        (parse_http_date(value), modified),
+        (Some(since), Some(m)) if m.duration_since(since).is_ok_and(|e| e < Duration::from_secs(1))
+    )
 }
 
-/// Build the response for an already-open media file.
-///
-/// One constructor decides `200` / `206` / `304` for every media route, and the
-/// validator it emits and the range it answers both come from the same handle,
-/// so a response cannot describe one version of a file while streaming another.
-/// Stream media in 64-128 KiB chunks (clamped to the transfer length) instead
-/// of `ReaderStream`'s 4 KiB default, cutting blocking-pool read hops by 16-32x
-/// on video and large-image transfers.
 fn stream_chunk_capacity(total_bytes: u64) -> usize {
-    const MIN_CHUNK: u64 = 4 * 1024;
-    const MAX_CHUNK: u64 = 128 * 1024;
-    total_bytes.clamp(MIN_CHUNK, MAX_CHUNK) as usize
+    total_bytes.clamp(4 * 1024, 128 * 1024) as usize
 }
 
 async fn file_response(
@@ -432,7 +1046,7 @@ async fn file_response(
     allow_ranges: bool,
 ) -> Result<Response, (StatusCode, Value)> {
     let OpenedMedia {
-        file,
+        mut file,
         len,
         modified,
     } = opened;
@@ -440,55 +1054,46 @@ async fn file_response(
     let last_modified = modified.map(http_date);
 
     if not_modified_since(headers, &etag, modified) {
-        let mut builder = Response::builder()
+        let mut b = Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, &etag);
-        if let Some(value) = &last_modified {
-            builder = builder.header(header::LAST_MODIFIED, value);
+        if let Some(v) = &last_modified {
+            b = b.header(header::LAST_MODIFIED, v);
         }
-        return builder.body(Body::empty()).map_err(internal);
+        return b.body(Body::empty()).map_err(internal);
     }
 
-    // A range is honoured only when the client is not also asking us to check
-    // it first, or when the check still passes.
-    let range = match headers
-        .get(header::RANGE)
-        .and_then(|value| value.to_str().ok())
-    {
-        Some(value) if allow_ranges => {
-            match headers
-                .get(header::IF_RANGE)
-                .and_then(|value| value.to_str().ok())
-            {
-                Some(if_range) if !if_range_allows(if_range, &etag, modified) => None,
-                _ => Some(value),
-            }
+    let range = allow_ranges
+        .then(|| header_str(headers, header::RANGE))
+        .flatten()
+        .filter(|_| {
+            header_str(headers, header::IF_RANGE)
+                .is_none_or(|ir| if_range_allows(ir, &etag, modified))
+        });
+
+    let base_headers = |status: StatusCode, content_len: u64| {
+        let mut b = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::ETAG, &etag)
+            .header(header::CONTENT_LENGTH, content_len);
+        if let Some(v) = &last_modified {
+            b = b.header(header::LAST_MODIFIED, v);
         }
-        _ => None,
+        if let Some(name) = disposition {
+            b = b.header(header::CONTENT_DISPOSITION, attachment_disposition(name));
+        }
+        b
     };
 
     if let Some(value) = range {
         match parse_bytes_range(value, len) {
             ParsedRange::Satisfiable(start, end) => {
-                let mut file = file;
-                use tokio::io::{AsyncSeekExt, SeekFrom};
                 file.seek(SeekFrom::Start(start)).await.map_err(internal)?;
                 let take = end - start + 1;
-                let mut builder = Response::builder()
-                    .status(StatusCode::PARTIAL_CONTENT)
-                    .header(header::CONTENT_TYPE, mime)
-                    .header(header::ACCEPT_RANGES, "bytes")
-                    .header(header::ETAG, &etag)
+                return base_headers(StatusCode::PARTIAL_CONTENT, take)
                     .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"))
-                    .header(header::CONTENT_LENGTH, take);
-                if let Some(value) = &last_modified {
-                    builder = builder.header(header::LAST_MODIFIED, value);
-                }
-                if let Some(name) = disposition {
-                    builder =
-                        builder.header(header::CONTENT_DISPOSITION, attachment_disposition(name));
-                }
-                return builder
                     .body(Body::from_stream(ReaderStream::with_capacity(
                         file.take(take),
                         stream_chunk_capacity(take),
@@ -505,31 +1110,27 @@ async fn file_response(
                     ))
                     .map_err(internal);
             }
-            // RFC 9110 §14.2: a `Range` the server does not understand, or does
-            // not support, is *ignored* — so this falls through to the full
-            // body rather than answering 416 for a request we could serve.
             ParsedRange::Ignored => {}
         }
     }
 
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::ETAG, &etag)
-        .header(header::CONTENT_LENGTH, len);
-    if let Some(value) = &last_modified {
-        builder = builder.header(header::LAST_MODIFIED, value);
-    }
-    if let Some(name) = disposition {
-        builder = builder.header(header::CONTENT_DISPOSITION, attachment_disposition(name));
-    }
-    builder
+    base_headers(StatusCode::OK, len)
         .body(Body::from_stream(ReaderStream::with_capacity(
             file,
             stream_chunk_capacity(len),
         )))
         .map_err(internal)
+}
+
+async fn open_and_serve_file(
+    full: &Path,
+    headers: &HeaderMap,
+) -> Result<Response, (StatusCode, Value)> {
+    let opened = OpenedMedia::open(full)
+        .await
+        .map_err(|e| err_json(StatusCode::NOT_FOUND, e.to_string()))?;
+    let (mime, disposition) = inline_media_headers(full);
+    file_response(opened, &mime, disposition.as_deref(), headers, true).await
 }
 
 pub async fn serve_file_response(
@@ -538,121 +1139,78 @@ pub async fn serve_file_response(
     headers: &HeaderMap,
 ) -> Result<Response, (StatusCode, Value)> {
     let full = resolve_allowed_path(path, roots)
-        .map_err(|e| (StatusCode::NOT_FOUND, json!({"error": e.to_string()})))?;
-    let opened = OpenedMedia::open(&full)
-        .await
-        .map_err(|e| (StatusCode::NOT_FOUND, json!({"error": e.to_string()})))?;
-    let (mime, disposition) = inline_media_headers(&full);
-    file_response(opened, &mime, disposition.as_deref(), headers, true).await
+        .map_err(|e| err_json(StatusCode::NOT_FOUND, e.to_string()))?;
+    open_and_serve_file(&full, headers).await
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum ParsedRange {
-    /// Inclusive (start, end) byte range inside the body.
     Satisfiable(u64, u64),
-    /// A well-formed `bytes=` range this representation cannot satisfy:
-    /// out of bounds, or a suffix of zero. Answered `416` with
-    /// `Content-Range: bytes */len` — the only case RFC 9110 §14.4 reserves
-    /// that status for.
     Unsatisfiable,
-    /// A `Range` the server does not understand or does not support: another
-    /// unit, a malformed field, or a multi-part set. RFC 9110 §14.2 requires
-    /// these to be *ignored*, so the request is answered with the full body.
-    /// A client that asks for something we cannot parse is still asking for the
-    /// file, and 416 would deny it the bytes it could have had.
     Ignored,
 }
 
 fn parse_bytes_range(header: &str, len: u64) -> ParsedRange {
-    let header = header.trim();
-    // An empty field, or one naming a unit we do not implement, is ignored.
-    let Some(rest) = header.strip_prefix("bytes=") else {
+    let Some((first, last)) = header
+        .trim()
+        .strip_prefix("bytes=")
+        .filter(|r| !r.contains(','))
+        .and_then(|r| r.split_once('-'))
+    else {
         return ParsedRange::Ignored;
     };
-    // Multi-range responses are not supported. A set of ranges is still a
-    // request this server can answer in full, so it is ignored rather than
-    // refused.
-    if rest.contains(',') {
-        return ParsedRange::Ignored;
-    }
-    let Some((first, last)) = rest.split_once('-') else {
-        return ParsedRange::Ignored;
-    };
-    // HTTP byte positions are 1*DIGIT; Rust's integer parser also accepts a
-    // leading '+', which must not turn a malformed Range into a partial body.
     if !first
         .bytes()
         .chain(last.bytes())
-        .all(|byte| byte.is_ascii_digit())
+        .all(|b| b.is_ascii_digit())
     {
         return ParsedRange::Ignored;
     }
     if first.is_empty() {
-        // Suffix form `bytes=-N`: the final N bytes. A suffix of zero is a
-        // well-formed request for nothing, so it is unsatisfiable rather than
-        // malformed.
-        let Ok(suffix) = last.parse::<u64>() else {
-            return ParsedRange::Ignored;
+        return match last.parse::<u64>() {
+            Ok(0) => ParsedRange::Unsatisfiable,
+            Ok(_) if len == 0 => ParsedRange::Unsatisfiable,
+            Ok(suffix) => ParsedRange::Satisfiable(len.saturating_sub(suffix), len - 1),
+            Err(_) => ParsedRange::Ignored,
         };
-        if suffix == 0 || len == 0 {
-            return ParsedRange::Unsatisfiable;
-        }
-        return ParsedRange::Satisfiable(len.saturating_sub(suffix), len - 1);
     }
     let Ok(start) = first.parse::<u64>() else {
         return ParsedRange::Ignored;
     };
     let end = if last.is_empty() {
         len.saturating_sub(1)
-    } else {
-        let Ok(end) = last.parse::<u64>() else {
+    } else if let Ok(end) = last.parse::<u64>() {
+        if start > end {
             return ParsedRange::Ignored;
-        };
+        }
         end
-    };
-    // Validate explicit endpoints before checking file bounds: bytes=20-10
-    // is malformed even for a ten-byte file. An open-ended range has no
-    // explicit last position, so its clamped end must not trigger this check.
-    if !last.is_empty() && start > end {
+    } else {
         return ParsedRange::Ignored;
-    }
+    };
     if len == 0 || start >= len {
-        return ParsedRange::Unsatisfiable;
+        ParsedRange::Unsatisfiable
+    } else {
+        ParsedRange::Satisfiable(start, end.min(len - 1))
     }
-    ParsedRange::Satisfiable(start, end.min(len - 1))
 }
 
 fn internal<E: std::fmt::Display>(e: E) -> (StatusCode, Value) {
-    // Details (including server paths) stay in the process log; the response
-    // body is generic so absolute paths never leak to clients.
     log_error!("media request failed: {e}");
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        json!({"error": "internal server error"}),
-    )
+    err_json(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
 }
 
-pub async fn serve_text(path: &str, roots: &MediaRoots) -> Result<Value, (StatusCode, Value)> {
+fn serve_text_blocking(path: &str, roots: &MediaRoots) -> Result<Value, (StatusCode, Value)> {
     let full = resolve_allowed_path(path, roots)
-        .map_err(|e| (StatusCode::NOT_FOUND, json!({"error": e.to_string()})))?;
-    let name = full
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
+        .map_err(|e| err_json(StatusCode::NOT_FOUND, e.to_string()))?;
+    let name = path_file_name_string(&full);
     if media_type_for_file(&name) != Some("text") {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            json!({"error": "not a text media file"}),
-        ));
+        return Err(err_json(StatusCode::BAD_REQUEST, "not a text media file"));
     }
-    let size = tokio::fs::metadata(&full).await.map_err(internal)?.len();
+    let file = std::fs::File::open(&full).map_err(internal)?;
+    let size = file.metadata().map_err(internal)?.len();
     let mut body = Vec::with_capacity(size.min(TEXT_PREVIEW_MAX_BYTES + 1) as usize);
-    File::open(&full)
-        .await
-        .map_err(internal)?
-        .take(TEXT_PREVIEW_MAX_BYTES + 1)
+    file.take(TEXT_PREVIEW_MAX_BYTES + 1)
         .read_to_end(&mut body)
-        .await
         .map_err(internal)?;
     let truncated = body.len() as u64 > TEXT_PREVIEW_MAX_BYTES;
     body.truncate(TEXT_PREVIEW_MAX_BYTES as usize);
@@ -663,19 +1221,27 @@ pub async fn serve_text(path: &str, roots: &MediaRoots) -> Result<Value, (Status
     }))
 }
 
+pub async fn serve_text(path: &str, roots: &MediaRoots) -> Result<Value, (StatusCode, Value)> {
+    serve_text_offloaded(path, roots).await
+}
+
 fn path_variants(path: &str, full: &Path, roots: &MediaRoots) -> Vec<String> {
     let mut out = Vec::new();
-    let full_norm = normalize_slashes(&full.to_string_lossy());
+    let mut push = |cand: String| {
+        if !cand.is_empty() && !out.iter().any(|v| v == &cand) {
+            out.push(cand);
+        }
+    };
+    let full_raw = full.to_string_lossy().into_owned();
+    let full_norm = normalize_slashes(&full_raw);
     let path_norm = normalize_slashes(path);
-    for candidate in [
+    for c in [
         path.to_string(),
-        full.to_string_lossy().to_string(),
+        full_raw,
         path_norm.clone(),
         full_norm.clone(),
     ] {
-        if !candidate.is_empty() && !out.iter().any(|v| v == &candidate) {
-            out.push(candidate);
-        }
+        push(c);
     }
     for (i, virtual_root) in roots.roots.iter().enumerate() {
         let virt = normalize_slashes(virtual_root)
@@ -691,38 +1257,58 @@ fn path_variants(path: &str, full: &Path, roots: &MediaRoots) -> Vec<String> {
             continue;
         }
         if let Some(suffix) = full_norm.strip_prefix(&real).filter(|s| s.starts_with('/')) {
-            let mapped_virt = format!("{virt}{suffix}");
-            if !out.iter().any(|v| v == &mapped_virt) {
-                out.push(mapped_virt);
-            }
+            push(format!("{virt}{suffix}"));
         }
         if let Some(suffix) = path_norm.strip_prefix(&virt).filter(|s| s.starts_with('/')) {
-            let mapped_real = format!("{real}{suffix}");
-            if !out.iter().any(|v| v == &mapped_real) {
-                out.push(mapped_real);
-            }
+            push(format!("{real}{suffix}"));
         }
     }
     out
+}
+
+/// Enforce server-side SFW privacy filtering on a media path and all root variants.
+pub fn check_media_path_sfw(
+    conn: &rusqlite::Connection,
+    path: &str,
+    roots: &MediaRoots,
+) -> std::result::Result<(), (StatusCode, Value)> {
+    let settings = crate::sfw_filter::load_sfw_settings(conn).map_err(internal)?;
+    if !settings.enabled {
+        return Ok(());
+    }
+    let check_one = |p: &str| -> std::result::Result<(), (StatusCode, Value)> {
+        if !crate::sfw_filter::check_path_allowed_in_sfw(conn, p).map_err(internal)? {
+            return Err(err_json(
+                StatusCode::FORBIDDEN,
+                "item is hidden by SFW safety mode",
+            ));
+        }
+        Ok(())
+    };
+    check_one(path)?;
+    if let Ok(full) = resolve_allowed_path(path, roots) {
+        for variant in path_variants(path, &full, roots) {
+            if variant != path {
+                check_one(&variant)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn lookup_active_item_id(conn: &rusqlite::Connection, variants: &[String]) -> Result<Option<i64>> {
     if variants.is_empty() {
         return Ok(None);
     }
-    let placeholders = variants.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let sql =
-        format!("SELECT id FROM items WHERE missing=0 AND file_path IN ({placeholders}) LIMIT 1");
-    let mut stmt = conn.prepare(&sql)?;
-    let params: Vec<&dyn rusqlite::types::ToSql> = variants
-        .iter()
-        .map(|v| v as &dyn rusqlite::types::ToSql)
-        .collect();
-    match stmt.query_row(params.as_slice(), |r| r.get::<_, i64>(0)) {
-        Ok(id) => Ok(Some(id)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+    let sql = format!(
+        "SELECT id FROM items WHERE missing=0 AND file_path IN ({}) LIMIT 1",
+        sql_placeholders(variants.len())
+    );
+    Ok(query_opt_val(
+        conn,
+        &sql,
+        rusqlite::params_from_iter(variants.iter()),
+    )?)
 }
 
 #[path = "media_serve_recycle.rs"]
@@ -731,14 +1317,16 @@ mod recycle_ops;
 #[path = "media_serve_video.rs"]
 mod video_ops;
 
-// Re-exports keep the pre-split `crate::media_serve::…` names unchanged.
 pub(crate) use recycle_ops::*;
+pub use recycle_ops::{
+    delete_folder_to_recycle, delete_item_to_recycle, delete_item_to_recycle_with_ctx,
+    delete_to_recycle,
+};
 pub(crate) use video_ops::*;
-// The library root re-exports these as part of the crate API (lib.rs), so they
-// must stay `pub` across the split instead of stopping at the crate boundary.
-pub use recycle_ops::{delete_folder_to_recycle, delete_item_to_recycle, delete_to_recycle};
 pub use video_ops::{
-    content_hash_allowed, preview_jpeg_allowed, serve_transcoded_hls, serve_transcoded_hls_segment,
-    serve_video_compatible, serve_video_hls, start_video_transcode, video_frame_jpeg,
+    content_hash_allowed, get_video_stream_info, preview_jpeg_allowed, preview_webp_allowed,
+    serve_file_response_offloaded, serve_text_offloaded, serve_transcoded_hls,
+    serve_transcoded_hls_segment, serve_video_compatible, serve_video_hls, serve_video_subtitle,
+    start_video_transcode, validate_video_frame_timestamp, video_frame_jpeg,
     video_transcode_status,
 };

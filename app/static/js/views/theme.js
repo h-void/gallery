@@ -2,7 +2,7 @@
 // Supports light, dark, and auto (system preference) with zero FOUC and
 // dynamic mobile theme-color sync.
 
-import { state } from '../store.js';
+import { state, storage } from '../store.js';
 import { $ } from '../utils.js';
 
 export const THEME_STORAGE_KEY = 'gallery.theme';
@@ -78,10 +78,8 @@ export function setThemeMode(mode, persist = false) {
   const resolved = getResolvedTheme(normalized);
   applyTheme(resolved);
 
-  if (persist && typeof localStorage !== 'undefined') {
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, normalized);
-    } catch (e) {}
+  if (persist) {
+    storage.set(THEME_STORAGE_KEY, normalized);
   }
   return normalized;
 }
@@ -93,12 +91,7 @@ export function toggleTheme() {
 }
 
 export function initTheme() {
-  let saved = null;
-  if (typeof localStorage !== 'undefined') {
-    try {
-      saved = localStorage.getItem(THEME_STORAGE_KEY);
-    } catch (e) {}
-  }
+  const saved = storage.get(THEME_STORAGE_KEY, null);
 
   const mode = normalizeThemeMode(saved);
   setThemeMode(mode, false);

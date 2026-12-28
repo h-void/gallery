@@ -8,12 +8,38 @@ use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OptionalE
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::db::{escape_like, sql_placeholders};
 use crate::folder_tree::normalize_folder;
-use crate::item_detail::ItemDetailRow;
-use crate::item_detail_tags::ItemDetailTagRow;
+use crate::item_detail::{ItemDetailRow, ItemDetailTagRow};
 use crate::media_roots::split_csv;
 use crate::tags::compare_tag_order;
 use crate::DEFAULT_LIMIT;
+
+#[derive(Clone, Debug, Default)]
+pub struct ItemsPageQuery<'a> {
+    pub artist_id: Option<i64>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+    pub sort: Option<&'a str>,
+    pub media_type: Option<&'a str>,
+    pub folder: Option<&'a str>,
+    pub date_from: Option<&'a str>,
+    pub date_to: Option<&'a str>,
+    pub image_only: Option<bool>,
+    pub untagged: Option<bool>,
+    pub tag_id: Option<i64>,
+    pub duplicates_only: Option<bool>,
+    pub tag_names: Option<&'a str>,
+    pub search: Option<&'a str>,
+    pub search_tags_only: bool,
+    pub favorite_only: Option<bool>,
+    pub inbox: Option<bool>,
+    pub undated: Option<bool>,
+    pub cursor: Option<&'a str>,
+    pub cursor_mode: bool,
+    pub advanced: Option<&'a crate::tag_taxonomy::AdvancedItemFilters>,
+    pub random_seed: Option<u64>,
+}
 
 struct CachedItemCount {
     total: i64,
@@ -136,6 +162,645 @@ fn query_filtered_item_count(
     }
 }
 
+fn query_cached_custom_count(
+    cache_tag: &str,
+    cache_params: &[SqlValue],
+    query_fn: impl FnOnce() -> Result<i64>,
+) -> Result<i64> {
+    {
+        let cache = ITEM_COUNT_CACHE.get_or_init(ItemCountCache::new);
+        cache.get_or_query(cache_tag, cache_params, query_fn)
+    }
+}
+
+struct CachedDistinctTagNames {
+    names: Vec<String>,
+    epoch: u64,
+}
+
+static DISTINCT_TAG_NAMES_CACHE: OnceLock<Mutex<Option<CachedDistinctTagNames>>> = OnceLock::new();
+const MAX_CACHED_DISTINCT_TAG_NAMES: usize = 65_536;
+
+#[derive(Clone, Debug)]
+enum MatchedTags {
+    Empty,
+    /// Per-artist matched tag IDs (all owned by `artist_id`), or global
+    /// fallback when >256 distinct tag names match.
+    Ids(Vec<i64>),
+    /// Distinct tag names matching `query` across all artists (<=256 names).
+    GlobalNames(Vec<String>),
+}
+
+impl MatchedTags {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum FtsSearchPlan {
+    /// Zero items in the library contain the queried substring.
+    Empty,
+    /// Exact FTS5 trigram / 2-char-vocab match (`detail=full`,
+    /// `case_sensitive 1` over ASCII-lowercased text): zero false positives and
+    /// zero false negatives relative to SQLite ASCII-case-insensitive `LIKE`.
+    Match {
+        match_expr: String,
+        est_hits: i64,
+        artist_scoped: bool,
+        exact: bool,
+    },
+    /// Fall back to raw SQL `LIKE ... ESCAPE '\'` (1-char queries, broad 2-char
+    /// prefixes with >128 distinct trigrams, control/PUA chars, or legacy/test
+    /// DBs lacking `items_search_fts`).
+    FallbackLike,
+}
+
+enum OffsetSkip {
+    None,
+    PastEnd {
+        total: i64,
+    },
+    Narrowed {
+        clause: &'static str,
+        bound: String,
+        remaining_offset: i64,
+    },
+}
+
+const FTS_BROAD_DATE_DRIVE_THRESHOLD: i64 = 4_000;
+const FAVORITES_DATE_DRIVE_THRESHOLD: i64 = 1_500;
+const MAX_TWO_CHAR_VOCAB_TERMS: usize = 128;
+const MAX_GLOBAL_TAG_NAME_BINDS: usize = 256;
+
+fn fts_quote(term: &str) -> String {
+    let mut out = String::with_capacity(term.len() + 2);
+    out.push('"');
+    for ch in term.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+fn next_prefix_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    let last = chars.pop()?;
+    let next_cp = match last as u32 {
+        0xD7FF => 0xE000,
+        cp if cp < 0x10_FFFF => cp + 1,
+        _ => return None,
+    };
+    let next_ch = char::from_u32(next_cp)?;
+    chars.push(next_ch);
+    Some(chars.into_iter().collect())
+}
+
+fn query_safe_for_fts(query: &str) -> bool {
+    !query.is_empty()
+        && !query
+            .chars()
+            .any(|ch| ch == '\0' || ch == '\x1f' || ('\u{E000}'..='\u{E0FF}').contains(&ch))
+}
+
+fn resolve_fts_search(
+    conn: &Connection,
+    query: &str,
+    artist_id: Option<i64>,
+) -> Result<FtsSearchPlan> {
+    if !query_safe_for_fts(query) {
+        return Ok(FtsSearchPlan::FallbackLike);
+    }
+    let q_lower = query.to_ascii_lowercase();
+    let chars: Vec<char> = q_lower.chars().collect();
+    if chars.len() < 2 {
+        return Ok(FtsSearchPlan::FallbackLike);
+    }
+
+    let artist_tok = artist_id.and_then(crate::db::fts_artist_token);
+    let artist_scoped = artist_id.is_none() || artist_tok.is_some();
+
+    if chars.len() == 2 {
+        let Some(hi) = next_prefix_bound(&q_lower) else {
+            return Ok(FtsSearchPlan::FallbackLike);
+        };
+        let mut stmt = match conn.prepare_cached(
+            "SELECT term, doc FROM items_search_fts_vocab
+             WHERE term >= ?1 AND term < ?2
+             LIMIT 129",
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) if crate::db::is_missing_aux_table_error(&err, "items_search_fts_vocab") => {
+                return Ok(FtsSearchPlan::FallbackLike);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let rows = stmt
+            .query_map(rusqlite::params![&q_lower, &hi], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.is_empty() {
+            return Ok(FtsSearchPlan::Empty);
+        }
+        if rows.len() > MAX_TWO_CHAR_VOCAB_TERMS {
+            return Ok(FtsSearchPlan::FallbackLike);
+        }
+        let mut est_hits = 0i64;
+        let mut parts = Vec::with_capacity(rows.len());
+        for (term, doc) in rows {
+            est_hits = est_hits.saturating_add(doc);
+            parts.push(fts_quote(&term));
+        }
+        let terms_expr = if parts.len() == 1 {
+            parts.pop().unwrap_or_default()
+        } else {
+            format!("({})", parts.join(" OR "))
+        };
+        let match_expr = match artist_tok {
+            Some(tok) => format!("{} AND {terms_expr}", fts_quote(&tok)),
+            None => terms_expr,
+        };
+        return Ok(FtsSearchPlan::Match {
+            match_expr,
+            est_hits,
+            artist_scoped,
+            exact: true,
+        });
+    }
+
+    // >= 3 characters: collect distinct overlapping trigrams (up to 24), probe
+    // up to 8 of them in `items_search_fts_vocab` to short-circuit impossible
+    // searches in <0.1ms and get a tight upper bound on matching cardinality.
+    let mut trigrams: Vec<String> = Vec::with_capacity((chars.len() - 2).min(24));
+    let total_windows = chars.len() - 2;
+    let step = if total_windows <= 24 {
+        1
+    } else {
+        (total_windows / 23).max(1)
+    };
+    let mut idx = 0usize;
+    while idx < total_windows && trigrams.len() < 24 {
+        let tri: String = chars[idx..idx + 3].iter().collect();
+        if !trigrams.contains(&tri) {
+            trigrams.push(tri);
+        }
+        idx += step;
+    }
+    let last_tri: String = chars[total_windows - 1..total_windows + 2].iter().collect();
+    if trigrams.len() < 24 && !trigrams.contains(&last_tri) {
+        trigrams.push(last_tri);
+    }
+
+    let probe_slice = &trigrams[..trigrams.len().min(8)];
+    let placeholders = sql_placeholders(probe_slice.len());
+    let probe_sql = format!(
+        "SELECT COALESCE(MIN(doc), 0), COUNT(*) FROM items_search_fts_vocab WHERE term IN ({placeholders})"
+    );
+    let mut probe_stmt = match conn.prepare_cached(&probe_sql) {
+        Ok(stmt) => stmt,
+        Err(err) if crate::db::is_missing_aux_table_error(&err, "items_search_fts_vocab") => {
+            return Ok(FtsSearchPlan::FallbackLike);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let (min_doc, found_count): (i64, i64) = probe_stmt.query_row(
+        params_from_iter(probe_slice.iter().map(String::as_str)),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if (found_count as usize) < probe_slice.len() || min_doc <= 0 {
+        return Ok(FtsSearchPlan::Empty);
+    }
+    let phrase = fts_quote(&q_lower);
+    let match_expr = match artist_tok {
+        Some(tok) => format!("{} AND {phrase}", fts_quote(&tok)),
+        None => phrase,
+    };
+    // With `detail=full` and `tokenize='trigram case_sensitive 1'` over
+    // ASCII-lowercased text, a quoted phrase query matches contiguous trigrams
+    // with zero false positives and zero false negatives relative to SQLite LIKE.
+    Ok(FtsSearchPlan::Match {
+        match_expr,
+        est_hits: min_doc,
+        artist_scoped,
+        exact: true,
+    })
+}
+
+fn try_fast_summary_item_count(
+    conn: &Connection,
+    q: &ItemsPageQuery<'_>,
+    folder: &str,
+    date_from: Option<&str>,
+    date_to: Option<&str>,
+    has_tag_names: bool,
+) -> Result<Option<i64>> {
+    if !folder.is_empty()
+        || q.tag_id.is_some()
+        || has_tag_names
+        || q.search.is_some()
+        || q.duplicates_only.unwrap_or(false)
+    {
+        return Ok(None);
+    }
+
+    let norm_media = q
+        .media_type
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
+    let is_image_only = q.image_only.unwrap_or(false) && norm_media.is_none();
+    let is_untagged = q.untagged.unwrap_or(false);
+    let is_fav = q.favorite_only.unwrap_or(false);
+
+    if (date_from.is_some() || date_to.is_some())
+        && q.artist_id.is_none()
+        && norm_media.is_none()
+        && !is_image_only
+        && !is_untagged
+        && !is_fav
+        && q.inbox.is_none()
+        && q.undated.is_none()
+    {
+        let mut conds = Vec::new();
+        let mut params = Vec::new();
+        if let Some(df) = date_from {
+            conds.push("date >= ?");
+            params.push(SqlValue::Text(df.to_string()));
+        }
+        if let Some(dt) = date_to {
+            conds.push("date <= ?");
+            params.push(SqlValue::Text(dt.to_string()));
+        }
+        let sql = format!(
+            "SELECT COALESCE(SUM(visible_count), 0) FROM date_item_counts WHERE {}",
+            conds.join(" AND ")
+        );
+        return match conn.prepare_cached(&sql) {
+            Ok(mut stmt) => Ok(Some(
+                stmt.query_row(params_from_iter(params.iter()), |row| row.get(0))?,
+            )),
+            Err(err) if crate::db::is_missing_aux_table_error(&err, "date_item_counts") => Ok(None),
+            Err(err) => Err(err.into()),
+        };
+    }
+
+    if date_from.is_some() || date_to.is_some() {
+        return Ok(None);
+    }
+
+    let expr: Option<&'static str> =
+        if !is_untagged && !is_fav && q.inbox.is_none() && q.undated.is_none() {
+            match norm_media.as_deref() {
+                None if !is_image_only => Some("visible_count"),
+                None => Some("image_only_count"),
+                Some("image") => Some("image_count"),
+                Some("video") => Some("video_count"),
+                Some("source") => Some("source_count"),
+                Some("text") => Some("text_count"),
+                Some("archive") => Some("archive_count"),
+                Some(_) => return Ok(Some(0)),
+            }
+        } else if norm_media.is_none() && !is_image_only {
+            let active_bools = usize::from(is_untagged)
+                + usize::from(is_fav)
+                + usize::from(q.inbox.is_some())
+                + usize::from(q.undated.is_some());
+            if active_bools == 1 {
+                if is_fav {
+                    Some("visible_favorite_count")
+                } else if is_untagged {
+                    Some("visible_count - tagged_count")
+                } else if q.undated == Some(true) {
+                    Some("undated_count")
+                } else if q.undated == Some(false) {
+                    Some("visible_count - undated_count")
+                } else if q.inbox == Some(true) {
+                    Some("visible_count - organized_count")
+                } else if q.inbox == Some(false) {
+                    Some("organized_count")
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    let Some(expr) = expr else {
+        return Ok(None);
+    };
+
+    if let Some(aid) = q.artist_id {
+        let sql = format!("SELECT {expr} FROM artist_item_counts WHERE artist_id = ?");
+        match conn.prepare_cached(&sql) {
+            Ok(mut stmt) => Ok(Some(
+                stmt.query_row([aid], |row| row.get::<_, i64>(0))
+                    .optional()?
+                    .unwrap_or(0),
+            )),
+            Err(err) if crate::db::is_missing_aux_table_error(&err, "artist_item_counts") => {
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    } else {
+        let sql = format!("SELECT COALESCE(SUM({expr}), 0) FROM artist_item_counts");
+        match conn.prepare_cached(&sql) {
+            Ok(mut stmt) => Ok(Some(stmt.query_row([], |row| row.get(0))?)),
+            Err(err) if crate::db::is_missing_aux_table_error(&err, "artist_item_counts") => {
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+fn format_tag_id_list(tag_ids: &[i64], params: &mut Vec<SqlValue>, repeat: usize) -> String {
+    if tag_ids.len() <= 256 {
+        for _ in 0..repeat {
+            params.extend(tag_ids.iter().copied().map(SqlValue::Integer));
+        }
+        sql_placeholders(tag_ids.len())
+    } else {
+        tag_ids
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+fn exec_count_query(conn: &Connection, sql: &str, params: &[SqlValue]) -> Result<i64> {
+    if params.len() <= 32 {
+        Ok(conn
+            .prepare_cached(sql)?
+            .query_row(params_from_iter(params.iter()), |row| row.get::<_, i64>(0))?)
+    } else {
+        Ok(conn.query_row(sql, params_from_iter(params.iter()), |row| {
+            row.get::<_, i64>(0)
+        })?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_fast_fts_search_count(
+    conn: &Connection,
+    q: &ItemsPageQuery<'_>,
+    folder: &str,
+    date_from: Option<&str>,
+    date_to: Option<&str>,
+    has_tag_names: bool,
+    fts_plan: Option<&FtsSearchPlan>,
+    matched_tags: Option<&MatchedTags>,
+) -> Result<Option<i64>> {
+    if q.search_tags_only
+        || q.media_type.map(str::trim).is_some_and(|s| !s.is_empty())
+        || q.image_only.unwrap_or(false)
+        || !folder.is_empty()
+        || date_from.is_some()
+        || date_to.is_some()
+        || q.untagged.unwrap_or(false)
+        || q.tag_id.is_some()
+        || has_tag_names
+        || q.duplicates_only.unwrap_or(false)
+        || q.favorite_only.unwrap_or(false)
+        || q.inbox.is_some()
+        || q.undated.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(FtsSearchPlan::Match {
+        match_expr,
+        artist_scoped: true,
+        exact: true,
+        ..
+    }) = fts_plan
+    else {
+        return Ok(None);
+    };
+
+    match matched_tags {
+        None | Some(MatchedTags::Empty) => {
+            let params = [SqlValue::Text(match_expr.clone())];
+            let total = query_cached_custom_count("fts_exact_count", &params, || {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT COUNT(*) FROM items_search_fts WHERE items_search_fts MATCH ?1",
+                )?;
+                Ok(stmt.query_row([match_expr.as_str()], |row| row.get::<_, i64>(0))?)
+            })?;
+            Ok(Some(total))
+        }
+        Some(MatchedTags::Ids(ids)) => {
+            let mut params = vec![SqlValue::Text(match_expr.clone())];
+            let list_sql = format_tag_id_list(ids, &mut params, 1);
+            let sql = if let Some(aid) = q.artist_id {
+                params.push(SqlValue::Integer(aid));
+                format!(
+                    "SELECT COUNT(*) FROM (
+                        SELECT rowid AS id FROM items_search_fts WHERE items_search_fts MATCH ?
+                        UNION
+                        SELECT sit.item_id AS id
+                        FROM item_tags sit
+                        JOIN items i ON i.id = sit.item_id
+                        WHERE sit.tag_id IN ({list_sql})
+                          AND i.artist_id = ?
+                          AND i.missing = 0
+                          AND (i.media_type IN ('image', 'video', 'source', 'archive', 'text') OR i.is_archive = 1)
+                    )"
+                )
+            } else {
+                format!(
+                    "SELECT COUNT(*) FROM (
+                        SELECT rowid AS id FROM items_search_fts WHERE items_search_fts MATCH ?
+                        UNION
+                        SELECT sit.item_id AS id
+                        FROM item_tags sit
+                        JOIN tags st ON st.id = sit.tag_id
+                        JOIN items i ON i.id = sit.item_id
+                        WHERE sit.tag_id IN ({list_sql})
+                          AND i.artist_id = st.artist_id
+                          AND i.missing = 0
+                          AND (i.media_type IN ('image', 'video', 'source', 'archive', 'text') OR i.is_archive = 1)
+                    )"
+                )
+            };
+            Ok(Some(query_cached_custom_count(&sql, &params, || {
+                exec_count_query(conn, &sql, &params)
+            })?))
+        }
+        Some(MatchedTags::GlobalNames(names)) => {
+            let mut params = Vec::with_capacity(names.len() + 1);
+            params.push(SqlValue::Text(match_expr.clone()));
+            params.extend(names.iter().cloned().map(SqlValue::Text));
+            let placeholders = sql_placeholders(names.len());
+            let sql = format!(
+                "SELECT COUNT(*) FROM (
+                    SELECT rowid AS id FROM items_search_fts WHERE items_search_fts MATCH ?
+                    UNION
+                    SELECT sit.item_id AS id
+                    FROM tags st
+                    JOIN item_tags sit ON sit.tag_id = st.id
+                    JOIN items i ON i.id = sit.item_id
+                    WHERE st.name IN ({placeholders})
+                      AND i.artist_id = st.artist_id
+                      AND i.missing = 0
+                      AND (i.media_type IN ('image', 'video', 'source', 'archive', 'text') OR i.is_archive = 1)
+                )"
+            );
+            Ok(Some(query_cached_custom_count(&sql, &params, || {
+                exec_count_query(conn, &sql, &params)
+            })?))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_date_bucket_offset_skip(
+    conn: &Connection,
+    q: &ItemsPageQuery<'_>,
+    sort: &str,
+    page_offset: i64,
+    folder: &str,
+    date_from: Option<&str>,
+    date_to: Option<&str>,
+    has_tag_names: bool,
+) -> Result<OffsetSkip> {
+    if page_offset < 100
+        || !matches!(sort, "date_desc" | "date_asc")
+        || q.media_type.map(str::trim).is_some_and(|s| !s.is_empty())
+        || q.image_only.unwrap_or(false)
+        || !folder.is_empty()
+        || q.untagged.unwrap_or(false)
+        || q.tag_id.is_some()
+        || has_tag_names
+        || q.search.is_some()
+        || q.duplicates_only.unwrap_or(false)
+        || q.favorite_only.unwrap_or(false)
+        || q.inbox.is_some()
+        || q.undated.is_some()
+    {
+        return Ok(OffsetSkip::None);
+    }
+
+    let desc = sort == "date_desc";
+    if let Some(aid) = q.artist_id {
+        if date_from.is_some() || date_to.is_some() {
+            return Ok(OffsetSkip::None);
+        }
+        let sql = if desc {
+            "SELECT ym, visible_count FROM artist_month_item_counts WHERE artist_id = ? ORDER BY ym DESC"
+        } else {
+            "SELECT ym, visible_count FROM artist_month_item_counts WHERE artist_id = ? ORDER BY ym ASC"
+        };
+        let mut stmt = match conn.prepare_cached(sql) {
+            Ok(stmt) => stmt,
+            Err(err) if crate::db::is_missing_aux_table_error(&err, "artist_month_item_counts") => {
+                return Ok(OffsetSkip::None);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let mut rows = stmt.query([aid])?;
+        let mut skipped = 0i64;
+        let mut prev_ym: Option<String> = None;
+        let mut target_ym: Option<String> = None;
+        while let Some(row) = rows.next()? {
+            let ym = row.get_ref(0)?.as_str()?;
+            let cnt: i64 = row.get(1)?;
+            if cnt <= 0 {
+                continue;
+            }
+            if skipped.saturating_add(cnt) <= page_offset {
+                skipped = skipped.saturating_add(cnt);
+                prev_ym = Some(ym.to_string());
+            } else {
+                target_ym = Some(ym.to_string());
+                break;
+            }
+        }
+        let Some(target) = target_ym else {
+            return Ok(OffsetSkip::PastEnd { total: skipped });
+        };
+        if skipped == 0 {
+            return Ok(OffsetSkip::None);
+        }
+        if desc {
+            let Some(prev) = prev_ym else {
+                return Ok(OffsetSkip::None);
+            };
+            return Ok(OffsetSkip::Narrowed {
+                clause: "i.date < ?",
+                bound: prev,
+                remaining_offset: page_offset - skipped,
+            });
+        }
+        return Ok(OffsetSkip::Narrowed {
+            clause: "i.date >= ?",
+            bound: target,
+            remaining_offset: page_offset - skipped,
+        });
+    }
+
+    let mut conds = Vec::new();
+    let mut params = Vec::new();
+    if let Some(df) = date_from {
+        conds.push("date >= ?");
+        params.push(SqlValue::Text(df.to_string()));
+    }
+    if let Some(dt) = date_to {
+        conds.push("date <= ?");
+        params.push(SqlValue::Text(dt.to_string()));
+    }
+    let where_clause = if conds.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conds.join(" AND "))
+    };
+    let order_dir = if desc { "DESC" } else { "ASC" };
+    let sql = format!(
+        "SELECT date, visible_count FROM date_item_counts{where_clause} ORDER BY date {order_dir}"
+    );
+    let mut stmt = match conn.prepare_cached(&sql) {
+        Ok(stmt) => stmt,
+        Err(err) if crate::db::is_missing_aux_table_error(&err, "date_item_counts") => {
+            return Ok(OffsetSkip::None);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let mut rows = stmt.query(params_from_iter(params.iter()))?;
+    let mut skipped = 0i64;
+    let mut target_date: Option<String> = None;
+    while let Some(row) = rows.next()? {
+        let d = row.get_ref(0)?.as_str()?;
+        let cnt: i64 = row.get(1)?;
+        if cnt <= 0 {
+            continue;
+        }
+        if skipped.saturating_add(cnt) <= page_offset {
+            skipped = skipped.saturating_add(cnt);
+        } else {
+            target_date = Some(d.to_string());
+            break;
+        }
+    }
+    let Some(target) = target_date else {
+        return Ok(OffsetSkip::PastEnd { total: skipped });
+    };
+    if skipped == 0 {
+        return Ok(OffsetSkip::None);
+    }
+    Ok(OffsetSkip::Narrowed {
+        clause: if desc { "i.date <= ?" } else { "i.date >= ?" },
+        bound: target,
+        remaining_offset: page_offset - skipped,
+    })
+}
+
 #[derive(Default)]
 struct PageMediaRoots {
 }
@@ -149,90 +814,13 @@ impl PageMediaRoots {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn items_page_query_response(
-    conn: &Connection,
-    artist_id: Option<i64>,
-    limit: Option<i64>,
-    offset: Option<i64>,
-    sort: Option<&str>,
-    media_type: Option<&str>,
-    folder: Option<&str>,
-    date_from: Option<&str>,
-    date_to: Option<&str>,
-    image_only: Option<bool>,
-    untagged: Option<bool>,
-    tag_id: Option<i64>,
-    duplicates_only: Option<bool>,
-    tag_names: Option<&str>,
-    search: Option<&str>,
-    search_tags_only: bool,
-    favorite_only: Option<bool>,
-) -> Result<Value> {
-    items_page_query_response_ext(
-        conn,
-        artist_id,
-        limit,
-        offset,
-        sort,
-        media_type,
-        folder,
-        date_from,
-        date_to,
-        image_only,
-        untagged,
-        tag_id,
-        duplicates_only,
-        tag_names,
-        search,
-        search_tags_only,
-        favorite_only,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn items_page_query_response_ext(
-    conn: &Connection,
-    artist_id: Option<i64>,
-    limit: Option<i64>,
-    offset: Option<i64>,
-    sort: Option<&str>,
-    media_type: Option<&str>,
-    folder: Option<&str>,
-    date_from: Option<&str>,
-    date_to: Option<&str>,
-    image_only: Option<bool>,
-    untagged: Option<bool>,
-    tag_id: Option<i64>,
-    duplicates_only: Option<bool>,
-    tag_names: Option<&str>,
-    search: Option<&str>,
-    search_tags_only: bool,
-    favorite_only: Option<bool>,
-    inbox: Option<bool>,
-) -> Result<Value> {
-    items_page_query_response_with_undated(
-        conn,
-        artist_id,
-        limit,
-        offset,
-        sort,
-        media_type,
-        folder,
-        date_from,
-        date_to,
-        image_only,
-        untagged,
-        tag_id,
-        duplicates_only,
-        tag_names,
-        search,
-        search_tags_only,
-        favorite_only,
-        inbox,
-        None,
-    )
+pub fn query_items_page(conn: &Connection, q: &ItemsPageQuery<'_>) -> Result<Value> {
+    let parsed_cursor = if q.cursor_mode {
+        q.cursor.map(|v| parse_item_cursor(v, q.sort)).transpose()?
+    } else {
+        None
+    };
+    items_page_query_response_inner(conn, q, parsed_cursor.as_ref())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -257,255 +845,228 @@ pub fn items_page_query_response_with_undated(
     inbox: Option<bool>,
     undated: Option<bool>,
 ) -> Result<Value> {
-    items_page_query_response_inner(
+    query_items_page(
         conn,
-        artist_id,
-        limit,
-        offset,
-        sort,
-        media_type,
-        folder,
-        date_from,
-        date_to,
-        image_only,
-        untagged,
-        tag_id,
-        duplicates_only,
-        tag_names,
-        search,
-        search_tags_only,
-        favorite_only,
-        inbox,
-        undated,
-        None,
-        false,
+        &ItemsPageQuery {
+            artist_id,
+            limit,
+            offset,
+            sort,
+            media_type,
+            folder,
+            date_from,
+            date_to,
+            image_only,
+            untagged,
+            tag_id,
+            duplicates_only,
+            tag_names,
+            search,
+            search_tags_only,
+            favorite_only,
+            inbox,
+            undated,
+            ..Default::default()
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn items_page_cursor_query_response(
-    conn: &Connection,
-    artist_id: Option<i64>,
-    limit: Option<i64>,
-    offset: Option<i64>,
-    sort: Option<&str>,
-    media_type: Option<&str>,
-    folder: Option<&str>,
-    date_from: Option<&str>,
-    date_to: Option<&str>,
-    image_only: Option<bool>,
-    untagged: Option<bool>,
-    tag_id: Option<i64>,
-    duplicates_only: Option<bool>,
-    tag_names: Option<&str>,
-    search: Option<&str>,
-    search_tags_only: bool,
-    favorite_only: Option<bool>,
-    cursor: Option<&str>,
-) -> Result<Value> {
-    items_page_cursor_query_response_ext(
-        conn,
-        artist_id,
-        limit,
-        offset,
-        sort,
-        media_type,
-        folder,
-        date_from,
-        date_to,
-        image_only,
-        untagged,
-        tag_id,
-        duplicates_only,
-        tag_names,
-        search,
-        search_tags_only,
-        favorite_only,
-        None,
-        cursor,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn items_page_cursor_query_response_ext(
-    conn: &Connection,
-    artist_id: Option<i64>,
-    limit: Option<i64>,
-    offset: Option<i64>,
-    sort: Option<&str>,
-    media_type: Option<&str>,
-    folder: Option<&str>,
-    date_from: Option<&str>,
-    date_to: Option<&str>,
-    image_only: Option<bool>,
-    untagged: Option<bool>,
-    tag_id: Option<i64>,
-    duplicates_only: Option<bool>,
-    tag_names: Option<&str>,
-    search: Option<&str>,
-    search_tags_only: bool,
-    favorite_only: Option<bool>,
-    inbox: Option<bool>,
-    cursor: Option<&str>,
-) -> Result<Value> {
-    items_page_cursor_query_response_with_undated(
-        conn,
-        artist_id,
-        limit,
-        offset,
-        sort,
-        media_type,
-        folder,
-        date_from,
-        date_to,
-        image_only,
-        untagged,
-        tag_id,
-        duplicates_only,
-        tag_names,
-        search,
-        search_tags_only,
-        favorite_only,
-        inbox,
-        None,
-        cursor,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn items_page_cursor_query_response_with_undated(
-    conn: &Connection,
-    artist_id: Option<i64>,
-    limit: Option<i64>,
-    offset: Option<i64>,
-    sort: Option<&str>,
-    media_type: Option<&str>,
-    folder: Option<&str>,
-    date_from: Option<&str>,
-    date_to: Option<&str>,
-    image_only: Option<bool>,
-    untagged: Option<bool>,
-    tag_id: Option<i64>,
-    duplicates_only: Option<bool>,
-    tag_names: Option<&str>,
-    search: Option<&str>,
-    search_tags_only: bool,
-    favorite_only: Option<bool>,
-    inbox: Option<bool>,
-    undated: Option<bool>,
-    cursor: Option<&str>,
-) -> Result<Value> {
-    let parsed_cursor = cursor
-        .map(|value| parse_item_cursor(value, sort))
-        .transpose()?;
-    items_page_query_response_inner(
-        conn,
-        artist_id,
-        limit,
-        offset,
-        sort,
-        media_type,
-        folder,
-        date_from,
-        date_to,
-        image_only,
-        untagged,
-        tag_id,
-        duplicates_only,
-        tag_names,
-        search,
-        search_tags_only,
-        favorite_only,
-        inbox,
-        undated,
-        parsed_cursor.as_ref(),
-        true,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn items_page_query_response_inner(
     conn: &Connection,
-    artist_id: Option<i64>,
-    limit: Option<i64>,
-    offset: Option<i64>,
-    sort: Option<&str>,
-    media_type: Option<&str>,
-    folder: Option<&str>,
-    date_from: Option<&str>,
-    date_to: Option<&str>,
-    image_only: Option<bool>,
-    untagged: Option<bool>,
-    tag_id: Option<i64>,
-    duplicates_only: Option<bool>,
-    tag_names: Option<&str>,
-    search: Option<&str>,
-    search_tags_only: bool,
-    favorite_only: Option<bool>,
-    inbox: Option<bool>,
-    undated: Option<bool>,
+    q: &ItemsPageQuery<'_>,
     cursor: Option<&ItemCursor>,
-    cursor_mode: bool,
 ) -> Result<Value> {
-    // Clamped here as well as at the route: `LIMIT` is a raw i64 in SQL, and a
-    // negative one means "no limit" — an unclamped caller could pull the whole
-    // table in one response (and `page_limit + 1` would overflow at i64::MAX).
-    let page_limit = limit
+    let page_limit = q
+        .limit
         .unwrap_or(DEFAULT_LIMIT)
         .clamp(1, crate::MAX_PAGINATION_LIMIT);
-    let page_offset = if cursor_mode {
+    let page_offset = if q.cursor_mode {
         0
     } else {
-        offset.unwrap_or(0).max(0)
+        q.offset.unwrap_or(0).max(0)
     };
-    // The count is the size of the filtered set, not of the page's remainder.
-    // Build the cursor-free filter once for `total`, then append the cursor
-    // predicate only when `cursor` is present so `item_page_where` (including
-    // artist path lookup and Pinyin tag matching) never runs twice per request.
-    let (count_where_sql, count_params) = item_page_where(
+    let has_advanced = q.advanced.is_some_and(|f| !f.is_empty());
+    let sort_key = normalized_sort(q.sort);
+    let effective_sort_key = if sort_key == "pool_order"
+        && !q.advanced.and_then(|f| f.pool_id).is_some_and(|id| id > 0)
+    {
+        "date_desc"
+    } else {
+        sort_key
+    };
+    let is_random_sort = effective_sort_key == "random";
+    let is_pool_order = effective_sort_key == "pool_order";
+    let norm_folder = normalize_folder(q.folder.unwrap_or(""));
+    let norm_date_from = q.date_from.map(str::trim).filter(|s| !s.is_empty());
+    let norm_date_to = q.date_to.map(str::trim).filter(|s| !s.is_empty());
+    let has_media_filter = q.media_type.map(str::trim).is_some_and(|s| !s.is_empty());
+    let has_tag_names = q.tag_names.map(str::trim).is_some_and(|s| !s.is_empty())
+        || q.advanced
+            .is_some_and(|f| f.include_tags.iter().any(|s| !s.trim().is_empty()));
+    let trimmed_search = q.search.map(str::trim);
+    let has_search_filter = trimmed_search.is_some_and(|s| !s.is_empty());
+    let has_folder_filter = !norm_folder.is_empty();
+
+    let empty_page_response = |total: i64| -> Value {
+        let mut body = json!({
+            "items": [],
+            "total": total,
+            "offset": page_offset,
+            "limit": page_limit,
+        });
+        if q.cursor_mode {
+            body["has_more"] = json!(false);
+            body["next_cursor"] = Value::Null;
+        }
+        body
+    };
+
+    let (prematched_tags, fts_plan) = match trimmed_search {
+        Some("") => return Ok(empty_page_response(0)),
+        Some(sq) => {
+            let tags = matching_tags(conn, sq, q.artist_id)?;
+            let fts = (!q.search_tags_only)
+                .then(|| resolve_fts_search(conn, sq, q.artist_id))
+                .transpose()?;
+            if (q.search_tags_only || matches!(fts, Some(FtsSearchPlan::Empty))) && tags.is_empty()
+            {
+                return Ok(empty_page_response(0));
+            }
+            (Some(tags), fts)
+        }
+        None => (None, None),
+    };
+
+    let sfw = crate::sfw_filter::load_sfw_settings(conn)?;
+
+    let fast_summary_total = if sfw.enabled || has_advanced || is_random_sort || is_pool_order {
+        None
+    } else {
+        try_fast_summary_item_count(
+            conn,
+            q,
+            &norm_folder,
+            norm_date_from,
+            norm_date_to,
+            has_tag_names,
+        )?
+    };
+
+    let offset_skip =
+        if !q.cursor_mode && !sfw.enabled && !has_advanced && !is_random_sort && !is_pool_order {
+            try_date_bucket_offset_skip(
+                conn,
+                q,
+                effective_sort_key,
+                page_offset,
+                &norm_folder,
+                norm_date_from,
+                norm_date_to,
+                has_tag_names,
+            )?
+        } else {
+            OffsetSkip::None
+        };
+    if let OffsetSkip::PastEnd { total } = offset_skip {
+        return Ok(empty_page_response(total));
+    }
+
+    let drive_search_from_date_index = matches!(effective_sort_key, "date_desc" | "date_asc")
+        && !has_advanced
+        && q.artist_id.is_none()
+        && !q.search_tags_only
+        && !q.favorite_only.unwrap_or(false)
+        && q.tag_id.is_none()
+        && !has_tag_names
+        && !q.duplicates_only.unwrap_or(false)
+        && !has_folder_filter
+        && !q.untagged.unwrap_or(false)
+        && q.inbox.is_none()
+        && q.undated != Some(false)
+        && !has_media_filter
+        && !q.image_only.unwrap_or(false)
+        && matches!(
+            fts_plan,
+            Some(FtsSearchPlan::Match { est_hits, .. }) if est_hits > FTS_BROAD_DATE_DRIVE_THRESHOLD
+        );
+
+    let drive_favorites_from_date_index = matches!(effective_sort_key, "date_desc" | "date_asc")
+        && !has_advanced
+        && q.artist_id.is_none()
+        && q.favorite_only.unwrap_or(false)
+        && !has_search_filter
+        && q.tag_id.is_none()
+        && !has_tag_names
+        && !q.duplicates_only.unwrap_or(false)
+        && !has_folder_filter
+        && !q.untagged.unwrap_or(false)
+        && q.inbox.is_none()
+        && q.undated.is_none()
+        && !has_media_filter
+        && !q.image_only.unwrap_or(false)
+        && fast_summary_total.is_some_and(|total| total > FAVORITES_DATE_DRIVE_THRESHOLD);
+
+    let (count_where_sql, count_params) = item_page_where_with_plans(
         conn,
-        artist_id,
-        media_type,
-        folder,
-        date_from,
-        date_to,
-        image_only,
-        untagged,
-        tag_id,
-        duplicates_only,
-        tag_names,
-        search,
-        search_tags_only,
-        favorite_only,
-        inbox,
-        undated,
+        q,
+        prematched_tags.as_ref(),
+        fts_plan.as_ref(),
+        false,
+        false,
+        Some(&sfw),
         None,
     )?;
-    let mut where_sql = count_where_sql.clone();
-    let mut page_params = count_params.clone();
-    let has_media_filter = media_type.map(str::trim).is_some_and(|s| !s.is_empty());
-    let has_search_filter = search.map(str::trim).is_some_and(|s| !s.is_empty());
-    let has_folder_filter = !normalize_folder(folder.unwrap_or("")).is_empty();
-    if matches!(normalized_sort(sort), "date_desc" | "date_asc")
-        && !favorite_only.unwrap_or(false)
-        && tag_id.is_none()
-        && tag_names.map(str::trim).filter(|s| !s.is_empty()).is_none()
-        && !search_tags_only
-        && !has_search_filter
-        && !duplicates_only.unwrap_or(false)
-        && date_from.map(str::trim).filter(|s| !s.is_empty()).is_none()
-        && date_to.map(str::trim).filter(|s| !s.is_empty()).is_none()
-        && !has_folder_filter
-        && (artist_id.is_some() || !untagged.unwrap_or(false))
-        && (artist_id.is_some() || inbox.is_none())
-        && undated != Some(false)
-        && !(undated == Some(true) && (artist_id.is_some() || has_media_filter))
+    let (mut where_sql, mut page_params) =
+        if drive_search_from_date_index || drive_favorites_from_date_index {
+            item_page_where_with_plans(
+                conn,
+                q,
+                prematched_tags.as_ref(),
+                fts_plan.as_ref(),
+                drive_search_from_date_index,
+                drive_favorites_from_date_index,
+                Some(&sfw),
+                None,
+            )?
+        } else {
+            (count_where_sql.clone(), count_params.clone())
+        };
+
+    let mut effective_offset = page_offset;
+    let mut has_date_skip_bound = false;
+    if let OffsetSkip::Narrowed {
+        clause,
+        bound,
+        remaining_offset,
+    } = offset_skip
     {
-        // Every non-null TEXT `date` satisfies `>= ''`; emit the range hint
-        // when a date-ordered index matches the active equality prefix
-        // (`idx_items_active_date`, `idx_items_artist_active_date`, or
-        // `idx_items_artist_active_media_date`) so SQLite early-terminates at
-        // LIMIT instead of building a temp B-tree over the entire artist.
+        where_sql.push_str(" AND ");
+        where_sql.push_str(clause);
+        page_params.push(SqlValue::Text(bound));
+        effective_offset = remaining_offset;
+        has_date_skip_bound = true;
+    }
+
+    let need_date_range_hint = !has_date_skip_bound
+        && !has_advanced
+        && cursor.is_none()
+        && norm_date_from.is_none()
+        && norm_date_to.is_none()
+        && ((matches!(effective_sort_key, "date_desc" | "date_asc")
+            && !q.favorite_only.unwrap_or(false)
+            && q.tag_id.is_none()
+            && !has_tag_names
+            && !q.search_tags_only
+            && !has_search_filter
+            && !q.duplicates_only.unwrap_or(false)
+            && !has_folder_filter
+            && (q.artist_id.is_some() || !q.untagged.unwrap_or(false))
+            && (q.artist_id.is_some() || q.inbox.is_none())
+            && q.undated != Some(false)
+            && !(q.undated == Some(true) && (q.artist_id.is_some() || has_media_filter)))
+            || drive_search_from_date_index
+            || drive_favorites_from_date_index);
+    if need_date_range_hint {
         where_sql.push_str(" AND i.date >= ''");
     }
     if let Some(cursor) = cursor {
@@ -517,39 +1078,72 @@ fn items_page_query_response_inner(
         }
     }
     page_params.push(SqlValue::Integer(page_limit.saturating_add(1)));
-    page_params.push(SqlValue::Integer(page_offset));
-    let sql = item_page_sql(
-        &where_sql,
-        item_order_sql(sort, duplicates_only.unwrap_or(false) && !cursor_mode),
-    );
-    let mut page_items = if page_params.len() <= 32 {
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let rows = stmt
-            .query_map(params_from_iter(page_params.iter()), item_detail_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
+    page_params.push(SqlValue::Integer(effective_offset));
+    let order_sql: std::borrow::Cow<'static, str> = match effective_sort_key {
+        "random" => std::borrow::Cow::Owned(crate::tag_taxonomy::seeded_random_order_sql(
+            "i",
+            q.random_seed
+                .unwrap_or_else(|| crate::tag_taxonomy::parse_random_seed(None)),
+        )),
+        "pool_order" => std::borrow::Cow::Owned(crate::tag_taxonomy::pool_order_sql(
+            "i",
+            q.advanced.and_then(|f| f.pool_id).unwrap_or(0),
+        )),
+        _ => std::borrow::Cow::Borrowed(item_order_sql(
+            Some(effective_sort_key),
+            q.duplicates_only.unwrap_or(false) && !q.cursor_mode,
+        )),
+    };
+    let sql = item_page_sql(&where_sql, &order_sql);
+    let mut page_items = if page_params.len() <= 32 && !is_random_sort {
+        crate::db::query_vec_cached(
+            conn,
+            &sql,
+            params_from_iter(page_params.iter()),
+            item_detail_row,
+        )?
     } else {
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params_from_iter(page_params.iter()), item_detail_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
+        crate::db::query_vec(
+            conn,
+            &sql,
+            params_from_iter(page_params.iter()),
+            item_detail_row,
+        )?
     };
     let raw_has_more = page_items.len() > page_limit as usize;
     if raw_has_more {
         page_items.truncate(page_limit as usize);
     }
-    let has_more = cursor_mode && raw_has_more;
+    let has_more = q.cursor_mode && raw_has_more;
     let mut page_roots = PageMediaRoots::default();
     populate_page_extractable_archives(&mut page_items, &mut page_roots);
     attach_page_tags(conn, &mut page_items)?;
+    attach_page_stacks(conn, &mut page_items)?;
+    attach_page_stars(conn, &mut page_items)?;
     let page_len = page_items.len() as i64;
     let total = if !raw_has_more
-        && ((cursor_mode && cursor.is_none()) || (!cursor_mode && page_offset == 0))
+        && ((q.cursor_mode && cursor.is_none()) || (!q.cursor_mode && page_offset == 0))
     {
         page_len
-    } else if !cursor_mode && page_offset > 0 && page_len > 0 && !raw_has_more {
+    } else if !q.cursor_mode && page_offset > 0 && page_len > 0 && !raw_has_more {
         page_offset.saturating_add(page_len)
+    } else if let Some(summary_total) = fast_summary_total {
+        summary_total
+    } else if let Some(fts_total) = if sfw.enabled || has_advanced {
+        None
+    } else {
+        try_fast_fts_search_count(
+            conn,
+            q,
+            &norm_folder,
+            norm_date_from,
+            norm_date_to,
+            has_tag_names,
+            fts_plan.as_ref(),
+            prematched_tags.as_ref(),
+        )?
+    } {
+        fts_total
     } else {
         query_filtered_item_count(conn, &count_where_sql, &count_params)?
     };
@@ -557,7 +1151,7 @@ fn items_page_query_response_inner(
     let next_cursor = if has_more {
         page_items
             .last()
-            .map(|item| serde_json::to_string(&item_cursor(item, sort)))
+            .map(|item| serde_json::to_string(&item_cursor(item, q.sort)))
             .transpose()?
     } else {
         None
@@ -568,7 +1162,7 @@ fn items_page_query_response_inner(
         "offset": page_offset,
         "limit": page_limit,
     });
-    if cursor_mode {
+    if q.cursor_mode {
         body["has_more"] = json!(has_more);
         body["next_cursor"] = next_cursor.map(Value::String).unwrap_or(Value::Null);
     }
@@ -700,44 +1294,35 @@ fn fill_missing_page_image_dimensions(
     }
 }
 
-/// Base filter conditions for the items page, generated for one row alias.
-///
-/// Called twice when `duplicates_only` needs a correlated `items d` subquery,
-/// so both aliases are produced by the same builder instead of relying on a
-/// blind text replace that could corrupt future conditions.
 #[allow(clippy::too_many_arguments)]
 fn item_base_conditions(
     conn: &Connection,
     alias: &str,
-    artist_id: Option<i64>,
-    media_type: Option<&str>,
-    folder: Option<&str>,
-    date_from: Option<&str>,
-    date_to: Option<&str>,
-    image_only: Option<bool>,
-    untagged: Option<bool>,
-    tag_id: Option<i64>,
-    tag_names: Option<&str>,
-    search: Option<&str>,
-    matched_tag_ids: Option<&[i64]>,
-    search_tags_only: bool,
-    favorite_only: Option<bool>,
-    inbox: Option<bool>,
-    undated: Option<bool>,
+    q: &ItemsPageQuery<'_>,
+    matched_tags: Option<&MatchedTags>,
+    fts_plan: Option<&FtsSearchPlan>,
+    drive_search_from_date_index: bool,
+    drive_favorites_from_date_index: bool,
+    sfw: Option<&crate::sfw_filter::SfwSettings>,
 ) -> Result<(Vec<String>, Vec<SqlValue>)> {
     let mut conditions = vec![format!("{alias}.missing=0")];
     let mut params = Vec::new();
-    if let Some(artist_id) = artist_id {
+    if let Some(artist_id) = q.artist_id {
         conditions.push(format!("{alias}.artist_id=?"));
         params.push(SqlValue::Integer(artist_id));
     }
-    if favorite_only.unwrap_or(false) {
+    if q.favorite_only.unwrap_or(false) {
+        let id_expr = if drive_favorites_from_date_index {
+            format!("+{alias}.id")
+        } else {
+            format!("{alias}.id")
+        };
         conditions.push(format!(
-            "{alias}.id IN (SELECT f.item_id FROM item_favorites f)"
+            "{id_expr} IN (SELECT f.item_id FROM item_favorites f)"
         ));
     }
 
-    if let Some(inbox_val) = inbox {
+    if let Some(inbox_val) = q.inbox {
         if inbox_val {
             conditions.push(format!(
                 "(NOT EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id={alias}.id)                  OR (COALESCE({alias}.manual_date, '') = '' AND COALESCE({alias}.detected_date, '') = '' AND (COALESCE({alias}.date, '') = '' OR substr({alias}.date, 1, 4) = '0000'))                  OR COALESCE({alias}.folder_name, '') = '')"
@@ -749,7 +1334,7 @@ fn item_base_conditions(
         }
     }
 
-    if let Some(undated_val) = undated {
+    if let Some(undated_val) = q.undated {
         if undated_val {
             conditions.push(format!(
                 "(COALESCE({alias}.manual_date, '') = '' AND COALESCE({alias}.detected_date, '') = '' AND (COALESCE({alias}.date, '') = '' OR substr({alias}.date, 1, 4) = '0000'))"
@@ -761,17 +1346,23 @@ fn item_base_conditions(
         }
     }
 
-    if tag_id.is_some() || tag_names.is_some() || untagged.unwrap_or(false) || search_tags_only {
+    if q.tag_id.is_some()
+        || q.tag_names.is_some()
+        || q.advanced.is_some_and(|f| !f.include_tags.is_empty())
+        || q.untagged.unwrap_or(false)
+        || q.search_tags_only
+    {
         conditions.push(format!(
             "({alias}.media_type IN ('image', 'video', 'source', 'archive', 'text') OR {alias}.is_archive=1)"
         ));
     }
-    if image_only.unwrap_or(false) && media_type.is_none() {
+    if q.image_only.unwrap_or(false) && q.media_type.is_none() {
         conditions.push(format!(
             "{alias}.media_type IN ('image', 'video', 'source')"
         ));
     }
-    let media_type = media_type
+    let media_type = q
+        .media_type
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_ascii_lowercase);
@@ -790,8 +1381,8 @@ fn item_base_conditions(
         )),
     }
 
-    if let Some(tag_id) = tag_id {
-        if let Some(aid) = artist_id {
+    if let Some(tag_id) = q.tag_id {
+        if let Some(aid) = q.artist_id {
             conditions.push(format!(
                 "{alias}.id IN (SELECT it.item_id FROM item_tags it JOIN tags t ON t.id=it.tag_id WHERE it.tag_id=? AND t.artist_id=?)"
             ));
@@ -807,7 +1398,8 @@ fn item_base_conditions(
             params.push(SqlValue::Integer(tag_id));
         }
     }
-    for name in tag_names
+    for name in q
+        .tag_names
         .into_iter()
         .flat_map(|names| split_csv(names, false))
     {
@@ -819,15 +1411,16 @@ fn item_base_conditions(
         params.push(SqlValue::Text(name.clone()));
         params.push(SqlValue::Text(name));
     }
-    if untagged.unwrap_or(false) {
+    if q.untagged.unwrap_or(false) {
         conditions.push(format!(
             "NOT EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id={alias}.id)"
         ));
     }
 
-    let folder = normalize_folder(folder.unwrap_or(""));
+    let folder = normalize_folder(q.folder.unwrap_or(""));
     if !folder.is_empty() {
-        let artist_path = artist_id
+        let artist_path = q
+            .artist_id
             .map(|id| {
                 conn.query_row("SELECT path FROM artists WHERE id=?", [id], |row| {
                     row.get::<_, String>(0)
@@ -850,10 +1443,6 @@ fn item_base_conditions(
             } else {
                 let base = artist_path.trim_end_matches('/');
                 let prefix = format!("{base}/{folder}/");
-                // Next ASCII byte after '/' (0x2F) is '0' (0x30), so under
-                // SQLite's default BINARY collation `>= prefix AND < upper`
-                // matches every forward-slash path inside `{base}/{folder}/`
-                // via an index range seek on `idx_items_artist_active_path`.
                 let upper = format!("{base}/{folder}0");
                 conditions.push(format!(
                     "({alias}.file_path >= ? AND {alias}.file_path < ?)"
@@ -866,155 +1455,224 @@ fn item_base_conditions(
         }
     }
 
-    if let Some(query) = search {
+    if let Some(query) = q.search {
         let query = query.trim();
         if query.is_empty() {
             conditions.push("1=0".to_string());
         } else {
-            let like = format!("%{}%", crate::product_ui::escape_like(query));
-            let owned_tag_ids;
-            let tag_ids: &[i64] = match matched_tag_ids {
-                Some(ids) => ids,
+            let owned_tags;
+            let tags: &MatchedTags = match matched_tags {
+                Some(tags) => tags,
                 None => {
-                    owned_tag_ids = matching_tag_ids(conn, query, artist_id)?;
-                    &owned_tag_ids
+                    owned_tags = matching_tags(conn, query, q.artist_id)?;
+                    &owned_tags
                 }
             };
-            let append_tag_clause = |params: &mut Vec<SqlValue>| -> String {
-                let bind_list = tag_ids.len() <= 256;
-                let list_sql = if bind_list {
-                    std::iter::repeat_n("?", tag_ids.len())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                } else {
-                    // Integer primary keys formatted directly avoid SQLITE_MAX_VARIABLE_NUMBER
-                    // on broad 1-character queries across hundreds of artists.
-                    tag_ids
-                        .iter()
-                        .map(i64::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                };
-                if artist_id.is_some() {
-                    if bind_list {
-                        params.extend(tag_ids.iter().copied().map(SqlValue::Integer));
-                    }
-                    format!(
-                        "{alias}.id IN (SELECT sit.item_id FROM item_tags sit WHERE sit.tag_id IN ({list_sql}))"
-                    )
-                } else {
-                    if bind_list {
-                        params.extend(tag_ids.iter().copied().map(SqlValue::Integer));
-                        params.extend(tag_ids.iter().copied().map(SqlValue::Integer));
-                    }
-                    format!(
-                        "({alias}.id IN (SELECT sit.item_id FROM item_tags sit WHERE sit.tag_id IN ({list_sql})) \
-                         AND EXISTS (SELECT 1 FROM item_tags sit JOIN tags st ON st.id=sit.tag_id \
-                          WHERE sit.item_id={alias}.id AND st.artist_id={alias}.artist_id AND sit.tag_id IN ({list_sql})))"
-                    )
-                }
-            };
-            if search_tags_only {
-                if tag_ids.is_empty() {
-                    conditions.push("1=0".to_string());
-                } else {
-                    let clause = append_tag_clause(&mut params);
-                    conditions.push(clause);
-                }
-            } else if tag_ids.is_empty() {
-                conditions.push(format!(
-                    "({alias}.file_name LIKE ? ESCAPE '\\' OR {alias}.folder_name LIKE ? ESCAPE '\\' \
-                     OR {alias}.file_path LIKE ? ESCAPE '\\')"
-                ));
-                params.extend((0..3).map(|_| SqlValue::Text(like.clone())));
+            let owned_fts;
+            let fts: Option<&FtsSearchPlan> = if q.search_tags_only {
+                None
             } else {
-                params.extend((0..3).map(|_| SqlValue::Text(like.clone())));
-                let tag_clause = append_tag_clause(&mut params);
-                conditions.push(format!(
-                    "({alias}.file_name LIKE ? ESCAPE '\\' OR {alias}.folder_name LIKE ? ESCAPE '\\' \
-                     OR {alias}.file_path LIKE ? ESCAPE '\\' OR {tag_clause})"
-                ));
+                match fts_plan {
+                    Some(plan) => Some(plan),
+                    None => {
+                        owned_fts = resolve_fts_search(conn, query, q.artist_id)?;
+                        Some(&owned_fts)
+                    }
+                }
+            };
+
+            let append_tag_clause = |params: &mut Vec<SqlValue>| -> String {
+                match tags {
+                    MatchedTags::Empty => "1=0".to_string(),
+                    MatchedTags::GlobalNames(names) => {
+                        let placeholders = sql_placeholders(names.len());
+                        params.extend(names.iter().cloned().map(SqlValue::Text));
+                        params.extend(names.iter().cloned().map(SqlValue::Text));
+                        format!(
+                            "({alias}.id IN (SELECT sit.item_id FROM tags st JOIN item_tags sit ON sit.tag_id=st.id WHERE st.name IN ({placeholders})) \
+                             AND EXISTS (SELECT 1 FROM item_tags sit JOIN tags st ON st.id=sit.tag_id \
+                              WHERE sit.item_id={alias}.id AND st.artist_id={alias}.artist_id AND st.name IN ({placeholders})))"
+                        )
+                    }
+                    MatchedTags::Ids(tag_ids) => {
+                        if q.artist_id.is_some() {
+                            let list_sql = format_tag_id_list(tag_ids, params, 1);
+                            format!(
+                                "{alias}.id IN (SELECT sit.item_id FROM item_tags sit WHERE sit.tag_id IN ({list_sql}))"
+                            )
+                        } else {
+                            let list_sql = format_tag_id_list(tag_ids, params, 2);
+                            format!(
+                                "({alias}.id IN (SELECT sit.item_id FROM item_tags sit WHERE sit.tag_id IN ({list_sql})) \
+                                 AND EXISTS (SELECT 1 FROM item_tags sit JOIN tags st ON st.id=sit.tag_id \
+                                  WHERE sit.item_id={alias}.id AND st.artist_id={alias}.artist_id AND sit.tag_id IN ({list_sql})))"
+                            )
+                        }
+                    }
+                }
+            };
+
+            let append_candidate_tag_id_subquery = |params: &mut Vec<SqlValue>| -> Option<String> {
+                match tags {
+                    MatchedTags::Empty => None,
+                    MatchedTags::GlobalNames(names) => {
+                        let placeholders = sql_placeholders(names.len());
+                        params.extend(names.iter().cloned().map(SqlValue::Text));
+                        Some(format!(
+                            "SELECT sit.item_id FROM tags st JOIN item_tags sit ON sit.tag_id=st.id WHERE st.name IN ({placeholders})"
+                        ))
+                    }
+                    MatchedTags::Ids(tag_ids) => {
+                        let list_sql = format_tag_id_list(tag_ids, params, 1);
+                        Some(format!(
+                            "SELECT sit.item_id FROM item_tags sit WHERE sit.tag_id IN ({list_sql})"
+                        ))
+                    }
+                }
+            };
+
+            let append_tag_exists_check = |params: &mut Vec<SqlValue>| -> String {
+                match tags {
+                    MatchedTags::Empty => "1=0".to_string(),
+                    MatchedTags::GlobalNames(names) => {
+                        let placeholders = sql_placeholders(names.len());
+                        params.extend(names.iter().cloned().map(SqlValue::Text));
+                        format!(
+                            "EXISTS (SELECT 1 FROM item_tags sit JOIN tags st ON st.id=sit.tag_id \
+                             WHERE sit.item_id={alias}.id AND st.artist_id={alias}.artist_id AND st.name IN ({placeholders}))"
+                        )
+                    }
+                    MatchedTags::Ids(tag_ids) => {
+                        let list_sql = format_tag_id_list(tag_ids, params, 1);
+                        if q.artist_id.is_some() {
+                            format!(
+                                "EXISTS (SELECT 1 FROM item_tags sit WHERE sit.item_id={alias}.id AND sit.tag_id IN ({list_sql}))"
+                            )
+                        } else {
+                            format!(
+                                "EXISTS (SELECT 1 FROM item_tags sit JOIN tags st ON st.id=sit.tag_id \
+                                 WHERE sit.item_id={alias}.id AND st.artist_id={alias}.artist_id AND sit.tag_id IN ({list_sql}))"
+                            )
+                        }
+                    }
+                }
+            };
+
+            if q.search_tags_only || matches!(fts, Some(FtsSearchPlan::Empty)) {
+                conditions.push(if tags.is_empty() {
+                    "1=0".to_string()
+                } else {
+                    append_tag_clause(&mut params)
+                });
+            } else {
+                match fts {
+                    Some(FtsSearchPlan::Match {
+                        match_expr, exact, ..
+                    }) => {
+                        let id_expr = if drive_search_from_date_index {
+                            format!("+{alias}.id")
+                        } else {
+                            format!("{alias}.id")
+                        };
+                        params.push(SqlValue::Text(match_expr.clone()));
+                        if let Some(tag_subquery) = append_candidate_tag_id_subquery(&mut params) {
+                            conditions.push(format!(
+                                "{id_expr} IN (SELECT rowid FROM items_search_fts WHERE items_search_fts MATCH ? UNION ALL {tag_subquery})"
+                            ));
+                            if !*exact || q.artist_id.is_none() {
+                                let like = format!("%{}%", escape_like(query));
+                                params.extend((0..3).map(|_| SqlValue::Text(like.clone())));
+                                let tag_exists = append_tag_exists_check(&mut params);
+                                conditions.push(format!(
+                                    "({alias}.file_name LIKE ? ESCAPE '\\' OR {alias}.folder_name LIKE ? ESCAPE '\\' \
+                                     OR {alias}.file_path LIKE ? ESCAPE '\\' OR {tag_exists})"
+                                ));
+                            }
+                        } else {
+                            conditions.push(format!(
+                                "{id_expr} IN (SELECT rowid FROM items_search_fts WHERE items_search_fts MATCH ?)"
+                            ));
+                            if !*exact {
+                                let like = format!("%{}%", escape_like(query));
+                                params.extend((0..3).map(|_| SqlValue::Text(like.clone())));
+                                conditions.push(format!(
+                                    "({alias}.file_name LIKE ? ESCAPE '\\' OR {alias}.folder_name LIKE ? ESCAPE '\\' \
+                                     OR {alias}.file_path LIKE ? ESCAPE '\\')"
+                                ));
+                            }
+                        }
+                    }
+                    Some(FtsSearchPlan::FallbackLike) | None => {
+                        let like = format!("%{}%", escape_like(query));
+                        params.extend((0..3).map(|_| SqlValue::Text(like.clone())));
+                        if tags.is_empty() {
+                            conditions.push(format!(
+                                "({alias}.file_name LIKE ? ESCAPE '\\' OR {alias}.folder_name LIKE ? ESCAPE '\\' \
+                                 OR {alias}.file_path LIKE ? ESCAPE '\\')"
+                            ));
+                        } else {
+                            let tag_clause = append_tag_clause(&mut params);
+                            conditions.push(format!(
+                                "({alias}.file_name LIKE ? ESCAPE '\\' OR {alias}.folder_name LIKE ? ESCAPE '\\' \
+                                 OR {alias}.file_path LIKE ? ESCAPE '\\' OR {tag_clause})"
+                            ));
+                        }
+                    }
+                    Some(FtsSearchPlan::Empty) => unreachable!(),
+                }
             }
         }
     }
 
-    if let Some(date_from) = date_from.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(date_from) = q.date_from.map(str::trim).filter(|value| !value.is_empty()) {
         conditions.push(format!("{alias}.date >= ?"));
         params.push(SqlValue::Text(date_from.to_string()));
     }
-    if let Some(date_to) = date_to.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(date_to) = q.date_to.map(str::trim).filter(|value| !value.is_empty()) {
         conditions.push(format!("{alias}.date <= ?"));
         params.push(SqlValue::Text(date_to.to_string()));
+    }
+    if let Some(sfw_settings) = sfw.filter(|s| s.enabled) {
+        let (sfw_clause, sfw_params) =
+            crate::sfw_filter::sfw_item_allowed_sql_for_conn(conn, alias, sfw_settings);
+        if sfw_clause != "1 = 1" {
+            conditions.push(sfw_clause);
+            params.extend(sfw_params);
+        }
+    }
+    if let Some(adv) = q.advanced.filter(|f| !f.is_empty()) {
+        let (adv_conds, adv_params) =
+            crate::tag_taxonomy::build_advanced_filter_sql(conn, alias, adv)?;
+        conditions.extend(adv_conds);
+        params.extend(adv_params);
     }
     Ok((conditions, params))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn item_page_where(
+fn item_page_where_with_plans(
     conn: &Connection,
-    artist_id: Option<i64>,
-    media_type: Option<&str>,
-    folder: Option<&str>,
-    date_from: Option<&str>,
-    date_to: Option<&str>,
-    image_only: Option<bool>,
-    untagged: Option<bool>,
-    tag_id: Option<i64>,
-    duplicates_only: Option<bool>,
-    tag_names: Option<&str>,
-    search: Option<&str>,
-    search_tags_only: bool,
-    favorite_only: Option<bool>,
-    inbox: Option<bool>,
-    undated: Option<bool>,
+    q: &ItemsPageQuery<'_>,
+    prematched_tags: Option<&MatchedTags>,
+    fts_plan: Option<&FtsSearchPlan>,
+    drive_search_from_date_index: bool,
+    drive_favorites_from_date_index: bool,
+    sfw: Option<&crate::sfw_filter::SfwSettings>,
     cursor: Option<&ItemCursor>,
 ) -> Result<(String, Vec<SqlValue>)> {
-    let prematched_tag_ids = match search.map(str::trim) {
-        Some(q) if !q.is_empty() => Some(matching_tag_ids(conn, q, artist_id)?),
-        _ => None,
-    };
     let (mut conditions, mut params) = item_base_conditions(
         conn,
         "i",
-        artist_id,
-        media_type,
-        folder,
-        date_from,
-        date_to,
-        image_only,
-        untagged,
-        tag_id,
-        tag_names,
-        search,
-        prematched_tag_ids.as_deref(),
-        search_tags_only,
-        favorite_only,
-        inbox,
-        undated,
+        q,
+        prematched_tags,
+        fts_plan,
+        drive_search_from_date_index,
+        drive_favorites_from_date_index,
+        sfw,
     )?;
-    if duplicates_only.unwrap_or(false) {
-        // Regenerate the same filters under the twin alias instead of a blind
-        // textual replace, then require a second row with identical content
-        // hash satisfying them all.
-        let (mut duplicate_conditions, duplicate_params) = item_base_conditions(
-            conn,
-            "d",
-            artist_id,
-            media_type,
-            folder,
-            date_from,
-            date_to,
-            image_only,
-            untagged,
-            tag_id,
-            tag_names,
-            search,
-            prematched_tag_ids.as_deref(),
-            search_tags_only,
-            favorite_only,
-            inbox,
-            undated,
-        )?;
+    if q.duplicates_only.unwrap_or(false) {
+        let (mut duplicate_conditions, duplicate_params) =
+            item_base_conditions(conn, "d", q, prematched_tags, fts_plan, false, false, sfw)?;
         conditions.push("i.media_type IN ('image', 'video', 'source')".to_string());
         conditions.push("i.is_archive=0".to_string());
         conditions.push("i.hash_status='done'".to_string());
@@ -1082,11 +1740,43 @@ fn append_cursor_condition(
     }
 }
 
-fn matching_tag_ids(conn: &Connection, query: &str, artist_id: Option<i64>) -> Result<Vec<i64>> {
+fn distinct_tag_names(conn: &Connection) -> Result<Vec<String>> {
+    let epoch = crate::db::db_write_generation();
+    {
+        let cache = DISTINCT_TAG_NAMES_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some(entry) = guard.as_ref() {
+                if entry.epoch == epoch {
+                    return Ok(entry.names.clone());
+                }
+            }
+        }
+    }
+    // `idx_tags_name ON tags(name, artist_id)` lets `SELECT DISTINCT name FROM tags`
+    // stream unique tag names without touching the `tags` table heap.
+    let mut stmt = conn.prepare_cached("SELECT DISTINCT name FROM tags")?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if names.len() <= MAX_CACHED_DISTINCT_TAG_NAMES {
+        let cache = DISTINCT_TAG_NAMES_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = cache.lock() {
+            if crate::db::db_write_generation() == epoch {
+                *guard = Some(CachedDistinctTagNames {
+                    names: names.clone(),
+                    epoch,
+                });
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn matching_tags(conn: &Connection, query: &str, artist_id: Option<i64>) -> Result<MatchedTags> {
     let prepared = crate::pinyin_search::PreparedSearchQuery::new(query);
-    let mut out = Vec::new();
     match artist_id {
         Some(artist_id) => {
+            let mut out = Vec::new();
             let mut stmt = conn.prepare_cached("SELECT id, name FROM tags WHERE artist_id=?")?;
             let mut rows = stmt.query([artist_id])?;
             while let Some(row) = rows.next()? {
@@ -1095,19 +1785,43 @@ fn matching_tag_ids(conn: &Connection, query: &str, artist_id: Option<i64>) -> R
                     out.push(row.get::<_, i64>(0)?);
                 }
             }
+            if out.is_empty() {
+                Ok(MatchedTags::Empty)
+            } else {
+                Ok(MatchedTags::Ids(out))
+            }
         }
         None => {
+            let names = distinct_tag_names(conn)?;
+            let matched: Vec<String> = names
+                .into_iter()
+                .filter(|name| prepared.matches_single(name))
+                .collect();
+            if matched.is_empty() {
+                return Ok(MatchedTags::Empty);
+            }
+            if matched.len() <= MAX_GLOBAL_TAG_NAME_BINDS {
+                return Ok(MatchedTags::GlobalNames(matched));
+            }
+            // Broad query matching >256 distinct tag names: resolve concrete IDs.
+            let matched_set: std::collections::HashSet<&str> =
+                matched.iter().map(String::as_str).collect();
+            let mut out = Vec::new();
             let mut stmt = conn.prepare_cached("SELECT id, name FROM tags")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let name = row.get_ref(1)?.as_str()?;
-                if prepared.matches_single(name) {
+                if matched_set.contains(name) {
                     out.push(row.get::<_, i64>(0)?);
                 }
             }
+            if out.is_empty() {
+                Ok(MatchedTags::Empty)
+            } else {
+                Ok(MatchedTags::Ids(out))
+            }
         }
     }
-    Ok(out)
 }
 
 /// The page query. Kept as its own function so the join-order guarantee below
@@ -1199,6 +1913,8 @@ fn normalized_sort(sort: Option<&str>) -> &'static str {
         "size" => "size",
         "size_asc" => "size_asc",
         "scanned_desc" => "scanned_desc",
+        "random" => "random",
+        "pool_order" => "pool_order",
         _ => "date_desc",
     }
 }
@@ -1255,9 +1971,13 @@ fn item_detail_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ItemDetailRow> {
         width: row.get(22).unwrap_or(0),
         height: row.get(23).unwrap_or(0),
         favorite: row.get(24)?,
+        stars: 0,
         artist_name: row.get(25)?,
         artist_path: row.get(26)?,
         extractable_archive: false,
+        stack_id: None,
+        stack_count: None,
+        stack_kind: None,
     })
 }
 
@@ -1289,9 +2009,7 @@ fn attach_page_tags(conn: &Connection, items: &mut [ItemDetailRow]) -> Result<()
         return Ok(());
     }
     let ids = items.iter().map(|item| item.id).collect::<Vec<_>>();
-    let placeholders = std::iter::repeat_n("?", ids.len())
-        .collect::<Vec<_>>()
-        .join(",");
+    let placeholders = sql_placeholders(ids.len());
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT it.item_id, t.id, t.name, t.sort_order FROM item_tags it JOIN tags t ON t.id=it.tag_id \
          WHERE it.item_id IN ({placeholders})"
@@ -1315,6 +2033,36 @@ fn attach_page_tags(conn: &Connection, items: &mut [ItemDetailRow]) -> Result<()
     }
     for item in items {
         item.tags = by_item.remove(&item.id).unwrap_or_default();
+    }
+    Ok(())
+}
+
+fn attach_page_stacks(conn: &Connection, items: &mut [ItemDetailRow]) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let ids = items.iter().map(|item| item.id).collect::<Vec<_>>();
+    let mut summaries = crate::item_stacks::get_item_stack_summary_map(conn, &ids)?;
+    for item in items {
+        if let Some(summary) = summaries.remove(&item.id) {
+            item.stack_id = Some(summary.stack_id);
+            item.stack_count = Some(summary.stack_count);
+            item.stack_kind = Some(summary.stack_kind);
+        }
+    }
+    Ok(())
+}
+
+fn attach_page_stars(conn: &Connection, items: &mut [ItemDetailRow]) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let ids = items.iter().map(|item| item.id).collect::<Vec<_>>();
+    let mut stars_map = crate::tag_taxonomy::get_item_stars_map(conn, &ids)?;
+    for item in items {
+        if let Some(stars) = stars_map.remove(&item.id) {
+            item.stars = stars;
+        }
     }
     Ok(())
 }

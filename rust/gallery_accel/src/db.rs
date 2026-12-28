@@ -42,7 +42,17 @@ fn item_count_invalidation_suppressed() -> bool {
 fn is_item_count_table(table: &str) -> bool {
     matches!(
         table,
-        "items" | "artists" | "tags" | "item_tags" | "item_favorites"
+        "items"
+            | "artists"
+            | "tags"
+            | "item_tags"
+            | "item_favorites"
+            | "item_content_ratings"
+            | "item_auto_tags"
+            | "item_ratings"
+            | "pool_items"
+            | "tag_aliases"
+            | "tag_implications"
     )
 }
 
@@ -58,9 +68,323 @@ pub fn bump_db_write_generation() {
     }
 }
 
+type EpochCacheMap = std::collections::HashMap<i64, (Value, Instant, u64)>;
+
+/// Process-wide `(key -> Value)` TTL cache invalidated automatically on any
+/// `db_write_generation()` bump (bypassed under `#[cfg(test)]`).
+pub(crate) struct EpochValueCache {
+    inner: std::sync::OnceLock<Mutex<EpochCacheMap>>,
+    ttl: Duration,
+    max_entries: usize,
+}
+
+impl EpochValueCache {
+    pub(crate) const fn new(_ttl_secs: u64, _max_entries: usize) -> Self {
+        Self {
+            inner: std::sync::OnceLock::new(),
+            ttl: Duration::from_secs(_ttl_secs),
+            max_entries: _max_entries,
+        }
+    }
+
+    pub(crate) fn get_or_try_insert(
+        &self,
+        key: i64,
+        compute: impl FnOnce() -> Result<Value>,
+    ) -> Result<Value> {
+        {
+            let epoch = db_write_generation();
+            let cache = self
+                .inner
+                .get_or_init(|| Mutex::new(std::collections::HashMap::with_capacity(64)));
+            if let Ok(guard) = cache.lock() {
+                if let Some((val, cached_at, cached_epoch)) = guard.get(&key) {
+                    if *cached_epoch == epoch && cached_at.elapsed() < self.ttl {
+                        return Ok(val.clone());
+                    }
+                }
+            }
+            let val = compute()?;
+            if let Ok(mut guard) = cache.lock() {
+                if db_write_generation() == epoch {
+                    if guard.len() >= self.max_entries {
+                        guard.clear();
+                    }
+                    guard.insert(key, (val.clone(), Instant::now(), epoch));
+                }
+            }
+            Ok(val)
+        }
+    }
+}
+
 use anyhow::{anyhow, Context, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use axum::http::StatusCode;
+use chrono::{TimeZone, Utc};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use serde_json::Value;
+use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Shared HTTP client error carried through `anyhow::Error` and mapped by `route_kit::ApiError`.
+#[derive(Debug, Clone)]
+pub struct ClientError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl ClientError {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, message)
+    }
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, message)
+    }
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, message)
+    }
+    pub fn unprocessable(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, message)
+    }
+    pub fn payload_too_large(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, message)
+    }
+    pub fn bad_gateway(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_GATEWAY, message)
+    }
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, message)
+    }
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+pub(crate) fn now_unix_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+pub(crate) fn now_unix_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn utc_now_iso() -> String {
+    Utc::now().to_rfc3339()
+}
+
+pub(crate) fn epoch_to_rfc3339(epoch: f64) -> String {
+    let secs = epoch.floor() as i64;
+    let nanos = ((epoch - epoch.floor()).clamp(0.0, 0.999_999) * 1_000_000_000.0) as u32;
+    Utc.timestamp_opt(secs, nanos)
+        .single()
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339()
+}
+
+pub(crate) fn env_bool(name: &str, default: bool) -> bool {
+    match env::var(name) {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
+pub(crate) fn env_parse<T: std::str::FromStr>(name: &str, default: T) -> T {
+    env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<T>().ok())
+        .unwrap_or(default)
+}
+
+pub fn query_vec<T, P, F>(conn: &Connection, sql: &str, params: P, map: F) -> Result<Vec<T>>
+where
+    P: Params,
+    F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
+{
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(params, map)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn query_vec_cached<T, P, F>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    map: F,
+) -> Result<Vec<T>>
+where
+    P: Params,
+    F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
+{
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt
+        .query_map(params, map)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn query_opt<T, P, F>(conn: &Connection, sql: &str, params: P, map: F) -> Result<Option<T>>
+where
+    P: Params,
+    F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+{
+    Ok(conn.query_row(sql, params, map).optional()?)
+}
+
+pub fn query_scalar<T, P>(conn: &Connection, sql: &str, params: P) -> Result<T>
+where
+    T: rusqlite::types::FromSql,
+    P: Params,
+{
+    Ok(conn.query_row(sql, params, |row| row.get(0))?)
+}
+
+pub fn query_scalar_opt<T, P>(conn: &Connection, sql: &str, params: P) -> Result<Option<T>>
+where
+    T: rusqlite::types::FromSql,
+    P: Params,
+{
+    Ok(conn.query_row(sql, params, |row| row.get(0)).optional()?)
+}
+
+pub(crate) fn sql_placeholders(count: usize) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(count * 2 - 1);
+    for idx in 0..count {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('?');
+    }
+    out
+}
+
+pub(crate) fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    let mut stmt =
+        conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1")?;
+    Ok(stmt.query_row([table], |_| Ok(())).optional()?.is_some())
+}
+
+pub fn table_exists_bool(conn: &Connection, table: &str) -> bool {
+    table_exists(conn, table).unwrap_or(false)
+}
+
+pub(crate) fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+    let table = sql_ident(table);
+    query_vec(conn, &format!("PRAGMA table_info({table})"), [], |row| {
+        row.get(1)
+    })
+}
+
+pub(crate) fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(table_columns(conn, table)?.iter().any(|c| c == column))
+}
+
+pub(crate) fn ensure_columns(
+    conn: &Connection,
+    table: &str,
+    columns: &[(&str, &str)],
+) -> Result<()> {
+    let table = sql_ident(table);
+    let existing = table_columns(conn, table)?;
+    for (name, def) in columns {
+        let col = sql_ident(name);
+        if !existing.iter().any(|c| c == col) {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"), [])?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_app_settings_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at REAL NOT NULL DEFAULT (strftime('%s','now'))
+        );",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn get_app_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+    if !table_exists(conn, "app_settings")? {
+        return Ok(None);
+    }
+    query_scalar_opt(conn, "SELECT value FROM app_settings WHERE key=?1", [key])
+}
+
+pub(crate) fn set_app_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    ensure_app_settings_table(conn)?;
+    conn.execute(
+        "INSERT INTO app_settings (key, value, updated_at)
+         VALUES (?1, ?2, strftime('%s','now'))
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+        rusqlite::params![key, value],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn delete_app_setting(conn: &Connection, key: &str) -> Result<()> {
+    if table_exists(conn, "app_settings")? {
+        conn.execute("DELETE FROM app_settings WHERE key=?1", [key])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn load_json_setting_opt<T: DeserializeOwned>(
+    conn: &Connection,
+    key: &str,
+) -> Result<Option<T>> {
+    let Some(raw) = get_app_setting(conn, key)? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str::<T>(&raw).ok())
+}
+
+pub fn load_json_setting<T: DeserializeOwned + Default>(conn: &Connection, key: &str) -> Result<T> {
+    Ok(load_json_setting_opt(conn, key)?.unwrap_or_default())
+}
+
+pub fn save_json_setting<T: Serialize>(conn: &Connection, key: &str, value: &T) -> Result<()> {
+    set_app_setting(conn, key, &serde_json::to_string(value)?)
+}
+
+pub(crate) fn escape_like(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
 use crate::natural_sort::natural_compare;
 
 /// Hard cap for SQLite connection pool size (plan: limit pool).
@@ -96,11 +420,7 @@ struct PoolState {
 }
 
 fn pool_acquire_timeout() -> Duration {
-    env::var("DB_POOL_ACQUIRE_TIMEOUT_MS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(Duration::from_millis)
-        .unwrap_or(Duration::from_secs(10))
+    Duration::from_millis(env_parse("DB_POOL_ACQUIRE_TIMEOUT_MS", 10_000u64))
 }
 
 pub struct PooledConn {
@@ -116,6 +436,110 @@ pub fn env_db_path() -> PathBuf {
     }
     let data_dir = env::var("DATA_DIR").unwrap_or_else(|_| "data".to_string());
     Path::new(&data_dir).join("gallery.db")
+}
+
+/// Monotonic schema version stamped into `PRAGMA user_version` after all
+/// writable startup `ensure_*` migrations succeed. Bump when adding or
+/// altering startup tables, columns, indexes, or one-time migrations.
+pub(crate) const GALLERY_SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA_FAST_PATH_SENTINELS: &[&str] = &[
+    "artists",                  // ensure_product_schema (core)
+    "items",                    // ensure_product_schema (core)
+    "artist_item_counts",       // ensure_product_schema -> ensure_query_acceleration_schema
+    "artist_profile_links",     // ensure_artist_profile_links_schema
+    "artist_link_documents",    // ensure_link_schema
+    "artist_archive_passwords", // ensure_archive_password_schema
+    "download_publish_jobs",    // ensure_ingest_publish_schema
+    "netdisk_bridge_commands",  // ensure_netdisk_bridge_schema
+    "kemono_subscriptions",     // ensure_pawchive_schema
+    "content_groups",           // ensure_content_group_schema
+    "item_perceptual_hashes",   // ensure_phash_tables
+    "item_metadata",            // ensure_metadata_tables
+    "item_content_ratings",     // ensure_ai_sfw_tables
+    "agent_approval_queue",     // ensure_mcp_approval_tables
+    "tag_aliases",              // ensure_taxonomy_pools_tables
+    "artist_covers",            // ensure_ops_analytics_tables
+    "aria2_bridge_tasks",       // ensure_bridge_tables
+    "folder_rename_audit_log",  // ensure_organize_extra_tables
+    "scan_state",               // ensure_scan_state
+];
+
+pub(crate) fn begin_immediate_tx(conn: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+}
+
+pub(crate) fn in_immediate_tx<T>(
+    conn: &Connection,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+) -> Result<T> {
+    let tx = begin_immediate_tx(conn)?;
+    let out = f(&tx)?;
+    tx.commit()?;
+    Ok(out)
+}
+
+fn schema_fast_path_ready(conn: &Connection) -> bool {
+    let user_version: i64 = match conn.pragma_query_value(None, "user_version", |row| row.get(0)) {
+        Ok(version) => version,
+        Err(_) => return false,
+    };
+    if user_version != GALLERY_SCHEMA_VERSION {
+        return false;
+    }
+    let placeholders = sql_placeholders(SCHEMA_FAST_PATH_SENTINELS.len());
+    let sql = format!(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ({placeholders})"
+    );
+    let present: i64 = match conn.query_row(
+        &sql,
+        rusqlite::params_from_iter(SCHEMA_FAST_PATH_SENTINELS.iter().copied()),
+        |row| row.get(0),
+    ) {
+        Ok(count) => count,
+        Err(_) => return false,
+    };
+    present as usize == SCHEMA_FAST_PATH_SENTINELS.len()
+}
+
+fn ensure_writable_startup_schema(conn: &Connection, fresh_database: bool) -> Result<()> {
+    if !fresh_database && schema_fast_path_ready(conn) {
+        return Ok(());
+    }
+    ensure_product_schema(conn, fresh_database)?;
+    crate::artist_profile_links::ensure_artist_profile_links_schema(conn)?;
+    crate::link_index::ensure_link_schema(conn)?;
+    crate::archive_ops::ensure_archive_password_schema(conn)?;
+    crate::ingest_publish::ensure_ingest_publish_schema(conn)?;
+    crate::netdisk::ensure_netdisk_bridge_schema(conn)?;
+    crate::pawchive::ensure_pawchive_schema(conn)?;
+    // The content-group ledger is read on the read-only path (the panel
+    // and the pairing preview), so the tables have to exist before any
+    // reader looks for them. The writers self-ensure as well; this is
+    // what makes a read of a never-grouped library an empty answer
+    // instead of "no such table".
+    crate::pawchive_groups::ensure_content_group_schema(conn)?;
+    crate::perceptual_hash::ensure_phash_tables(conn)?;
+    crate::metadata_store::ensure_metadata_tables(conn)?;
+    crate::sfw_filter::ensure_ai_sfw_tables(conn)?;
+    crate::mcp_schema::ensure_mcp_approval_tables(conn)?;
+    crate::tag_taxonomy::ensure_taxonomy_pools_tables(conn)?;
+    crate::db_ops_analytics::ensure_ops_analytics_tables(conn)?;
+    crate::ingest_clipper::ensure_bridge_tables(conn)?;
+    crate::organize_primitives::ensure_organize_extra_tables(conn)?;
+    // A legacy database keeps its old scan_state shape (no stable
+    // per-run scan_id) until some scan happens to write it. Migrate
+    // at writable startup so health, /api/scan/state, WebSocket
+    // polling, and idle workers can read the schema immediately.
+    crate::scan::ensure_scan_state(conn).context("writable startup scan_state migration failed")?;
+    let current_version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .context("read SQLite user_version")?;
+    if current_version < GALLERY_SCHEMA_VERSION {
+        conn.pragma_update(None, "user_version", GALLERY_SCHEMA_VERSION)
+            .context("update SQLite user_version")?;
+    }
+    Ok(())
 }
 
 impl DbPool {
@@ -142,25 +566,7 @@ impl DbPool {
         }
         // Writable primary process must ensure schema exists (fail closed).
         if !config.read_only {
-            ensure_product_schema(&conns[0].conn, fresh_database)?;
-            crate::artist_profile_links::ensure_artist_profile_links_schema(&conns[0].conn)?;
-            crate::link_index::ensure_link_schema(&conns[0].conn)?;
-            crate::archive_ops::ensure_archive_password_schema(&conns[0].conn)?;
-            crate::ingest_publish::ensure_ingest_publish_schema(&conns[0].conn)?;
-            crate::netdisk::ensure_netdisk_bridge_schema(&conns[0].conn)?;
-            crate::pawchive::ensure_pawchive_schema(&conns[0].conn)?;
-            // The content-group ledger is read on the read-only path (the panel
-            // and the pairing preview), so the tables have to exist before any
-            // reader looks for them. The writers self-ensure as well; this is
-            // what makes a read of a never-grouped library an empty answer
-            // instead of "no such table".
-            crate::pawchive_groups::ensure_content_group_schema(&conns[0].conn)?;
-            // A legacy database keeps its old scan_state shape (no stable
-            // per-run scan_id) until some scan happens to write it. Migrate
-            // at writable startup so health, /api/scan/state, WebSocket
-            // polling, and idle workers can read the schema immediately.
-            crate::scan::ensure_scan_state(&conns[0].conn)
-                .context("writable startup scan_state migration failed")?;
+            ensure_writable_startup_schema(&conns[0].conn, fresh_database)?;
             // Statistics have to be collected before the first slow query runs,
             // and refreshed as the library grows. This also covers a fresh
             // install: an empty database analyzes in 0.17ms, and without this
@@ -341,15 +747,7 @@ fn open_db_tracked(path: &Path, read_only: bool) -> Result<(Connection, Arc<Atom
 
 fn open_readonly_db(path: &Path) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
-    let immutable = env::var("GALLERY_ACCEL_SQLITE_IMMUTABLE")
-        .map(|value| {
-            matches!(
-                value.trim().to_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false);
-    let conn = if immutable {
+    let conn = if env_bool("GALLERY_ACCEL_SQLITE_IMMUTABLE", false) {
         let uri = sqlite_immutable_uri(path);
         Connection::open_with_flags(&uri, flags)
             .with_context(|| format!("open immutable sqlite database {}", path.display()))?
@@ -685,6 +1083,9 @@ fn ensure_product_schema(conn: &Connection, _create_indexes: bool) -> Result<()>
         CREATE INDEX IF NOT EXISTS idx_items_archive_active_date
             ON items(date DESC, id DESC)
             WHERE missing = 0 AND (media_type = 'archive' OR is_archive = 1);
+        CREATE INDEX IF NOT EXISTS idx_items_artist_archive_active
+            ON items(artist_id, missing, date DESC, id DESC, file_path, file_name, file_size, file_mtime, media_type, is_archive)
+            WHERE missing = 0 AND (media_type = 'archive' OR is_archive = 1);
         CREATE INDEX IF NOT EXISTS idx_items_active_scanned
             ON items(scanned_at DESC, id DESC)
             WHERE missing = 0;
@@ -738,7 +1139,6 @@ fn ensure_product_schema(conn: &Connection, _create_indexes: bool) -> Result<()>
             ON items(artist_id, content_hash, missing);
         CREATE INDEX IF NOT EXISTS idx_items_inode_missing
             ON items(artist_id, st_dev, st_ino, missing);
-        CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_id);
         CREATE INDEX IF NOT EXISTS idx_characters_name_nocase
             ON characters(name COLLATE NOCASE);
         CREATE INDEX IF NOT EXISTS idx_character_references_character
@@ -792,19 +1192,473 @@ fn ensure_product_schema(conn: &Connection, _create_indexes: bool) -> Result<()>
             [],
         )?;
     }
+    ensure_covering_item_tags_tag_index(conn)?;
     ensure_partial_hash_queue_index(conn)?;
+    ensure_query_acceleration_schema(conn)?;
     cleanup_legacy_missing_archive_plans(conn)?;
     require_core_schema(conn)?;
     Ok(())
 }
 
-fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
-    let table = sql_ident(table);
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let columns = stmt
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(columns.iter().any(|candidate| candidate == column))
+fn ensure_covering_item_tags_tag_index(conn: &Connection) -> Result<()> {
+    let existing_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_item_tags_tag'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let already_covering = existing_sql
+        .as_deref()
+        .is_some_and(|sql| sql.to_ascii_lowercase().contains("item_id"));
+    if already_covering {
+        return Ok(());
+    }
+    if existing_sql.is_some() {
+        conn.execute("DROP INDEX IF EXISTS idx_item_tags_tag", [])?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_id, item_id)",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Unique 3-character Private Use Area trigram encoding an `artist_id`
+/// (`0..16_777_216`) inside `items_search_fts`, enabling native C-level
+/// inverted-list intersection for artist-scoped FTS5 searches.
+pub(crate) fn fts_artist_token(artist_id: i64) -> Option<String> {
+    if !(0..16_777_216).contains(&artist_id) {
+        return None;
+    }
+    let id = artist_id as u32;
+    let c0 = char::from_u32(0xE000 + ((id / 65_536) % 256))?;
+    let c1 = char::from_u32(0xE000 + ((id / 256) % 256))?;
+    let c2 = char::from_u32(0xE000 + (id % 256))?;
+    let mut out = String::with_capacity(9);
+    out.push(c0);
+    out.push(c1);
+    out.push(c2);
+    Some(out)
+}
+
+/// True when `err` is strictly SQLite's `no such table` error for `table`,
+/// allowing read paths to fall back cleanly on minimal unit-test fixtures or
+/// un-upgraded read-only databases without masking real SQLite errors.
+pub(crate) fn is_missing_aux_table_error(err: &rusqlite::Error, table: &str) -> bool {
+    match err {
+        rusqlite::Error::SqliteFailure(_, Some(msg)) => {
+            let lower = msg.to_ascii_lowercase();
+            let target = table.to_ascii_lowercase();
+            lower.contains("no such table")
+                && (lower.ends_with(&format!(": {target}"))
+                    || lower.ends_with(&format!(".{target}")))
+        }
+        _ => false,
+    }
+}
+
+/// Checks whether an optional query-acceleration table exists in `sqlite_master`.
+pub(crate) fn aux_table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    table_exists(conn, table)
+}
+
+const QUERY_ACCEL_SCHEMA_MARKER: &str = "query_accel_schema_v1";
+
+const QUERY_ACCEL_OBJECTS: &[&str] = &[
+    "artist_item_counts",
+    "tag_item_counts",
+    "artist_folder_counts",
+    "date_item_counts",
+    "artist_month_item_counts",
+    "items_search_fts",
+    "items_search_fts_vocab",
+];
+
+fn query_accel_schema_ready(conn: &Connection) -> Result<bool> {
+    if get_app_setting(conn, QUERY_ACCEL_SCHEMA_MARKER)?.as_deref() != Some("1") {
+        return Ok(false);
+    }
+    for name in QUERY_ACCEL_OBJECTS {
+        if !table_exists(conn, name)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+const QUERY_ACCEL_TRIGGERS: &[&str] = &[
+    "trg_qaccel_artist_counts_items_ai",
+    "trg_qaccel_artist_counts_items_bd",
+    "trg_qaccel_artist_counts_items_bu",
+    "trg_qaccel_artist_counts_items_au",
+    "trg_qaccel_artist_counts_tags_bi",
+    "trg_qaccel_artist_counts_tags_ad",
+    "trg_qaccel_artist_counts_favs_bi",
+    "trg_qaccel_artist_counts_favs_ad",
+    "trg_qaccel_artists_ad",
+    "trg_qaccel_tag_counts_it_bi",
+    "trg_qaccel_tag_counts_it_ad",
+    "trg_qaccel_tag_counts_items_bd",
+    "trg_qaccel_tag_counts_items_bu",
+    "trg_qaccel_tag_counts_items_au",
+    "trg_qaccel_tag_counts_tags_ad",
+    "trg_qaccel_folders_items_ai",
+    "trg_qaccel_folders_items_bd",
+    "trg_qaccel_folders_items_bu",
+    "trg_qaccel_folders_items_au",
+    "trg_qaccel_dates_items_ai",
+    "trg_qaccel_dates_items_bd",
+    "trg_qaccel_dates_items_bu",
+    "trg_qaccel_dates_items_au",
+    "trg_qaccel_fts_items_ai",
+    "trg_qaccel_fts_items_bd",
+    "trg_qaccel_fts_items_bu",
+    "trg_qaccel_fts_items_au",
+];
+
+const QUERY_ACCEL_TABLES_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS artist_item_counts (
+    artist_id INTEGER PRIMARY KEY,
+    visible_count INTEGER NOT NULL DEFAULT 0,
+    image_count INTEGER NOT NULL DEFAULT 0,
+    video_count INTEGER NOT NULL DEFAULT 0,
+    source_count INTEGER NOT NULL DEFAULT 0,
+    text_count INTEGER NOT NULL DEFAULT 0,
+    archive_count INTEGER NOT NULL DEFAULT 0,
+    image_only_count INTEGER NOT NULL DEFAULT 0,
+    undated_count INTEGER NOT NULL DEFAULT 0,
+    tagged_count INTEGER NOT NULL DEFAULT 0,
+    organized_count INTEGER NOT NULL DEFAULT 0,
+    favorite_count INTEGER NOT NULL DEFAULT 0,
+    visible_favorite_count INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+DELETE FROM artist_item_counts;
+
+CREATE TABLE IF NOT EXISTS tag_item_counts (
+    tag_id INTEGER PRIMARY KEY,
+    visible_count INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+DELETE FROM tag_item_counts;
+
+CREATE TABLE IF NOT EXISTS artist_folder_counts (
+    artist_id INTEGER NOT NULL,
+    dir_path TEXT NOT NULL,
+    item_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (artist_id, dir_path)
+) WITHOUT ROWID;
+DELETE FROM artist_folder_counts;
+
+CREATE TABLE IF NOT EXISTS date_item_counts (
+    date TEXT PRIMARY KEY,
+    visible_count INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+DELETE FROM date_item_counts;
+
+CREATE TABLE IF NOT EXISTS artist_month_item_counts (
+    artist_id INTEGER NOT NULL,
+    ym TEXT NOT NULL,
+    visible_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (artist_id, ym)
+) WITHOUT ROWID;
+DELETE FROM artist_month_item_counts;
+
+DROP TABLE IF EXISTS items_search_fts_vocab;
+DROP TABLE IF EXISTS items_search_fts;
+CREATE VIRTUAL TABLE items_search_fts USING fts5(
+    search_text,
+    content='',
+    contentless_delete=1,
+    detail=full,
+    tokenize='trigram case_sensitive 1'
+);
+CREATE VIRTUAL TABLE items_search_fts_vocab USING fts5vocab(items_search_fts, row);
+"#;
+
+const ARTIST_COUNT_COLS: &[&str] = &[
+    "visible_count",
+    "image_count",
+    "video_count",
+    "source_count",
+    "text_count",
+    "archive_count",
+    "image_only_count",
+    "undated_count",
+    "tagged_count",
+    "organized_count",
+    "favorite_count",
+    "visible_favorite_count",
+];
+
+fn qaccel_vis(p: &str) -> String {
+    format!(
+        "({p}media_type IN ('image', 'video', 'source', 'archive', 'text') OR {p}is_archive = 1)"
+    )
+}
+
+fn qaccel_undated(p: &str) -> String {
+    format!(
+        "(COALESCE({p}manual_date, '') = '' AND COALESCE({p}detected_date, '') = '' AND (COALESCE({p}date, '') = '' OR substr({p}date, 1, 4) = '0000'))"
+    )
+}
+
+fn qaccel_artist_count_cases(p: &str) -> Vec<String> {
+    let vis = qaccel_vis(p);
+    let und = qaccel_undated(p);
+    let has_tag = format!("EXISTS (SELECT 1 FROM item_tags WHERE item_id = {p}id)");
+    let has_fav = format!("EXISTS (SELECT 1 FROM item_favorites WHERE item_id = {p}id)");
+    vec![
+        format!("CASE WHEN {vis} THEN 1 ELSE 0 END"),
+        format!("CASE WHEN {p}media_type = 'image' AND {p}is_archive = 0 THEN 1 ELSE 0 END"),
+        format!("CASE WHEN {p}media_type = 'video' AND {p}is_archive = 0 THEN 1 ELSE 0 END"),
+        format!("CASE WHEN {p}media_type = 'source' AND {p}is_archive = 0 THEN 1 ELSE 0 END"),
+        format!("CASE WHEN {p}media_type = 'text' AND {p}is_archive = 0 THEN 1 ELSE 0 END"),
+        format!("CASE WHEN {p}is_archive = 1 OR {p}media_type = 'archive' THEN 1 ELSE 0 END"),
+        format!("CASE WHEN {p}media_type IN ('image', 'video', 'source') THEN 1 ELSE 0 END"),
+        format!("CASE WHEN {vis} AND {und} THEN 1 ELSE 0 END"),
+        format!("CASE WHEN {vis} AND {has_tag} THEN 1 ELSE 0 END"),
+        format!(
+            "CASE WHEN {vis} AND {has_tag} AND NOT {und} AND COALESCE({p}folder_name, '') != '' THEN 1 ELSE 0 END"
+        ),
+        format!("CASE WHEN {has_fav} THEN 1 ELSE 0 END"),
+        format!("CASE WHEN {vis} AND {has_fav} THEN 1 ELSE 0 END"),
+    ]
+}
+
+fn qaccel_dir_path(p: &str) -> String {
+    let fp = format!("replace(COALESCE({p}file_path, ''), '\\', '/')");
+    let fn_ = format!("COALESCE({p}file_name, '')");
+    format!(
+        "CASE WHEN length({fn_}) > 0 AND instr({fn_}, '/') = 0 AND instr({fn_}, '\\') = 0 \
+         AND length({fp}) > length({fn_}) \
+         AND substr({fp}, length({fp}) - length({fn_})) = '/' || {fn_} \
+         THEN rtrim(substr({fp}, 1, length({fp}) - length({fn_}) - 1), '/') \
+         ELSE char(1) || COALESCE({p}file_path, '') END"
+    )
+}
+
+fn qaccel_fts_text(p: &str) -> String {
+    format!(
+        "lower(char(57344 + ((MAX({p}artist_id, 0) / 65536) % 256)) \
+         || char(57344 + ((MAX({p}artist_id, 0) / 256) % 256)) \
+         || char(57344 + (MAX({p}artist_id, 0) % 256)) \
+         || char(31) || COALESCE({p}file_path, '') \
+         || CASE WHEN length(COALESCE({p}file_name, '')) > 0 AND instr(COALESCE({p}file_path, ''), {p}file_name) = 0 THEN char(31) || {p}file_name ELSE '' END \
+         || CASE WHEN length(COALESCE({p}folder_name, '')) > 0 AND instr(COALESCE({p}file_path, ''), {p}folder_name) = 0 THEN char(31) || {p}folder_name ELSE '' END \
+         || char(31))"
+    )
+}
+
+fn build_query_accel_drop_triggers_sql() -> String {
+    QUERY_ACCEL_TRIGGERS
+        .iter()
+        .map(|name| format!("DROP TRIGGER IF EXISTS {name};"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn build_query_accel_backfill_sql() -> String {
+    let cols = ARTIST_COUNT_COLS.join(", ");
+    let sums = qaccel_artist_count_cases("i.")
+        .into_iter()
+        .map(|expr| format!("SUM({expr})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let vis_i = qaccel_vis("i.");
+    let vis = qaccel_vis("");
+    let dir_path = qaccel_dir_path("");
+    let fts_text = qaccel_fts_text("");
+    format!(
+        "INSERT INTO artist_item_counts (artist_id, {cols})
+         SELECT i.artist_id, {sums} FROM items i WHERE i.missing = 0 GROUP BY i.artist_id;
+         INSERT INTO tag_item_counts (tag_id, visible_count)
+         SELECT it.tag_id, COUNT(*) FROM item_tags it JOIN items i ON i.id = it.item_id
+         WHERE i.missing = 0 AND {vis_i} GROUP BY it.tag_id;
+         INSERT INTO artist_folder_counts (artist_id, dir_path, item_count)
+         SELECT artist_id, {dir_path} AS dir_path, COUNT(*) FROM items
+         WHERE missing = 0 AND {vis} GROUP BY artist_id, dir_path;
+         INSERT INTO date_item_counts (date, visible_count)
+         SELECT COALESCE(date, ''), COUNT(*) FROM items WHERE missing = 0 AND {vis} GROUP BY COALESCE(date, '');
+         INSERT INTO artist_month_item_counts (artist_id, ym, visible_count)
+         SELECT artist_id, substr(COALESCE(date, ''), 1, 7), COUNT(*) FROM items
+         WHERE missing = 0 AND {vis} GROUP BY artist_id, substr(COALESCE(date, ''), 1, 7);
+         INSERT INTO items_search_fts (rowid, search_text)
+         SELECT id, {fts_text} FROM items WHERE missing = 0 AND {vis};"
+    )
+}
+
+fn build_query_accel_triggers_sql() -> String {
+    let cols = ARTIST_COUNT_COLS.join(", ");
+    let upsert_vals = qaccel_artist_count_cases("NEW.").join(", ");
+    let upsert_sets = ARTIST_COUNT_COLS
+        .iter()
+        .map(|c| format!("{c} = {c} + excluded.{c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let artist_add_body = format!(
+        "INSERT INTO artist_item_counts (artist_id, {cols}) VALUES (NEW.artist_id, {upsert_vals})
+         ON CONFLICT(artist_id) DO UPDATE SET {upsert_sets};"
+    );
+    let artist_sub_sets = ARTIST_COUNT_COLS
+        .iter()
+        .zip(qaccel_artist_count_cases("OLD."))
+        .map(|(c, expr)| format!("{c} = {c} - ({expr})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let artist_sub_body =
+        format!("UPDATE artist_item_counts SET {artist_sub_sets} WHERE artist_id = OLD.artist_id;");
+    let artist_upd_cond = "OLD.artist_id != NEW.artist_id OR OLD.missing != NEW.missing \
+        OR OLD.media_type != NEW.media_type OR OLD.is_archive != NEW.is_archive \
+        OR COALESCE(OLD.manual_date, '') != COALESCE(NEW.manual_date, '') \
+        OR COALESCE(OLD.detected_date, '') != COALESCE(NEW.detected_date, '') \
+        OR COALESCE(OLD.date, '') != COALESCE(NEW.date, '') \
+        OR COALESCE(OLD.folder_name, '') != COALESCE(NEW.folder_name, '')";
+
+    let vis_i = qaccel_vis("i.");
+    let vis_new = qaccel_vis("NEW.");
+    let vis_old = qaccel_vis("OLD.");
+    let und_i = qaccel_undated("i.");
+    let dir_new = qaccel_dir_path("NEW.");
+    let dir_old = qaccel_dir_path("OLD.");
+    let fts_new = qaccel_fts_text("NEW.");
+
+    let folder_upd_cond = "OLD.artist_id != NEW.artist_id \
+        OR COALESCE(OLD.file_path, '') != COALESCE(NEW.file_path, '') \
+        OR COALESCE(OLD.file_name, '') != COALESCE(NEW.file_name, '') \
+        OR OLD.missing != NEW.missing OR OLD.media_type != NEW.media_type OR OLD.is_archive != NEW.is_archive";
+    let folder_add_body = format!(
+        "INSERT INTO artist_folder_counts (artist_id, dir_path, item_count) VALUES (NEW.artist_id, {dir_new}, 1)
+         ON CONFLICT(artist_id, dir_path) DO UPDATE SET item_count = item_count + 1;"
+    );
+    let folder_sub_body = format!(
+        "UPDATE artist_folder_counts SET item_count = item_count - 1 WHERE artist_id = OLD.artist_id AND dir_path = {dir_old};
+         DELETE FROM artist_folder_counts WHERE artist_id = OLD.artist_id AND dir_path = {dir_old} AND item_count <= 0;"
+    );
+
+    let date_upd_cond = "OLD.artist_id != NEW.artist_id \
+        OR COALESCE(OLD.date, '') != COALESCE(NEW.date, '') \
+        OR OLD.missing != NEW.missing OR OLD.media_type != NEW.media_type OR OLD.is_archive != NEW.is_archive";
+    let date_add_body =
+        "INSERT INTO date_item_counts (date, visible_count) VALUES (COALESCE(NEW.date, ''), 1)
+         ON CONFLICT(date) DO UPDATE SET visible_count = visible_count + 1;
+         INSERT INTO artist_month_item_counts (artist_id, ym, visible_count)
+         VALUES (NEW.artist_id, substr(COALESCE(NEW.date, ''), 1, 7), 1)
+         ON CONFLICT(artist_id, ym) DO UPDATE SET visible_count = visible_count + 1;";
+    let date_sub_body =
+        "UPDATE date_item_counts SET visible_count = visible_count - 1 WHERE date = COALESCE(OLD.date, '');
+         DELETE FROM date_item_counts WHERE date = COALESCE(OLD.date, '') AND visible_count <= 0;
+         UPDATE artist_month_item_counts SET visible_count = visible_count - 1
+         WHERE artist_id = OLD.artist_id AND ym = substr(COALESCE(OLD.date, ''), 1, 7);
+         DELETE FROM artist_month_item_counts
+         WHERE artist_id = OLD.artist_id AND ym = substr(COALESCE(OLD.date, ''), 1, 7) AND visible_count <= 0;";
+
+    let fts_upd_cond = format!(
+        "{folder_upd_cond} OR COALESCE(OLD.folder_name, '') != COALESCE(NEW.folder_name, '')"
+    );
+    let fts_add_body =
+        format!("INSERT INTO items_search_fts (rowid, search_text) VALUES (NEW.id, {fts_new});");
+    let tag_item_sub = "UPDATE tag_item_counts SET visible_count = visible_count - 1
+        WHERE tag_id IN (SELECT tag_id FROM item_tags WHERE item_id = OLD.id);
+        DELETE FROM tag_item_counts
+        WHERE tag_id IN (SELECT tag_id FROM item_tags WHERE item_id = OLD.id) AND visible_count <= 0;";
+
+    let artist_tag_delta = |sign: &str, row: &str| {
+        format!(
+            "UPDATE artist_item_counts SET tagged_count = tagged_count {sign} 1,
+             organized_count = organized_count {sign} COALESCE((
+                 SELECT CASE WHEN NOT {und_i} AND COALESCE(i.folder_name, '') != '' THEN 1 ELSE 0 END
+                 FROM items i WHERE i.id = {row}.item_id
+             ), 0)
+             WHERE artist_id = (SELECT i.artist_id FROM items i WHERE i.id = {row}.item_id AND i.missing = 0 AND {vis_i});"
+        )
+    };
+    let artist_fav_delta = |sign: &str, row: &str| {
+        format!(
+            "UPDATE artist_item_counts SET favorite_count = favorite_count {sign} 1,
+             visible_favorite_count = visible_favorite_count {sign} COALESCE((
+                 SELECT CASE WHEN {vis_i} THEN 1 ELSE 0 END FROM items i WHERE i.id = {row}.item_id
+             ), 0)
+             WHERE artist_id = (SELECT i.artist_id FROM items i WHERE i.id = {row}.item_id AND i.missing = 0);"
+        )
+    };
+
+    format!(
+        "CREATE TRIGGER trg_qaccel_artist_counts_items_ai AFTER INSERT ON items WHEN NEW.missing = 0 BEGIN {artist_add_body} END;
+         CREATE TRIGGER trg_qaccel_artist_counts_items_bd BEFORE DELETE ON items WHEN OLD.missing = 0 BEGIN {artist_sub_body} END;
+         CREATE TRIGGER trg_qaccel_artist_counts_items_bu BEFORE UPDATE OF artist_id, missing, media_type, is_archive, manual_date, detected_date, date, folder_name ON items WHEN OLD.missing = 0 AND ({artist_upd_cond}) BEGIN {artist_sub_body} END;
+         CREATE TRIGGER trg_qaccel_artist_counts_items_au AFTER UPDATE OF artist_id, missing, media_type, is_archive, manual_date, detected_date, date, folder_name ON items WHEN NEW.missing = 0 AND ({artist_upd_cond}) BEGIN {artist_add_body} END;
+         CREATE TRIGGER trg_qaccel_artist_counts_tags_bi BEFORE INSERT ON item_tags WHEN NOT EXISTS (SELECT 1 FROM item_tags WHERE item_id = NEW.item_id) BEGIN {} END;
+         CREATE TRIGGER trg_qaccel_artist_counts_tags_ad AFTER DELETE ON item_tags WHEN NOT EXISTS (SELECT 1 FROM item_tags WHERE item_id = OLD.item_id) BEGIN {} END;
+         CREATE TRIGGER trg_qaccel_artist_counts_favs_bi BEFORE INSERT ON item_favorites WHEN NOT EXISTS (SELECT 1 FROM item_favorites WHERE item_id = NEW.item_id) BEGIN {} END;
+         CREATE TRIGGER trg_qaccel_artist_counts_favs_ad AFTER DELETE ON item_favorites BEGIN {} END;
+         CREATE TRIGGER trg_qaccel_artists_ad AFTER DELETE ON artists BEGIN
+             DELETE FROM artist_item_counts WHERE artist_id = OLD.id;
+             DELETE FROM artist_folder_counts WHERE artist_id = OLD.id;
+             DELETE FROM artist_month_item_counts WHERE artist_id = OLD.id;
+         END;
+         CREATE TRIGGER trg_qaccel_tag_counts_it_bi BEFORE INSERT ON item_tags WHEN NOT EXISTS (SELECT 1 FROM item_tags WHERE item_id = NEW.item_id AND tag_id = NEW.tag_id) BEGIN
+             INSERT INTO tag_item_counts (tag_id, visible_count)
+             SELECT NEW.tag_id, 1 FROM items i WHERE i.id = NEW.item_id AND i.missing = 0 AND {vis_i}
+             ON CONFLICT(tag_id) DO UPDATE SET visible_count = visible_count + 1;
+         END;
+         CREATE TRIGGER trg_qaccel_tag_counts_it_ad AFTER DELETE ON item_tags BEGIN
+             UPDATE tag_item_counts SET visible_count = visible_count - 1
+             WHERE tag_id = OLD.tag_id AND EXISTS (SELECT 1 FROM items i WHERE i.id = OLD.item_id AND i.missing = 0 AND {vis_i});
+             DELETE FROM tag_item_counts WHERE tag_id = OLD.tag_id AND visible_count <= 0;
+         END;
+         CREATE TRIGGER trg_qaccel_tag_counts_items_bd BEFORE DELETE ON items WHEN OLD.missing = 0 AND {vis_old} BEGIN {tag_item_sub} END;
+         CREATE TRIGGER trg_qaccel_tag_counts_items_bu BEFORE UPDATE OF missing, media_type, is_archive ON items WHEN (OLD.missing = 0 AND {vis_old}) AND NOT (NEW.missing = 0 AND {vis_new}) BEGIN {tag_item_sub} END;
+         CREATE TRIGGER trg_qaccel_tag_counts_items_au AFTER UPDATE OF missing, media_type, is_archive ON items WHEN NOT (OLD.missing = 0 AND {vis_old}) AND (NEW.missing = 0 AND {vis_new}) BEGIN
+             INSERT INTO tag_item_counts (tag_id, visible_count) SELECT tag_id, 1 FROM item_tags WHERE item_id = NEW.id
+             ON CONFLICT(tag_id) DO UPDATE SET visible_count = visible_count + 1;
+         END;
+         CREATE TRIGGER trg_qaccel_tag_counts_tags_ad AFTER DELETE ON tags BEGIN DELETE FROM tag_item_counts WHERE tag_id = OLD.id; END;
+         CREATE TRIGGER trg_qaccel_folders_items_ai AFTER INSERT ON items WHEN NEW.missing = 0 AND {vis_new} BEGIN {folder_add_body} END;
+         CREATE TRIGGER trg_qaccel_folders_items_bd BEFORE DELETE ON items WHEN OLD.missing = 0 AND {vis_old} BEGIN {folder_sub_body} END;
+         CREATE TRIGGER trg_qaccel_folders_items_bu BEFORE UPDATE OF artist_id, file_path, file_name, missing, media_type, is_archive ON items WHEN OLD.missing = 0 AND {vis_old} AND ({folder_upd_cond}) BEGIN {folder_sub_body} END;
+         CREATE TRIGGER trg_qaccel_folders_items_au AFTER UPDATE OF artist_id, file_path, file_name, missing, media_type, is_archive ON items WHEN NEW.missing = 0 AND {vis_new} AND ({folder_upd_cond}) BEGIN {folder_add_body} END;
+         CREATE TRIGGER trg_qaccel_dates_items_ai AFTER INSERT ON items WHEN NEW.missing = 0 AND {vis_new} BEGIN {date_add_body} END;
+         CREATE TRIGGER trg_qaccel_dates_items_bd BEFORE DELETE ON items WHEN OLD.missing = 0 AND {vis_old} BEGIN {date_sub_body} END;
+         CREATE TRIGGER trg_qaccel_dates_items_bu BEFORE UPDATE OF artist_id, date, missing, media_type, is_archive ON items WHEN OLD.missing = 0 AND {vis_old} AND ({date_upd_cond}) BEGIN {date_sub_body} END;
+         CREATE TRIGGER trg_qaccel_dates_items_au AFTER UPDATE OF artist_id, date, missing, media_type, is_archive ON items WHEN NEW.missing = 0 AND {vis_new} AND ({date_upd_cond}) BEGIN {date_add_body} END;
+         CREATE TRIGGER trg_qaccel_fts_items_ai AFTER INSERT ON items WHEN NEW.missing = 0 AND {vis_new} BEGIN {fts_add_body} END;
+         CREATE TRIGGER trg_qaccel_fts_items_bd BEFORE DELETE ON items WHEN OLD.missing = 0 AND {vis_old} BEGIN DELETE FROM items_search_fts WHERE rowid = OLD.id; END;
+         CREATE TRIGGER trg_qaccel_fts_items_bu BEFORE UPDATE OF artist_id, file_path, file_name, folder_name, missing, media_type, is_archive ON items WHEN OLD.missing = 0 AND {vis_old} AND ({fts_upd_cond}) BEGIN DELETE FROM items_search_fts WHERE rowid = OLD.id; END;
+         CREATE TRIGGER trg_qaccel_fts_items_au AFTER UPDATE OF artist_id, file_path, file_name, folder_name, missing, media_type, is_archive ON items WHEN NEW.missing = 0 AND {vis_new} AND ({fts_upd_cond}) BEGIN {fts_add_body} END;",
+        artist_tag_delta("+", "NEW"),
+        artist_tag_delta("-", "OLD"),
+        artist_fav_delta("+", "NEW"),
+        artist_fav_delta("-", "OLD"),
+    )
+}
+
+fn ensure_query_acceleration_schema(conn: &Connection) -> Result<()> {
+    if query_accel_schema_ready(conn)? {
+        return Ok(());
+    }
+    let started = Instant::now();
+    let has_items = query_opt(conn, "SELECT 1 FROM items LIMIT 1", [], |_| Ok(()))?.is_some();
+    let tx = begin_immediate_tx(conn)?;
+    tx.execute_batch(&build_query_accel_drop_triggers_sql())
+        .context("drop stale query acceleration triggers")?;
+    tx.execute_batch(QUERY_ACCEL_TABLES_SQL)
+        .context("create query acceleration tables and FTS5 index")?;
+    if has_items {
+        tx.execute_batch(&build_query_accel_backfill_sql())
+            .context("backfill query acceleration tables and FTS5 index")?;
+    }
+    tx.execute_batch(&build_query_accel_triggers_sql())
+        .context("install query acceleration triggers")?;
+    set_app_setting(&tx, QUERY_ACCEL_SCHEMA_MARKER, "1")
+        .context("record query acceleration schema marker")?;
+    tx.commit()?;
+    if has_items {
+        log_info!(
+            "query acceleration schema and FTS5 trigram index initialized in {} ms",
+            started.elapsed().as_millis()
+        );
+    }
+    Ok(())
 }
 
 fn ensure_partial_hash_queue_index(conn: &Connection) -> Result<()> {
@@ -840,39 +1694,13 @@ fn ensure_partial_hash_queue_index(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Collect and refresh the SQLite query-planner statistics for the library.
-///
-/// SQLite only learns real cardinalities from `sqlite_stat1`, which is written
-/// exclusively by `ANALYZE`. Without it the planner falls back to estimates
-/// that are far off for this database's shape (750k+ `items`, a few thousand
-/// `item_tags`), and it then drives the tag-count aggregate from the wrong side
-/// of the join: the same SQL over the same rows returned 6.9s in production,
-/// 10.3s with a cold cache locally and 249ms warm, against 1.4-13ms once
-/// statistics existed.
-///
-/// Statistics are collected at writable startup and re-collected once the
-/// library has changed scale (see [`STATS_REFRESH_FACTOR`]). The same check runs
-/// from the scan and hash loops through [`StatsRefreshGate`], because a startup
-/// bootstrap alone only covers "the library grew while the service was down":
-/// a fresh install analyzes an empty database and then imports the whole
-/// library without ever reaching another startup. Measured on a 260MB
-/// same-shape database: 0.17ms on an empty database, 447ms bootstrap on a
-/// populated one, and a no-op check costs one covering-index `COUNT(*)`
-/// (~29ms at 755k items).
-///
-/// `PRAGMA optimize` is deliberately *not* the refresh mechanism. Measured on
-/// the bundled SQLite: it is a no-op after a 1000x row growth (0.01ms, stat
-/// unchanged), and it only re-analyzes a table the planner has already read
-/// statistics for — and then still skipped a 10x growth. It would have been a
-/// no-op in exactly the case this refresh exists for.
 pub fn ensure_query_planner_stats(conn: &Connection) -> Result<()> {
     refresh_query_planner_stats(conn).map(|_| ())
 }
 
-/// Returns `true` when `ANALYZE` actually ran.
 fn refresh_query_planner_stats(conn: &Connection) -> Result<bool> {
-    let live_items = count_items(conn)?;
-    let live_item_tags = count_item_tags(conn)?;
+    let live_items: i64 = query_scalar(conn, "SELECT COUNT(*) FROM items", [])?;
+    let live_item_tags: i64 = query_scalar(conn, "SELECT COUNT(*) FROM item_tags", [])?;
     if query_planner_stats_are_current(conn, live_items, live_item_tags)? {
         return Ok(false);
     }
@@ -883,10 +1711,22 @@ fn refresh_query_planner_stats(conn: &Connection) -> Result<bool> {
         .context("refresh query planner statistics failed");
     let _ = conn.pragma_update(None, "analysis_limit", 0i64);
     analyze_res?;
-    record_analyzed_items(conn, live_items, live_item_tags)?;
-    // Only report work that was actually done. A fresh install analyzes an
-    // empty database in well under a millisecond, and logging it would create
-    // `gallery.log` on a brand-new install before anything has happened.
+    for (key, value) in [
+        (ANALYZED_ITEMS_SETTING, live_items),
+        (ANALYZED_ITEM_TAGS_SETTING, live_item_tags),
+        (
+            ANALYZED_SCHEMA_VERSION_SETTING,
+            CURRENT_STATS_SCHEMA_VERSION,
+        ),
+    ] {
+        conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, strftime('%s','now'))
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+             WHERE app_settings.value <> excluded.value",
+            rusqlite::params![key, value.to_string()],
+        )
+        .context("record analyzed cardinality")?;
+    }
     if live_items > 0 || live_item_tags > 0 {
         log_info!(
             "query planner statistics collected with ANALYZE in {} ms ({} items, {} item_tags)",
@@ -898,26 +1738,15 @@ fn refresh_query_planner_stats(conn: &Connection) -> Result<bool> {
     Ok(true)
 }
 
-/// True when the recorded `ANALYZE` baseline still represents the library.
-///
-/// A recorded baseline of `0` means "this empty library has already been
-/// analyzed", not "statistics were never collected". Without that distinction an
-/// install that stays empty re-runs `ANALYZE` and rewrites the setting on every
-/// single startup, which is a write per boot for no benefit. A *missing*
-/// baseline is never current, so a database whose statistics predate this
-/// setting is analyzed once and then adopted.
 fn query_planner_stats_are_current(
     conn: &Connection,
     live_items: i64,
     live_item_tags: i64,
 ) -> Result<bool> {
-    let Some(analyzed_items) = recorded_analyzed_items(conn)? else {
+    let Some(analyzed_items) = recorded_setting_count(conn, ANALYZED_ITEMS_SETTING)? else {
         return Ok(false);
     };
-    // A database written before the tag baseline or current index-set version
-    // existed reads as "never collected" and re-analyzes once, then records all
-    // baseline keys so new indexes gain sqlite_stat1 entries on upgrade.
-    let Some(analyzed_item_tags) = recorded_analyzed_item_tags(conn)? else {
+    let Some(analyzed_item_tags) = recorded_setting_count(conn, ANALYZED_ITEM_TAGS_SETTING)? else {
         return Ok(false);
     };
     if recorded_setting_count(conn, ANALYZED_SCHEMA_VERSION_SETTING)?
@@ -929,14 +1758,6 @@ fn query_planner_stats_are_current(
         && cardinality_is_current(live_item_tags, analyzed_item_tags))
 }
 
-/// `true` while `live` is close enough to `analyzed` for the recorded statistics
-/// to still describe the table.
-///
-/// Growth *and* shrinkage both invalidate: a table that shrank to a quarter is
-/// as mis-estimated as one that quadrupled. A recorded `0` means "this table was
-/// already empty when we last looked", so it stays current only while it still
-/// is — treating `0` as "within 4x of everything" would make an empty library
-/// re-analyze on every single start.
 fn cardinality_is_current(live: i64, analyzed: i64) -> bool {
     if analyzed == 0 {
         return live == 0;
@@ -945,36 +1766,13 @@ fn cardinality_is_current(live: i64, analyzed: i64) -> bool {
         && live.saturating_mul(STATS_REFRESH_FACTOR) > analyzed
 }
 
-/// Row-count change, in either direction, that makes recorded statistics
-/// unrepresentative enough to re-collect. `PRAGMA optimize` tolerates 10x of
-/// growth before it even considers a table; acting at 4x keeps the planner on
-/// current cardinalities without re-reading a 1.2GiB database on every start.
 const STATS_REFRESH_FACTOR: i64 = 4;
-
-/// Default ceiling on how often the runtime refresh may look at the library.
 const DEFAULT_STATS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-
-/// `app_settings.key` holding the item count observed by the last `ANALYZE`.
 const ANALYZED_ITEMS_SETTING: &str = "query_planner_analyzed_items";
-
-/// `app_settings.key` holding the `item_tags` count observed by the last
-/// `ANALYZE`. A database written before this key existed simply reads as
-/// "never collected" once, re-analyzes, and records both keys.
 const ANALYZED_ITEM_TAGS_SETTING: &str = "query_planner_analyzed_item_tags";
-
-/// `app_settings.key` tracking the index-schema generation covered by the last
-/// `ANALYZE`, ensuring newly introduced indexes get `sqlite_stat1` statistics
-/// on upgrade without waiting for a 4x library size change.
 const ANALYZED_SCHEMA_VERSION_SETTING: &str = "query_planner_stats_schema_version";
-const CURRENT_STATS_SCHEMA_VERSION: i64 = 3;
+const CURRENT_STATS_SCHEMA_VERSION: i64 = 4;
 
-/// Bounded-rate gate for the runtime statistics refresh.
-///
-/// The startup bootstrap is unconditional — it has to run before the first slow
-/// query. The runtime refresh is called from inside the scan and hash loops,
-/// where an ungated check would cost one library-wide `COUNT(*)` per file and
-/// per batch. The gate puts a fixed ceiling on that cost per process, no matter
-/// how much work the loops do.
 #[derive(Debug)]
 pub struct StatsRefreshGate {
     interval: Duration,
@@ -989,43 +1787,26 @@ impl StatsRefreshGate {
         }
     }
 
-    /// Interval from `GALLERY_STATS_REFRESH_INTERVAL` seconds. `0` disables the
-    /// runtime refresh entirely; an unparsable value falls back to the default
-    /// rather than silently disabling it.
     pub fn from_env() -> Self {
-        let interval = env::var("GALLERY_STATS_REFRESH_INTERVAL")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .map(Duration::from_secs)
-            .unwrap_or(DEFAULT_STATS_REFRESH_INTERVAL);
-        Self::new(interval)
+        Self::new(Duration::from_secs(env_parse(
+            "GALLERY_STATS_REFRESH_INTERVAL",
+            DEFAULT_STATS_REFRESH_INTERVAL.as_secs(),
+        )))
     }
 
     pub fn interval(&self) -> Duration {
         self.interval
     }
 
-    /// Returns `true` when the gate opened and the refresh ran.
-    ///
-    /// The gate closes for a full interval *before* the work is attempted, so a
-    /// refresh that fails — lock contention, a read-only connection — gets a
-    /// bounded retry on the next interval instead of a retry storm. The error is
-    /// returned for the caller to log; it must never fail the scan or hash batch
-    /// that triggered it, because the data stays correct either way.
     pub fn maybe_refresh(&self, conn: &Connection) -> Result<bool> {
         if self.interval.is_zero() {
             return Ok(false);
         }
         {
-            let mut last = self
-                .last
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
-            if let Some(previous) = *last {
-                if now.duration_since(previous) < self.interval {
-                    return Ok(false);
-                }
+            if last.is_some_and(|prev| now.duration_since(prev) < self.interval) {
+                return Ok(false);
             }
             *last = Some(now);
         }
@@ -1033,15 +1814,6 @@ impl StatsRefreshGate {
         Ok(true)
     }
 
-    /// Refresh inside the gate and swallow the error.
-    ///
-    /// A failed `ANALYZE` — lock contention, a full disk — must not turn a
-    /// successful scan or hash batch into a failed one: the data stays correct and
-    /// the queries keep the old plan until the gate opens again. The gate is
-    /// closed before the attempt, so the retry is bounded rather than per file.
-    ///
-    /// Called from the two worker loops and from the manual scan and hash routes:
-    /// the manual routes do the same work, so they must close the same gap.
     pub fn refresh_after_work(&self, conn: &Connection) {
         if let Err(error) = self.maybe_refresh(conn) {
             log_error!("query planner statistics refresh failed: {error:#}");
@@ -1049,100 +1821,24 @@ impl StatsRefreshGate {
     }
 }
 
-fn count_items(conn: &Connection) -> Result<i64> {
-    Ok(conn.query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))?)
-}
-
-/// `item_tags` cardinality, the other half of the tag aggregate's join.
-///
-/// The mis-plan this whole module exists to prevent is the planner driving the
-/// tag-count aggregate from the wrong side of the `items`/`item_tags` join, so
-/// it is the *ratio* between the two tables that matters. Measuring on the
-/// 755k-item reference library: this costs 0.02ms against 17.2ms for the
-/// `items` count, because `item_tags` is small and the count rides a covering
-/// index. It is only ever read from inside the rate-limited gate, never per
-/// poll, so it does not reintroduce a per-round full-table count.
-fn count_item_tags(conn: &Connection) -> Result<i64> {
-    Ok(conn.query_row("SELECT COUNT(*) FROM item_tags", [], |row| row.get(0))?)
-}
-
-fn recorded_analyzed_items(conn: &Connection) -> Result<Option<i64>> {
-    recorded_setting_count(conn, ANALYZED_ITEMS_SETTING)
-}
-
-fn recorded_analyzed_item_tags(conn: &Connection) -> Result<Option<i64>> {
-    recorded_setting_count(conn, ANALYZED_ITEM_TAGS_SETTING)
-}
-
 fn recorded_setting_count(conn: &Connection, key: &str) -> Result<Option<i64>> {
-    Ok(conn
-        .query_row(
-            "SELECT value FROM app_settings WHERE key=?1",
-            [key],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .and_then(|value| value.trim().parse::<i64>().ok()))
-}
-
-/// Persist the cardinalities `ANALYZE` was run against.
-///
-/// The `WHERE value <> excluded.value` guard matters because this runs on the
-/// startup path: without it a caller that reached here for any reason rewrites
-/// the row and bumps `updated_at`, which turns a no-op startup into a write and
-/// makes the setting useless for detecting whether anything actually changed.
-fn record_analyzed_items(conn: &Connection, items: i64, item_tags: i64) -> Result<()> {
-    record_setting_count(conn, ANALYZED_ITEMS_SETTING, items)?;
-    record_setting_count(conn, ANALYZED_ITEM_TAGS_SETTING, item_tags)?;
-    record_setting_count(
-        conn,
-        ANALYZED_SCHEMA_VERSION_SETTING,
-        CURRENT_STATS_SCHEMA_VERSION,
-    )?;
-    Ok(())
-}
-
-fn record_setting_count(conn: &Connection, key: &str, value: i64) -> Result<()> {
-    conn.execute(
-        "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, strftime('%s','now'))
-         ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
-         WHERE app_settings.value <> excluded.value",
-        rusqlite::params![key, value.to_string()],
-    )
-    .context("record analyzed cardinality")?;
-    Ok(())
+    Ok(get_app_setting(conn, key)?.and_then(|v| v.trim().parse::<i64>().ok()))
 }
 
 fn ensure_character_reference_columns(conn: &Connection) -> Result<()> {
-    let columns = conn
-        .prepare("PRAGMA table_info(character_references)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (name, definition) in [
-        ("embedding_model_repo_id", "TEXT NOT NULL DEFAULT ''"),
-        ("embedding_model_variant", "TEXT NOT NULL DEFAULT ''"),
-        ("embedding_model_file", "TEXT NOT NULL DEFAULT ''"),
-        ("embedding_updated_at", "REAL"),
-        // Server-side path of a manually uploaded reference photo. NULL for
-        // tag_single rows, which preview through their library item instead.
-        ("image_path", "TEXT"),
-        // Autonomous organization pipeline (RFC-2026-AUTONOMOUS-ORGANIZE v2):
-        // which cluster sample the vector represents, and whether it belongs
-        // to the verified retrieval library (0 = staging pool awaiting
-        // confirmation). Legacy rows keep their exact pre-migration semantics
-        // through the DEFAULTs.
-        ("prototype_role", "TEXT NOT NULL DEFAULT 'manual'"),
-        ("verified", "INTEGER NOT NULL DEFAULT 1"),
-    ] {
-        if !columns.iter().any(|column| column == name) {
-            conn.execute(
-                &format!("ALTER TABLE character_references ADD COLUMN {name} {definition}"),
-                [],
-            )?;
-        }
-    }
-    // Created here rather than in the schema batch so legacy databases have
-    // the `verified` column by the time the index is built.
+    ensure_columns(
+        conn,
+        "character_references",
+        &[
+            ("embedding_model_repo_id", "TEXT NOT NULL DEFAULT ''"),
+            ("embedding_model_variant", "TEXT NOT NULL DEFAULT ''"),
+            ("embedding_model_file", "TEXT NOT NULL DEFAULT ''"),
+            ("embedding_updated_at", "REAL"),
+            ("image_path", "TEXT"),
+            ("prototype_role", "TEXT NOT NULL DEFAULT 'manual'"),
+            ("verified", "INTEGER NOT NULL DEFAULT 1"),
+        ],
+    )?;
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_char_ref_verified
          ON character_references(verified, character_id)",
@@ -1152,121 +1848,66 @@ fn ensure_character_reference_columns(conn: &Connection) -> Result<()> {
 }
 
 fn ensure_characters_columns(conn: &Connection) -> Result<()> {
-    let columns = conn
-        .prepare("PRAGMA table_info(characters)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if !columns.iter().any(|column| column == "series") {
-        conn.execute("ALTER TABLE characters ADD COLUMN series TEXT", [])?;
-    }
-    Ok(())
+    ensure_columns(conn, "characters", &[("series", "TEXT")])
 }
 
 fn ensure_item_date_columns(conn: &Connection) -> Result<()> {
-    let columns = conn
-        .prepare("PRAGMA table_info(items)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (name, definition) in [
-        ("detected_date", "TEXT NOT NULL DEFAULT ''"),
-        ("manual_date", "TEXT"),
-    ] {
-        if !columns.iter().any(|column| column == name) {
-            conn.execute(
-                &format!("ALTER TABLE items ADD COLUMN {name} {definition}"),
-                [],
-            )?;
-        }
-    }
-    backfill_item_detected_dates(conn)?;
-    Ok(())
+    ensure_columns(
+        conn,
+        "items",
+        &[
+            ("detected_date", "TEXT NOT NULL DEFAULT ''"),
+            ("manual_date", "TEXT"),
+        ],
+    )?;
+    backfill_item_detected_dates(conn)
 }
 
-/// Adds the intrinsic pixel-size columns used by the justified grid.
-///
-/// Legacy databases predate these columns, and the item page/detail queries
-/// select them unconditionally, so they must exist before any read path runs.
-/// `0` means "unknown": the grid falls back to a 4:3 aspect until the
-/// dimension backfill fills the row in.
 fn ensure_item_dimension_columns(conn: &Connection) -> Result<()> {
-    let columns = conn
-        .prepare("PRAGMA table_info(items)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (name, definition) in [
-        ("width", "INTEGER NOT NULL DEFAULT 0"),
-        ("height", "INTEGER NOT NULL DEFAULT 0"),
-    ] {
-        if !columns.iter().any(|column| column == name) {
-            conn.execute(
-                &format!("ALTER TABLE items ADD COLUMN {name} {definition}"),
-                [],
-            )?;
-        }
-    }
-    Ok(())
+    ensure_columns(
+        conn,
+        "items",
+        &[
+            ("width", "INTEGER NOT NULL DEFAULT 0"),
+            ("height", "INTEGER NOT NULL DEFAULT 0"),
+        ],
+    )
 }
 
 fn backfill_item_detected_dates(conn: &Connection) -> Result<()> {
-    let marker: Option<String> = conn
-        .query_row(
-            "SELECT value FROM app_settings WHERE key='item_date_columns_v1'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .with_context(|| "read item_date_columns_v1 marker")?;
-    if marker.as_deref() == Some("1") {
+    if get_app_setting(conn, "item_date_columns_v1")?.as_deref() == Some("1")
+        || !table_has_column(conn, "artists", "path")?
+    {
         return Ok(());
     }
-    let artist_path_cols = conn
-        .prepare("PRAGMA table_info(artists)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if !artist_path_cols.iter().any(|column| column == "path") {
-        return Ok(());
-    }
-    let mut stmt = conn.prepare(
+    let rows = query_vec(
+        conn,
         "SELECT i.id, a.path, i.file_path, i.date FROM items i
          JOIN artists a ON a.id=i.artist_id
          WHERE i.detected_date='' AND i.date != ''",
-    )?;
-    let rows = stmt
-        .query_map([], |row| {
+        [],
+        |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
             ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut updates: Vec<(String, i64)> = Vec::with_capacity(rows.len());
+        },
+    )?;
+    let tx = begin_immediate_tx(conn)?;
     for (id, artist_path, file_path, legacy_date) in rows {
-        updates.push((
-            backfill_detected_from_path(&artist_path, &file_path, &legacy_date),
-            id,
-        ));
-    }
-    let tx = conn.unchecked_transaction()?;
-    for (detected, id) in updates {
+        let detected = backfill_detected_from_path(&artist_path, &file_path, &legacy_date);
         tx.execute(
-            "UPDATE items SET detected_date=? WHERE id=?",
-            [detected, id.to_string()],
+            "UPDATE items SET detected_date=?1 WHERE id=?2",
+            rusqlite::params![detected, id],
         )?;
     }
-    tx.execute(
-        "INSERT INTO app_settings (key, value, updated_at)
-         VALUES ('item_date_columns_v1', '1', strftime('%s','now'))",
-        [],
-    )?;
+    set_app_setting(&tx, "item_date_columns_v1", "1")?;
     tx.commit()?;
     Ok(())
 }
 
-/// Derive the raw detected date for a legacy item from its stored path chain
-/// relative to the artist root, falling back to the historical canonical
-/// `date` when the old metadata cannot reveal its original precision.
 fn backfill_detected_from_path(artist_path: &str, file_path: &str, legacy_date: &str) -> String {
     let artist = artist_path.trim_end_matches('/');
     let full = file_path.trim_end_matches('/');
@@ -1288,25 +1929,20 @@ fn backfill_detected_from_path(artist_path: &str, file_path: &str, legacy_date: 
 }
 
 fn cleanup_legacy_missing_archive_plans(conn: &Connection) -> Result<()> {
-    let marker: Option<String> = conn
-        .query_row(
-            "SELECT value FROM app_settings WHERE key='legacy_missing_archive_cleanup_v2'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .with_context(|| "read legacy_missing_archive_cleanup_v2 marker")?;
-    if marker.as_deref() == Some("1") {
+    if get_app_setting(conn, "legacy_missing_archive_cleanup_v2")
+        .context("read legacy_missing_archive_cleanup_v2 marker")?
+        .as_deref()
+        == Some("1")
+    {
         return Ok(());
     }
-
-    let mut stmt = conn.prepare(
+    let candidates = query_vec(
+        conn,
         "SELECT id, target_folder, execution_log FROM folder_rename_plans WHERE status='manual_review'",
+        [],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
     )?;
-    let candidates = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<rusqlite::Result<Vec<(i64, String, String)>>>()?;
-    let tx = conn.unchecked_transaction()?;
+    let tx = begin_immediate_tx(conn)?;
     for (id, target, raw_log) in candidates {
         let name = target.rsplit('/').next().unwrap_or("");
         let bytes = name.as_bytes();
@@ -1320,59 +1956,36 @@ fn cleanup_legacy_missing_archive_plans(conn: &Connection) -> Result<()> {
         let legacy_format = year_month && (year_month_day || bytes.get(8) != Some(&b' '));
         let source_missing = serde_json::from_str::<Value>(&raw_log)
             .ok()
-            .and_then(|value| value.as_array().and_then(|rows| rows.last()).cloned())
+            .and_then(|v| v.as_array().and_then(|rows| rows.last()).cloned())
             .and_then(|row| row.get("reason").and_then(Value::as_str).map(str::to_owned))
             .as_deref()
             == Some("source_missing");
         if legacy_format && source_missing {
-            tx.execute("DELETE FROM folder_rename_plans WHERE id=?", [id])?;
+            tx.execute("DELETE FROM folder_rename_plans WHERE id=?1", [id])?;
         }
     }
-    tx.execute(
-        "INSERT INTO app_settings (key, value, updated_at) VALUES ('legacy_missing_archive_cleanup_v2', '1', strftime('%s','now'))",
-        [],
-    )?;
+    set_app_setting(&tx, "legacy_missing_archive_cleanup_v2", "1")?;
     tx.commit()?;
     Ok(())
 }
 
-/// The media-path migration lives in `db_identity` (plan M10). Re-exported
-/// here because `db` is the schema-upgrade surface callers already use.
 pub use crate::db_identity::normalize_configured_media_paths;
 
 pub const DEFAULT_SQLITE_BUSY_TIMEOUT_MS: u64 = 30_000;
 
-/// Mirror of `app/database.py:_configure_connection` so the Rust side behaves
-/// identically to the Python side (WAL, busy_timeout, foreign_keys, NATURAL_NOCASE).
 fn configure_connection(conn: &Connection, read_only: bool) -> Result<()> {
-    let busy_timeout = env::var("SQLITE_BUSY_TIMEOUT_MS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_SQLITE_BUSY_TIMEOUT_MS);
-    let journal_size_limit = env::var("SQLITE_JOURNAL_SIZE_LIMIT")
-        .ok()
-        .and_then(|value| value.trim().parse::<i64>().ok())
-        .unwrap_or(67_108_864);
-    let mmap_size = env::var("SQLITE_MMAP_SIZE")
-        .ok()
-        .and_then(|value| value.trim().parse::<i64>().ok())
-        .unwrap_or(33_554_432);
-    let cache_size = env::var("SQLITE_CACHE_SIZE")
-        .ok()
-        .and_then(|value| value.trim().parse::<i64>().ok())
-        .unwrap_or(-16_000);
+    let busy_timeout = env_parse("SQLITE_BUSY_TIMEOUT_MS", DEFAULT_SQLITE_BUSY_TIMEOUT_MS);
+    let journal_size_limit = env_parse("SQLITE_JOURNAL_SIZE_LIMIT", 67_108_864i64);
+    let mmap_size = env_parse("SQLITE_MMAP_SIZE", 33_554_432i64);
+    let cache_size = env_parse("SQLITE_CACHE_SIZE", -16_000i64);
 
     conn.create_collation("NATURAL_NOCASE", |left: &str, right: &str| {
         natural_compare(left, right)
     })
     .context("register NATURAL_NOCASE collation")?;
 
-    // Set `busy_timeout` before any PRAGMA that touches the database header or
-    // WAL locks (`journal_mode`, `journal_size_limit`) so concurrent writes or
-    // checkpoints wait up to the configured timeout instead of failing early
-    // with `SQLITE_BUSY` (Error code 5).
+    // Set busy_timeout before WAL/header PRAGMAs to avoid early SQLITE_BUSY.
     conn.pragma_update(None, "busy_timeout", busy_timeout as i64)?;
-
     if read_only {
         conn.pragma_update(None, "query_only", "ON")?;
     } else {
@@ -1384,8 +1997,6 @@ fn configure_connection(conn: &Connection, read_only: bool) -> Result<()> {
     conn.pragma_update(None, "mmap_size", mmap_size)?;
     conn.pragma_update(None, "cache_size", cache_size)?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
-    // Raise rusqlite's default 16-entry prepared statement cache to avoid
-    // constant eviction across >45 static and dynamic hot-path queries.
     conn.set_prepared_statement_cache_capacity(256);
     Ok(())
 }

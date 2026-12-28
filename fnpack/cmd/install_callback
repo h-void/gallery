@@ -1,16 +1,18 @@
 #!/bin/sh
 set -u
 
+CALLBACK_MODE="install"
 LOG_FILE="${TRIM_TEMP_LOGFILE:-/tmp/gallery-install-callback.log}"
 APP_USER="${TRIM_USERNAME:-gallery}"
+APP_NAME="${TRIM_APPNAME:-gallery}"
 MANUAL_GPU_COMMAND="sudo usermod -aG render,video gallery"
 if [ "$APP_USER" != "gallery" ]; then
     MANUAL_GPU_COMMAND="sudo usermod -aG render,video $APP_USER"
 fi
 
-log() {
-    printf '%s\n' "$*" >> "$LOG_FILE" 2>/dev/null || true
-}
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# shellcheck source=fnpack/cmd/_common.sh
+. "$SCRIPT_DIR/_common.sh"
 
 ensure_gpu_groups() {
     if ! id "$APP_USER" >/dev/null 2>&1; then
@@ -67,5 +69,8 @@ ensure_data_share_ownership() {
 }
 
 ensure_data_share_ownership
+if ! write_wizard_runtime_env; then
+    exit 1
+fi
 ensure_gpu_groups
 exit 0

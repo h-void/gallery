@@ -1,503 +1,364 @@
 //! Low-level atomic directory rename and descriptor-pinned filesystem operations.
 
-#[cfg(target_os = "linux")]
-use std::path::Component;
+use std::io;
 use std::path::{Path, PathBuf};
 
-#[cfg(target_os = "linux")]
-use crate::fs_util::safe_canonicalize;
+#[cfg(not(target_os = "linux"))]
+use crate::fs_util::rename_no_overwrite;
 #[cfg(not(target_os = "linux"))]
 use crate::media_roots::path_under_authorized_roots;
 use crate::media_roots::MediaRoots;
 
 #[cfg(target_os = "linux")]
-pub(crate) fn rename_dir_no_overwrite(source: &Path, target: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+mod linux {
+    use std::ffi::{CStr, CString, OsStr};
+    use std::io::{self, ErrorKind};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::raw::c_int;
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    use std::path::{Component, Path, PathBuf};
 
-    let source = CString::new(source.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let target = CString::new(target.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    renameat2_no_replace(libc::AT_FDCWD, &source, libc::AT_FDCWD, &target)
-}
+    use crate::fs_util::{renameat2_no_replace, safe_canonicalize};
+    use crate::media_roots::MediaRoots;
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn rename_dir_no_overwrite(source: &Path, target: &Path) -> std::io::Result<()> {
-    if target.exists() {
-        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
-    }
-    std::fs::rename(source, target)
-}
-
-/// Rename a directory only through no-follow handles rooted in configured
-/// media paths, with an optional source identity captured during preview.
-#[cfg(target_os = "linux")]
-pub(crate) fn rename_directory_under_authorized_roots_no_overwrite_expected(
-    source: &Path,
-    target: &Path,
-    roots: &MediaRoots,
-    expected_identity: Option<(u64, u64)>,
-) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
-
-    let (source_root, source_relative) = authorized_root_relative(source, roots)?;
-    let (target_root, target_relative) = authorized_root_relative(target, roots)?;
-    let source_name = source_relative
-        .file_name()
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let target_name = target_relative
-        .file_name()
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let source_root_fd = open_absolute_dir(&source_root)?;
-    let target_root_fd = open_absolute_dir(&target_root)?;
-    let source_parent = open_relative_dir(
-        &source_root_fd,
-        source_relative.parent().unwrap_or_else(|| Path::new("")),
-        false,
-    )?;
-    let target_parent = open_relative_dir(
-        &target_root_fd,
-        target_relative.parent().unwrap_or_else(|| Path::new("")),
-        true,
-    )?;
-    let source_name = std::ffi::CString::new(source_name.as_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let target_name = std::ffi::CString::new(target_name.as_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let source_dir = open_dir_at(source_parent.as_raw_fd(), &source_name)?;
-    let source_metadata = std::fs::File::from(source_dir.try_clone()?).metadata()?;
-    if expected_identity
-        .is_some_and(|(dev, ino)| source_metadata.dev() != dev || source_metadata.ino() != ino)
-    {
-        return Err(std::io::Error::other(
-            "source directory identity changed after preview",
-        ));
+    pub(crate) struct AuthorizedDirectory {
+        fd: OwnedFd,
     }
 
-    renameat2_no_replace(
-        source_parent.as_raw_fd(),
-        &source_name,
-        target_parent.as_raw_fd(),
-        &target_name,
-    )?;
-    let actual =
-        std::fs::File::from(open_dir_at(target_parent.as_raw_fd(), &target_name)?).metadata()?;
-    if source_metadata.dev() == actual.dev() && source_metadata.ino() == actual.ino() {
-        return Ok(());
-    }
-    match renameat2_no_replace(
-        target_parent.as_raw_fd(),
-        &target_name,
-        source_parent.as_raw_fd(),
-        &source_name,
-    ) {
-        Ok(()) => Err(std::io::Error::other(
-            "renamed directory identity changed during operation",
-        )),
-        Err(rollback_error) => Err(std::io::Error::other(format!(
-            "renamed directory identity changed during operation; rollback failed: {rollback_error}"
-        ))),
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn rename_directory_under_authorized_roots_no_overwrite_expected(
-    source: &Path,
-    target: &Path,
-    roots: &MediaRoots,
-    _expected_identity: Option<(u64, u64)>,
-) -> std::io::Result<()> {
-    if !path_under_authorized_roots(source, roots) || !path_under_authorized_roots(target, roots) {
-        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-    }
-    rename_dir_no_overwrite(source, target)
-}
-
-#[cfg(target_os = "linux")]
-fn authorized_root_relative(
-    path: &Path,
-    roots: &MediaRoots,
-) -> std::io::Result<(PathBuf, PathBuf)> {
-    let (root, relative) = roots
-        .allowed_roots()
-        .into_iter()
-        .filter_map(|root| {
-            let root = safe_canonicalize(root).ok()?;
-            let relative = path.strip_prefix(&root).ok()?.to_path_buf();
-            Some((root, relative))
-        })
-        .filter(|(_, relative)| {
-            !relative.as_os_str().is_empty()
-                && relative
-                    .components()
-                    .all(|component| matches!(component, Component::Normal(_)))
-        })
-        .max_by_key(|(root, _)| root.components().count())
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
-    Ok((root, relative))
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) struct AuthorizedDirectory {
-    fd: std::os::fd::OwnedFd,
-}
-
-#[cfg(target_os = "linux")]
-impl AuthorizedDirectory {
-    pub(crate) fn as_raw_fd(&self) -> std::os::raw::c_int {
-        use std::os::fd::AsRawFd;
-
-        self.fd.as_raw_fd()
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn open_authorized_directory_no_follow(
-    path: &Path,
-    roots: &MediaRoots,
-) -> std::io::Result<AuthorizedDirectory> {
-    let (root, relative) = authorized_root_relative(path, roots)?;
-    let root_fd = open_absolute_dir(&root)?;
-    let fd = open_relative_dir(&root_fd, &relative, false)?;
-    Ok(AuthorizedDirectory { fd })
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn create_authorized_directory_no_follow(
-    path: &Path,
-    roots: &MediaRoots,
-) -> std::io::Result<AuthorizedDirectory> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
-
-    let (root, relative) = authorized_root_relative(path, roots)?;
-    let name = relative
-        .file_name()
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let root_fd = open_absolute_dir(&root)?;
-    let parent = open_relative_dir(
-        &root_fd,
-        relative.parent().unwrap_or_else(|| Path::new("")),
-        true,
-    )?;
-    let name = std::ffi::CString::new(name.as_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o755) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let fd = open_dir_at(parent.as_raw_fd(), &name)?;
-    Ok(AuthorizedDirectory { fd })
-}
-
-#[cfg(target_os = "linux")]
-fn renameat2_no_replace(
-    source_parent: std::os::raw::c_int,
-    source: &std::ffi::CStr,
-    target_parent: std::os::raw::c_int,
-    target: &std::ffi::CStr,
-) -> std::io::Result<()> {
-    use std::os::raw::{c_char, c_int, c_uint};
-
-    unsafe extern "C" {
-        fn renameat2(
-            olddirfd: c_int,
-            oldpath: *const c_char,
-            newdirfd: c_int,
-            newpath: *const c_char,
-            flags: c_uint,
-        ) -> c_int;
-    }
-
-    const RENAME_NOREPLACE: c_uint = 1;
-    if unsafe {
-        renameat2(
-            source_parent,
-            source.as_ptr(),
-            target_parent,
-            target.as_ptr(),
-            RENAME_NOREPLACE,
-        )
-    } == 0
-    {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(super) struct PreparedArtistRename {
-    artist: PathBuf,
-    target: PathBuf,
-    source_parent: std::os::fd::OwnedFd,
-    target_parent: std::os::fd::OwnedFd,
-    source_name: std::ffi::CString,
-    target_name: std::ffi::CString,
-    source_dir: std::os::fd::OwnedFd,
-}
-
-#[cfg(target_os = "linux")]
-impl PreparedArtistRename {
-    pub(super) fn execute(&self) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-
-        renameat2_no_replace(
-            self.source_parent.as_raw_fd(),
-            &self.source_name,
-            self.target_parent.as_raw_fd(),
-            &self.target_name,
-        )?;
-        if let Err(error) = self.verify_target() {
-            return match renameat2_no_replace(
-                self.target_parent.as_raw_fd(),
-                &self.target_name,
-                self.source_parent.as_raw_fd(),
-                &self.source_name,
-            ) {
-                Ok(()) => Err(error),
-                Err(rollback_error) => Err(std::io::Error::other(format!(
-                    "renamed directory verification failed: {error}; rollback failed: {rollback_error}"
-                ))),
-            };
+    impl AuthorizedDirectory {
+        pub(crate) fn as_raw_fd(&self) -> c_int {
+            self.fd.as_raw_fd()
         }
-        Ok(())
     }
 
-    fn verify_target(&self) -> std::io::Result<()> {
-        use std::os::unix::fs::MetadataExt;
+    struct RenameHandles {
+        src_p: OwnedFd,
+        dst_p: OwnedFd,
+        src_n: CString,
+        dst_n: CString,
+        src_dir: OwnedFd,
+    }
 
-        let expected = std::fs::File::from(self.source_dir.try_clone()?).metadata()?;
-        let artist = open_absolute_dir(&self.artist)?;
-        let actual = open_relative_dir(&artist, &self.target, false)?;
-        let actual = std::fs::File::from(actual).metadata()?;
-        if expected.dev() != actual.dev() || expected.ino() != actual.ino() {
-            return Err(std::io::Error::other(
+    impl RenameHandles {
+        fn exec(
+            &self,
+            expected: Option<(u64, u64)>,
+            verify: impl FnOnce((u64, u64)) -> io::Result<()>,
+            pfx: Option<&str>,
+        ) -> io::Result<()> {
+            let exp = fd_id(self.src_dir.try_clone()?)?;
+            if expected.is_some_and(|e| e != exp) {
+                return Err(io::Error::other(
+                    "source directory identity changed after preview",
+                ));
+            }
+            renameat2_no_replace(
+                self.src_p.as_raw_fd(),
+                &self.src_n,
+                self.dst_p.as_raw_fd(),
+                &self.dst_n,
+            )?;
+            let Err(err) = verify(exp) else { return Ok(()) };
+            match renameat2_no_replace(
+                self.dst_p.as_raw_fd(),
+                &self.dst_n,
+                self.src_p.as_raw_fd(),
+                &self.src_n,
+            ) {
+                Ok(()) => Err(err),
+                Err(rb) => Err(io::Error::other(match pfx {
+                    Some(p) => format!("{p}: {err}; rollback failed: {rb}"),
+                    None => format!("{err}; rollback failed: {rb}"),
+                })),
+            }
+        }
+    }
+
+    pub(in crate::folder_archive) struct PreparedArtistRename {
+        artist: PathBuf,
+        target: PathBuf,
+        handles: RenameHandles,
+    }
+
+    impl PreparedArtistRename {
+        pub(in crate::folder_archive) fn execute(&self) -> io::Result<()> {
+            self.handles.exec(
+                None,
+                |exp| {
+                    verify_id(
+                        open_rel(&open_absolute_dir(&self.artist)?, &self.target, false)?,
+                        exp,
+                    )
+                },
+                Some("renamed directory verification failed"),
+            )
+        }
+    }
+
+    fn cstr(os: &OsStr) -> io::Result<CString> {
+        CString::new(os.as_bytes()).map_err(|_| io::Error::from(ErrorKind::InvalidInput))
+    }
+
+    fn fd_id(fd: OwnedFd) -> io::Result<(u64, u64)> {
+        let m = std::fs::File::from(fd).metadata()?;
+        Ok((m.dev(), m.ino()))
+    }
+
+    fn verify_id(actual: OwnedFd, expected: (u64, u64)) -> io::Result<()> {
+        if fd_id(actual)? != expected {
+            return Err(io::Error::other(
                 "renamed directory identity changed during operation",
             ));
         }
         Ok(())
     }
-}
 
-#[cfg(target_os = "linux")]
-fn open_dir_at_with_access(
-    parent: std::os::raw::c_int,
-    name: &std::ffi::CStr,
-    access_flags: std::os::raw::c_int,
-) -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::FromRawFd;
+    fn open_at(parent: c_int, name: &CStr, access: c_int) -> io::Result<OwnedFd> {
+        let flags = access | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    }
 
-    let fd = unsafe {
-        libc::openat(
-            parent,
-            name.as_ptr(),
-            access_flags | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+    pub(crate) fn open_dir_at(parent: c_int, name: &CStr) -> io::Result<OwnedFd> {
+        open_at(parent, name, libc::O_RDONLY)
+    }
+
+    pub(in crate::folder_archive) fn open_absolute_dir(path: &Path) -> io::Result<OwnedFd> {
+        if !path.is_absolute() {
+            return Err(io::Error::from(ErrorKind::InvalidInput));
+        }
+        open_rel(
+            &open_at(libc::AT_FDCWD, c"/", libc::O_PATH)?,
+            path.strip_prefix("/").unwrap_or(path),
+            false,
         )
-    };
-    if fd < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
     }
-}
 
-#[cfg(target_os = "linux")]
-pub(crate) fn open_dir_at(
-    parent: std::os::raw::c_int,
-    name: &std::ffi::CStr,
-) -> std::io::Result<std::os::fd::OwnedFd> {
-    open_dir_at_with_access(parent, name, libc::O_RDONLY)
-}
-
-#[cfg(target_os = "linux")]
-fn open_path_dir_at(
-    parent: std::os::raw::c_int,
-    name: &std::ffi::CStr,
-) -> std::io::Result<std::os::fd::OwnedFd> {
-    open_dir_at_with_access(parent, name, libc::O_PATH)
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn open_absolute_dir(path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
-    if !path.is_absolute() {
-        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-    }
-    let slash = std::ffi::CString::new("/").unwrap();
-    let root = open_path_dir_at(libc::AT_FDCWD, &slash)?;
-    open_relative_dir(&root, path.strip_prefix("/").unwrap_or(path), false)
-}
-
-#[cfg(target_os = "linux")]
-fn open_relative_dir(
-    root: &std::os::fd::OwnedFd,
-    relative: &Path,
-    create: bool,
-) -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
-
-    let dot = std::ffi::CString::new(".").unwrap();
-    let mut current = open_path_dir_at(root.as_raw_fd(), &dot)?;
-    for component in relative.components() {
-        let Component::Normal(component) = component else {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-        };
-        let name = std::ffi::CString::new(component.as_bytes())
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-        let next = match open_path_dir_at(current.as_raw_fd(), &name) {
-            Ok(fd) => fd,
-            Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
-                let created = unsafe { libc::mkdirat(current.as_raw_fd(), name.as_ptr(), 0o755) };
-                if created != 0 {
-                    let mkdir_error = std::io::Error::last_os_error();
-                    if mkdir_error.kind() != std::io::ErrorKind::AlreadyExists {
-                        return Err(mkdir_error);
+    fn open_rel(root: &OwnedFd, rel: &Path, create: bool) -> io::Result<OwnedFd> {
+        let mut cur = open_at(root.as_raw_fd(), c".", libc::O_PATH)?;
+        for comp in rel.components() {
+            let Component::Normal(c) = comp else {
+                return Err(io::Error::from(ErrorKind::InvalidInput));
+            };
+            let name = cstr(c)?;
+            cur = match open_at(cur.as_raw_fd(), &name, libc::O_PATH) {
+                Ok(fd) => fd,
+                Err(e) if create && e.kind() == ErrorKind::NotFound => {
+                    if unsafe { libc::mkdirat(cur.as_raw_fd(), name.as_ptr(), 0o755) } != 0 {
+                        let me = io::Error::last_os_error();
+                        if me.kind() != ErrorKind::AlreadyExists {
+                            return Err(me);
+                        }
                     }
+                    open_at(cur.as_raw_fd(), &name, libc::O_PATH)?
                 }
-                open_path_dir_at(current.as_raw_fd(), &name)?
-            }
-            Err(error) => return Err(error),
+                Err(e) => return Err(e),
+            };
+        }
+        Ok(cur)
+    }
+
+    fn auth_root_rel(
+        path: &Path,
+        roots: &MediaRoots,
+        allow_root: bool,
+    ) -> io::Result<(PathBuf, PathBuf)> {
+        roots
+            .allowed_roots()
+            .into_iter()
+            .filter_map(|r| {
+                let r = safe_canonicalize(r).ok()?;
+                Some((r.clone(), path.strip_prefix(&r).ok()?.to_path_buf()))
+            })
+            .filter(|(_, rel)| {
+                (allow_root || !rel.as_os_str().is_empty())
+                    && rel.components().all(|c| matches!(c, Component::Normal(_)))
+            })
+            .max_by_key(|(r, _)| r.components().count())
+            .ok_or_else(|| io::Error::from(ErrorKind::PermissionDenied))
+    }
+
+    fn parent_and_name(base: &OwnedFd, rel: &Path, create: bool) -> io::Result<(OwnedFd, CString)> {
+        let name = rel
+            .file_name()
+            .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+        Ok((
+            open_rel(base, rel.parent().unwrap_or_else(|| Path::new("")), create)?,
+            cstr(name)?,
+        ))
+    }
+
+    fn auth_parent(
+        path: &Path,
+        roots: &MediaRoots,
+        create: bool,
+    ) -> io::Result<(OwnedFd, CString)> {
+        let (root, rel) = auth_root_rel(path, roots, false)?;
+        parent_and_name(&open_absolute_dir(&root)?, &rel, create)
+    }
+
+    pub(crate) fn open_authorized_directory_no_follow(
+        path: &Path,
+        roots: &MediaRoots,
+    ) -> io::Result<AuthorizedDirectory> {
+        let (root, rel) = auth_root_rel(path, roots, false)?;
+        Ok(AuthorizedDirectory {
+            fd: open_rel(&open_absolute_dir(&root)?, &rel, false)?,
+        })
+    }
+
+    pub(crate) fn create_authorized_directory_no_follow(
+        path: &Path,
+        roots: &MediaRoots,
+    ) -> io::Result<AuthorizedDirectory> {
+        let (parent, name) = auth_parent(path, roots, true)?;
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o755) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(AuthorizedDirectory {
+            fd: open_dir_at(parent.as_raw_fd(), &name)?,
+        })
+    }
+
+    pub(in crate::folder_archive) fn prepare_artist_dir_rename(
+        artist: &Path,
+        roots: &MediaRoots,
+        source: &str,
+        target: &str,
+    ) -> io::Result<PreparedArtistRename> {
+        let artist = safe_canonicalize(artist)?;
+        let (root, rel) = auth_root_rel(&artist, roots, true)?;
+        let artist_fd = open_rel(&open_absolute_dir(&root)?, &rel, false)?;
+        let target_path = Path::new(target);
+        let (src_p, src_n) = parent_and_name(&artist_fd, Path::new(source), false)?;
+        let (dst_p, dst_n) = parent_and_name(&artist_fd, target_path, true)?;
+        let src_dir = open_dir_at(src_p.as_raw_fd(), &src_n)?;
+        Ok(PreparedArtistRename {
+            artist,
+            target: target_path.to_path_buf(),
+            handles: RenameHandles {
+                src_p,
+                dst_p,
+                src_n,
+                dst_n,
+                src_dir,
+            },
+        })
+    }
+
+    pub(super) fn rename_authorized(
+        source: &Path,
+        target: &Path,
+        roots: &MediaRoots,
+        expected: Option<(u64, u64)>,
+    ) -> io::Result<()> {
+        let (src_p, src_n) = auth_parent(source, roots, false)?;
+        let (dst_p, dst_n) = auth_parent(target, roots, true)?;
+        let src_dir = open_dir_at(src_p.as_raw_fd(), &src_n)?;
+        let handles = RenameHandles {
+            src_p,
+            dst_p,
+            src_n,
+            dst_n,
+            src_dir,
         };
-        current = next;
-    }
-    Ok(current)
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn rename_permission_denied_parent(source: &Path, target: &Path) -> Option<PathBuf> {
-
-    let source_parent = source.parent()?;
-    if directory_write_access_error(source_parent)
-        .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
-    {
-        return Some(source_parent.to_path_buf());
-    }
-    let mut target_parent = target.parent()?;
-    while !target_parent.exists() {
-        target_parent = target_parent.parent()?;
-    }
-    directory_write_access_error(target_parent)
-        .filter(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
-        .map(|_| target_parent.to_path_buf())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn rename_permission_denied_parent(_source: &Path, _target: &Path) -> Option<PathBuf> {
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn directory_write_access_error(path: &Path) -> Option<std::io::Error> {
-    use std::os::unix::ffi::OsStrExt;
-
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    if unsafe {
-        libc::faccessat(
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            libc::W_OK | libc::X_OK,
-            libc::AT_EACCESS,
+        handles.exec(
+            expected,
+            |exp| verify_id(open_dir_at(handles.dst_p.as_raw_fd(), &handles.dst_n)?, exp),
+            None,
         )
-    } == 0
+    }
+
+    pub(super) fn write_denied_parent(source: &Path, target: &Path) -> Option<PathBuf> {
+        let denied = |p: &Path| {
+            let cs = cstr(p.as_os_str()).ok()?;
+            let rc = unsafe {
+                libc::faccessat(
+                    libc::AT_FDCWD,
+                    cs.as_ptr(),
+                    libc::W_OK | libc::X_OK,
+                    libc::AT_EACCESS,
+                )
+            };
+            (rc != 0 && io::Error::last_os_error().kind() == ErrorKind::PermissionDenied)
+                .then(|| p.to_path_buf())
+        };
+        if let Some(p) = denied(source.parent()?) {
+            return Some(p);
+        }
+        let mut dst_p = target.parent()?;
+        while !dst_p.exists() {
+            dst_p = dst_p.parent()?;
+        }
+        denied(dst_p)
+    }
+}
+#[cfg(target_os = "linux")]
+pub(super) use linux::prepare_artist_dir_rename;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{
+    create_authorized_directory_no_follow, open_authorized_directory_no_follow, open_dir_at,
+};
+
+/// Rename a directory only through no-follow handles rooted in configured
+/// media paths, with an optional source identity captured during preview.
+pub(crate) fn rename_directory_under_authorized_roots_no_overwrite_expected(
+    source: &Path,
+    target: &Path,
+    roots: &MediaRoots,
+    expected_identity: Option<(u64, u64)>,
+) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
     {
+        linux::rename_authorized(source, target, roots, expected_identity)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = expected_identity;
+        if !path_under_authorized_roots(source, roots)
+            || !path_under_authorized_roots(target, roots)
+        {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        rename_no_overwrite(source, target)
+    }
+}
+
+pub(super) fn rename_permission_denied_parent(source: &Path, target: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::write_denied_parent(source, target)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (source, target);
         None
-    } else {
-        Some(std::io::Error::last_os_error())
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn prepare_artist_dir_rename(
-    artist: &Path,
-    roots: &MediaRoots,
-    source: &str,
-    target: &str,
-) -> std::io::Result<PreparedArtistRename> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
-
-    let artist = safe_canonicalize(artist)?;
-    let authorized_root = roots
-        .allowed_roots()
-        .into_iter()
-        .filter_map(|root| safe_canonicalize(root).ok())
-        .filter(|root| artist.starts_with(root))
-        .max_by_key(|root| root.components().count())
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
-    let authorized_fd = open_absolute_dir(&authorized_root)?;
-    let artist_relative = artist
-        .strip_prefix(&authorized_root)
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
-    let artist_fd = open_relative_dir(&authorized_fd, artist_relative, false)?;
-
-    let source = Path::new(source);
-    let target = Path::new(target);
-    let source_name = source
-        .file_name()
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let target_name = target
-        .file_name()
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let source_parent = open_relative_dir(
-        &artist_fd,
-        source.parent().unwrap_or_else(|| Path::new("")),
-        false,
-    )?;
-    let target_parent = open_relative_dir(
-        &artist_fd,
-        target.parent().unwrap_or_else(|| Path::new("")),
-        true,
-    )?;
-    let source_name = std::ffi::CString::new(source_name.as_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let target_name = std::ffi::CString::new(target_name.as_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let source_dir = open_dir_at(source_parent.as_raw_fd(), &source_name)?;
-
-    Ok(PreparedArtistRename {
-        artist,
-        target: target.to_path_buf(),
-        source_parent,
-        target_parent,
-        source_name,
-        target_name,
-        source_dir,
-    })
-}
-
-#[cfg(target_os = "linux")]
 pub(super) fn rename_artist_dir_no_overwrite(
     artist: &Path,
     roots: &MediaRoots,
     source: &str,
     target: &str,
-) -> std::io::Result<()> {
+) -> io::Result<()> {
+    let (source_path, target_path) = (artist.join(source), artist.join(target));
+    #[cfg(target_os = "linux")]
     prepare_artist_dir_rename(artist, roots, source, target)?.execute()?;
-    // The DB commits the rename as executed; make the directory entries
-    // themselves durable so a power cut cannot resurrect the old name.
-    crate::media_serve::fsync_parent_dir_best_effort(&artist.join(source));
-    crate::media_serve::fsync_parent_dir_best_effort(&artist.join(target));
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn rename_artist_dir_no_overwrite(
-    artist: &Path,
-    _roots: &MediaRoots,
-    source: &str,
-    target: &str,
-) -> std::io::Result<()> {
-    let source = artist.join(source);
-    let target = artist.join(target);
-    if let Some(parent) = target.parent() {
-        super::ensure_target_parent_under_artist(parent, artist).map_err(std::io::Error::other)?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = roots;
+        if let Some(parent) = target_path.parent() {
+            super::ensure_target_parent_under_artist(parent, artist).map_err(io::Error::other)?;
+        }
+        rename_no_overwrite(&source_path, &target_path)?;
     }
-    rename_dir_no_overwrite(&source, &target)?;
-    crate::media_serve::fsync_parent_dir_best_effort(&source);
-    crate::media_serve::fsync_parent_dir_best_effort(&target);
+    crate::media_serve::fsync_parent_dir_best_effort(&source_path);
+    crate::media_serve::fsync_parent_dir_best_effort(&target_path);
     Ok(())
 }
 
@@ -506,6 +367,6 @@ pub(super) fn rollback_undo_folder_rename(
     roots: &MediaRoots,
     source: &str,
     target: &str,
-) -> std::io::Result<()> {
+) -> io::Result<()> {
     rename_artist_dir_no_overwrite(artist, roots, source, target)
 }

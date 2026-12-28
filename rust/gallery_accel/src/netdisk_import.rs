@@ -1,4 +1,5 @@
 //! Publish completed JD artifacts unchanged, preserving downloader sources.
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
@@ -8,34 +9,33 @@ use crate::ingest_publish::{
 };
 use crate::media_roots::{path_under_authorized_roots, MediaRoots};
 use crate::netdisk::{
-    load_netdisk_settings, queue_bridge_command, resolve_netdisk_staging_directory, BridgeTask,
-    BRIDGE_TASK_SETTLED,
+    blake3_file, load_netdisk_settings, queue_bridge_command, resolve_netdisk_staging_directory,
+    BridgeTask, BRIDGE_TASK_SETTLED,
 };
-use crate::pawchive::{get_pawchive_settings, with_stable_suffix, FileCategory, PostNamingContext};
+use crate::pawchive::{
+    ensure_columns, get_pawchive_settings, query_opt, query_vec, with_stable_suffix, FileCategory,
+    PostNamingContext,
+};
 use crate::scan::{run_scan_inner, ScanControl};
 
 pub fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS netdisk_import_status (
-        task_id TEXT PRIMARY KEY, error TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL, retry_count INTEGER NOT NULL DEFAULT 0
-    )",
+            task_id TEXT PRIMARY KEY, error TEXT NOT NULL DEFAULT '',
+            updated_at REAL NOT NULL, retry_count INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS netdisk_task_naming (
+            task_id TEXT PRIMARY KEY REFERENCES netdisk_bridge_tasks(task_id) ON DELETE CASCADE,
+            snapshot TEXT NOT NULL
+         );",
     )?;
-    let _ = conn.execute(
-        "ALTER TABLE netdisk_import_status ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS netdisk_task_naming (
-        task_id TEXT PRIMARY KEY REFERENCES netdisk_bridge_tasks(task_id) ON DELETE CASCADE, snapshot TEXT NOT NULL
-    )")?;
-    Ok(())
+    ensure_columns(
+        conn,
+        "netdisk_import_status",
+        &[("retry_count", "INTEGER NOT NULL DEFAULT 0")],
+    )
 }
 
-/// Clear stale `netdisk_import_status.error` rows left behind on tasks that
-/// are already `confirmed` and have every expected output recorded as
-/// `stage = 'ingested'` in `download_publish_jobs`.
-///
-/// Idempotent and fast: returns immediately without writing when no non-empty
-/// error rows exist or when prerequisite tables are absent.
 pub(crate) fn clear_stale_imported_errors(conn: &Connection) -> Result<usize> {
     let tables_ready: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master
@@ -55,49 +55,35 @@ pub(crate) fn clear_stale_imported_errors(conn: &Connection) -> Result<usize> {
     if !has_errors {
         return Ok(0);
     }
-    let cleared = conn.execute(
+    Ok(conn.execute(
         "UPDATE netdisk_import_status
          SET error = '', retry_count = 0, updated_at = strftime('%s','now')
          WHERE error != ''
            AND EXISTS (
-               SELECT 1
-               FROM netdisk_bridge_tasks t
+               SELECT 1 FROM netdisk_bridge_tasks t
                WHERE t.task_id = netdisk_import_status.task_id
                  AND t.state = ?1
                  AND COALESCE(json_array_length(t.expected), 0) > 0
-                 AND (
-                     SELECT COUNT(*)
-                     FROM download_publish_jobs j
-                     WHERE j.engine = 'netdisk'
-                       AND j.source_job_id = t.task_id
-                       AND j.manifest_version = t.manifest_version
-                       AND j.stage = 'ingested'
-                 ) >= json_array_length(t.expected)
+                 AND (SELECT COUNT(*) FROM download_publish_jobs j
+                      WHERE j.engine = 'netdisk' AND j.source_job_id = t.task_id
+                        AND j.manifest_version = t.manifest_version AND j.stage = 'ingested')
+                     >= json_array_length(t.expected)
            )",
         params![BRIDGE_TASK_SETTLED],
-    )?;
-    Ok(cleared)
+    )?)
 }
 
 pub fn import_error(conn: &Connection, task_id: &str) -> Result<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT NULLIF(error, '') FROM netdisk_import_status WHERE task_id=?1",
-            [task_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten())
+    Ok(query_opt(
+        conn,
+        "SELECT NULLIF(error, '') FROM netdisk_import_status WHERE task_id=?1",
+        [task_id],
+        |r| r.get::<_, Option<String>>(0),
+    )?
+    .flatten())
 }
 
-/// `(delivered, total)` for one task.
-///
-/// `item_id` is deliberately not part of the predicate. A package routinely
-/// carries a file the scanner has no media type for (PDF, ISO, …); such a file
-/// can never gain an `items` row, so requiring one kept the task one short of
-/// `total` forever — it retried until the queue dropped it and left its staging
-/// copy behind. Those rows keep `item_id` NULL, so "delivered" and "indexed"
-/// stay distinguishable.
+/// `(delivered, total)` for one task (counts delivered-unindexed files with `item_id NULL`).
 pub fn task_import_state(conn: &Connection, task: &BridgeTask) -> Result<(i64, i64)> {
     let linked: i64 = conn.query_row(
         "SELECT COUNT(*) FROM download_publish_jobs WHERE engine='netdisk'
@@ -108,58 +94,42 @@ pub fn task_import_state(conn: &Connection, task: &BridgeTask) -> Result<(i64, i
     Ok((linked, task.expected.len() as i64))
 }
 
-/// Return a bounded retry queue; one failed task cannot starve later tasks.
 pub fn pending_auto_imports(conn: &Connection, bridge_id: &str) -> Result<Vec<String>> {
     ensure_schema(conn)?;
     let settings = load_netdisk_settings(conn)?;
     if !settings.enabled || !settings.auto_import {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
+    query_vec(
+        conn,
         "SELECT t.task_id FROM netdisk_bridge_tasks t
-        LEFT JOIN netdisk_import_status s ON s.task_id=t.task_id
-        WHERE t.bridge_id=?1 AND t.state='confirmed'
-          AND NOT EXISTS (
-              SELECT 1 FROM netdisk_bridge_commands c
-              WHERE c.job_id = t.task_id AND c.action = 'remove' AND c.status = 'confirmed'
-          )
-          AND (
-            s.task_id IS NULL
-            OR (
-                s.error != ''
-                AND COALESCE(s.retry_count, 0) < 5
-                AND s.updated_at < strftime('%s','now') - CASE
-                    WHEN COALESCE(s.retry_count, 0) <= 1 THEN 60
-                    WHEN s.retry_count = 2 THEN 300
-                    WHEN s.retry_count = 3 THEN 900
-                    ELSE 3600 END
-            )
-            OR (
-                COALESCE(json_array_length(t.expected), 0) > 0
-                -- Delivered, not indexed: a file the scanner has no media
-                -- type for is recorded with stage='ingested' and item_id NULL,
-                -- and task_import_state counts it as done. Requiring item_id
-                -- here made that same task both complete and pending, so its
-                -- completion reset retry_count and it re-entered this queue
-                -- forever.
-                AND (SELECT COUNT(*) FROM download_publish_jobs WHERE engine='netdisk' AND source_job_id=t.task_id AND manifest_version=t.manifest_version AND stage='ingested') < json_array_length(t.expected)
-                AND (
-                    s.error = ''
-                    AND COALESCE(s.retry_count, 0) < 5
-                    AND s.updated_at < strftime('%s','now') - CASE
-                        WHEN COALESCE(s.retry_count, 0) <= 1 THEN 60
-                        WHEN s.retry_count = 2 THEN 300
-                        WHEN s.retry_count = 3 THEN 900
-                        ELSE 3600 END
-                )
-            )
-          )
-        ORDER BY COALESCE(s.updated_at,0), t.created_at LIMIT 4",
-    )?;
-    let ids = stmt
-        .query_map([bridge_id], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    Ok(ids)
+         LEFT JOIN netdisk_import_status s ON s.task_id=t.task_id
+         WHERE t.bridge_id=?1 AND t.state='confirmed'
+           AND NOT EXISTS (
+               SELECT 1 FROM netdisk_bridge_commands c
+               WHERE c.job_id = t.task_id AND c.action = 'remove' AND c.status = 'confirmed'
+           )
+           AND (
+             s.task_id IS NULL
+             OR (
+               (s.error != ''
+                OR (COALESCE(json_array_length(t.expected), 0) > 0
+                    AND (SELECT COUNT(*) FROM download_publish_jobs
+                         WHERE engine='netdisk' AND source_job_id=t.task_id
+                           AND manifest_version=t.manifest_version AND stage='ingested')
+                        < json_array_length(t.expected)))
+               AND COALESCE(s.retry_count, 0) < 5
+               AND s.updated_at < strftime('%s','now') - CASE
+                   WHEN COALESCE(s.retry_count, 0) <= 1 THEN 60
+                   WHEN s.retry_count = 2 THEN 300
+                   WHEN s.retry_count = 3 THEN 900
+                   ELSE 3600 END
+             )
+           )
+         ORDER BY COALESCE(s.updated_at,0), t.created_at LIMIT 4",
+        [bridge_id],
+        |r| r.get(0),
+    )
 }
 
 struct ImportDestination {
@@ -184,49 +154,39 @@ struct TaskNaming {
     templates: crate::pawchive::PawchiveSettings,
 }
 
-/// Capture before submission; a later settings save cannot rename this task.
 pub(crate) fn freeze_task_naming(conn: &Connection, task_id: &str, post_id: i64) -> Result<()> {
-    let snapshot = conn.query_row(
-        "SELECT a.id,COALESCE(a.name,s.user_id),COALESCE(a.path,''),s.target_dir,
-         p.post_id,COALESCE(p.title,''),p.published_at,s.service,s.user_id
-         FROM kemono_posts p JOIN kemono_subscriptions s ON s.id=p.subscription_id
+    let import_dir = load_netdisk_settings(conn)?.import_dir;
+    let templates = get_pawchive_settings(conn)?;
+    let value = conn.query_row(
+        "SELECT a.id, COALESCE(a.name, s.user_id), COALESCE(a.path, ''), s.target_dir,
+                p.post_id, COALESCE(p.title, ''), p.published_at, s.service, s.user_id
+         FROM kemono_posts p
+         JOIN kemono_subscriptions s ON s.id=p.subscription_id
          LEFT JOIN artists a ON a.id=s.artist_id WHERE p.id=?1",
         [post_id],
         |r| {
-            Ok((
-                r.get::<_, Option<i64>>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, String>(8)?,
-            ))
+            Ok(TaskNaming {
+                artist_id: r.get(0)?,
+                artist_name: r.get(1)?,
+                artist_path: r.get(2)?,
+                target_dir: r.get(3)?,
+                post_id: r.get(4)?,
+                title: r.get(5)?,
+                date: r.get(6)?,
+                service: r.get(7)?,
+                user_id: r.get(8)?,
+                import_dir: import_dir.clone(),
+                templates: templates.clone(),
+            })
         },
     )?;
-    let value = TaskNaming {
-        artist_id: snapshot.0,
-        artist_name: snapshot.1,
-        artist_path: snapshot.2,
-        target_dir: snapshot.3,
-        post_id: snapshot.4,
-        title: snapshot.5,
-        date: snapshot.6,
-        service: snapshot.7,
-        user_id: snapshot.8,
-        import_dir: load_netdisk_settings(conn)?.import_dir,
-        templates: get_pawchive_settings(conn)?,
-    };
     conn.execute(
-        "INSERT INTO netdisk_task_naming(task_id,snapshot) VALUES(?1,?2)",
+        "INSERT INTO netdisk_task_naming(task_id, snapshot) VALUES(?1, ?2)",
         params![task_id, serde_json::to_string(&value)?],
     )?;
     Ok(())
 }
 
-/// Capture naming context for an ad-hoc artist link delivery (`post_id == 0`).
 pub(crate) fn freeze_adhoc_task_naming(
     conn: &Connection,
     task_id: &str,
@@ -235,14 +195,13 @@ pub(crate) fn freeze_adhoc_task_naming(
     date: Option<&str>,
 ) -> Result<()> {
     ensure_schema(conn)?;
-    let (artist_name, artist_path): (String, String) = conn
-        .query_row(
-            "SELECT COALESCE(name, ''), COALESCE(path, '') FROM artists WHERE id=?1",
-            [artist_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-        .ok_or_else(|| anyhow!("画师 ID {artist_id} 不存在"))?;
+    let (artist_name, artist_path): (String, String) = query_opt(
+        conn,
+        "SELECT COALESCE(name, ''), COALESCE(path, '') FROM artists WHERE id=?1",
+        [artist_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?
+    .ok_or_else(|| anyhow!("画师 ID {artist_id} 不存在"))?;
     if artist_path.trim().is_empty() {
         bail!("画师 {artist_id} 缺少有效目录路径");
     }
@@ -288,7 +247,7 @@ pub(crate) fn freeze_adhoc_task_naming(
         templates,
     };
     conn.execute(
-        "INSERT INTO netdisk_task_naming(task_id,snapshot) VALUES(?1,?2)",
+        "INSERT INTO netdisk_task_naming(task_id, snapshot) VALUES(?1, ?2)",
         params![task_id, serde_json::to_string(&value)?],
     )?;
     Ok(())
@@ -310,25 +269,23 @@ fn destination(
             bail!("作品清单已变化，请核对原任务");
         }
     }
-    // Legacy tasks retain their reserved target; capture their remaining naming
-    // context once on first import rather than silently changing it on retries.
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM netdisk_task_naming WHERE task_id=?1)",
-        [&task.task_id],
-        |r| r.get(0),
-    )?;
-    if !exists {
-        if task.post_id > 0 {
-            freeze_task_naming(conn, &task.task_id, task.post_id)?;
-        } else {
-            bail!("独立网盘任务缺少命名快照");
-        }
-    }
-    let raw: String = conn.query_row(
+    let raw: String = match query_opt(
+        conn,
         "SELECT snapshot FROM netdisk_task_naming WHERE task_id=?1",
         [&task.task_id],
         |r| r.get(0),
-    )?;
+    )? {
+        Some(raw) => raw,
+        None if task.post_id > 0 => {
+            freeze_task_naming(conn, &task.task_id, task.post_id)?;
+            conn.query_row(
+                "SELECT snapshot FROM netdisk_task_naming WHERE task_id=?1",
+                [&task.task_id],
+                |r| r.get(0),
+            )?
+        }
+        None => bail!("独立网盘任务缺少命名快照"),
+    };
     let TaskNaming {
         artist_id,
         artist_name,
@@ -342,22 +299,23 @@ fn destination(
         import_dir,
         templates,
     } = serde_json::from_str(&raw)?;
+
     let (artist_id, resolved_artist_name, resolved_artist_path, resolved_target_dir) =
         match artist_id {
             Some(id) => {
-                let row: Option<(String, String)> = conn
-                    .query_row(
-                        "SELECT COALESCE(name, ''), COALESCE(path, '') FROM artists WHERE id=?1",
-                        [id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                let (name, path) = row.unwrap_or((artist_name.clone(), artist_path.clone()));
-                let sub_target: Option<String> = if task.post_id > 0 {
+                let (name, path) = query_opt(
+                    conn,
+                    "SELECT COALESCE(name, ''), COALESCE(path, '') FROM artists WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )?
+                .unwrap_or((artist_name, artist_path));
+                let sub_target = if task.post_id > 0 {
                     conn.query_row(
-                        "SELECT s.target_dir FROM kemono_posts p JOIN kemono_subscriptions s ON s.id=p.subscription_id WHERE p.id=?1",
+                        "SELECT s.target_dir FROM kemono_posts p
+                         JOIN kemono_subscriptions s ON s.id=p.subscription_id WHERE p.id=?1",
                         [task.post_id],
-                        |r| r.get(0),
+                        |r| r.get::<_, String>(0),
                     )
                     .optional()?
                 } else {
@@ -366,32 +324,32 @@ fn destination(
                 (id, name, path, sub_target.unwrap_or(target_dir))
             }
             None => {
-                let bound: Option<(i64, String, String, String)> = conn
-                    .query_row(
-                        "SELECT a.id, COALESCE(a.name, s.user_id), COALESCE(a.path, ''), s.target_dir
-                         FROM kemono_posts p JOIN kemono_subscriptions s ON s.id=p.subscription_id
+                let bound: Option<(i64, String, String, String)> = query_opt(
+                    conn,
+                    "SELECT a.id, COALESCE(a.name, s.user_id), COALESCE(a.path, ''), s.target_dir
+                         FROM kemono_posts p
+                         JOIN kemono_subscriptions s ON s.id=p.subscription_id
                          JOIN artists a ON a.id=s.artist_id WHERE p.id=?1",
-                        [task.post_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .optional()?;
-                if let Some((bound_id, bound_name, bound_path, bound_target)) = bound {
-                    if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                        val["artist_id"] = serde_json::json!(bound_id);
-                        val["artist_name"] = serde_json::json!(bound_name.clone());
-                        val["artist_path"] = serde_json::json!(bound_path.clone());
-                        val["target_dir"] = serde_json::json!(bound_target.clone());
-                        let _ = conn.execute(
-                            "UPDATE netdisk_task_naming SET snapshot=?1 WHERE task_id=?2",
-                            params![serde_json::to_string(&val)?, task.task_id],
-                        );
-                    }
-                    (bound_id, bound_name, bound_path, bound_target)
-                } else {
+                    [task.post_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
+                let Some((bound_id, bound_name, bound_path, bound_target)) = bound else {
                     bail!("任务创建时未绑定画师，无法确定入库目录");
+                };
+                if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    val["artist_id"] = serde_json::json!(bound_id);
+                    val["artist_name"] = serde_json::json!(bound_name);
+                    val["artist_path"] = serde_json::json!(bound_path);
+                    val["target_dir"] = serde_json::json!(bound_target);
+                    let _ = conn.execute(
+                        "UPDATE netdisk_task_naming SET snapshot=?1 WHERE task_id=?2",
+                        params![serde_json::to_string(&val)?, task.task_id],
+                    );
                 }
+                (bound_id, bound_name, bound_path, bound_target)
             }
         };
+
     let artist = roots.map_to_real(&resolved_artist_path)?;
     let base = if import_dir.trim().is_empty() {
         roots.map_to_real(&resolved_target_dir)?
@@ -407,8 +365,6 @@ fn destination(
     )
     .with_identity(&user_id, &service);
     let rendered = naming.format_folder_path_with_template(&templates.folder_template);
-    // Match subscription downloads: the complete user template is relative to
-    // target_dir, including an explicitly requested artist directory component.
     let relative = Path::new(&rendered);
     if relative.as_os_str().is_empty()
         || relative
@@ -417,15 +373,10 @@ fn destination(
     {
         bail!("作品目录模板必须生成相对目录");
     }
-    let reserved: Option<String> = conn
-        .query_row(
-            "SELECT target_path FROM download_publish_jobs WHERE engine='netdisk'
-         AND source_job_id=?1 AND manifest_version=?2 ORDER BY id LIMIT 1",
+    let reserved: Option<String> = query_opt(conn, "SELECT target_path FROM download_publish_jobs
+             WHERE engine='netdisk' AND source_job_id=?1 AND manifest_version=?2 ORDER BY id LIMIT 1",
             params![task.task_id, task.manifest_version],
-            |r| r.get(0),
-        )
-        .optional()?;
-    // A retry belongs to the already reserved folder, even after settings change.
+            |r| r.get(0))?;
     let folder = match reserved {
         Some(path) => PathBuf::from(path)
             .parent()
@@ -472,13 +423,9 @@ fn destination(
 }
 
 fn digest(path: &Path) -> Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(&mut file)?;
-    Ok(hash.finalize().to_hex().to_string())
+    blake3_file(path)
 }
 
-/// Uses the shared scan/file-operation gate; busy work is retried next heartbeat.
 pub fn import_task(
     conn: &Connection,
     task: &BridgeTask,
@@ -488,7 +435,6 @@ pub fn import_task(
     import_task_with_mode(conn, task, roots, control, true)
 }
 
-/// Explicit manual import triggered by user action, bypassing auto_import switch check.
 pub fn import_task_manual(
     conn: &Connection,
     task: &BridgeTask,
@@ -496,6 +442,40 @@ pub fn import_task_manual(
     control: &std::sync::Arc<ScanControl>,
 ) -> Result<i64> {
     import_task_with_mode(conn, task, roots, control, false)
+}
+
+fn lookup_task_artist_id(conn: &Connection, task: &BridgeTask) -> Option<i64> {
+    if let Ok(Some(raw)) = query_opt(
+        conn,
+        "SELECT snapshot FROM netdisk_task_naming WHERE task_id=?1",
+        [&task.task_id],
+        |r| r.get::<_, String>(0),
+    ) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(id) = val
+                .get("artist_id")
+                .and_then(|v| v.as_i64())
+                .filter(|&id| id > 0)
+            {
+                return Some(id);
+            }
+        }
+    }
+    if task.post_id > 0 {
+        if let Ok(Some(id)) = query_opt(
+            conn,
+            "SELECT s.artist_id FROM kemono_posts p
+             JOIN kemono_subscriptions s ON s.id=p.subscription_id
+             WHERE p.id=?1 AND s.artist_id IS NOT NULL",
+            [task.post_id],
+            |r| r.get::<_, i64>(0),
+        ) {
+            if id > 0 {
+                return Some(id);
+            }
+        }
+    }
+    None
 }
 
 pub fn import_task_with_mode(
@@ -508,9 +488,11 @@ pub fn import_task_with_mode(
     if task.state != BRIDGE_TASK_SETTLED {
         bail!("任务尚未结算，无法入库");
     }
-    let _guard = control
-        .try_claim()
-        .ok_or_else(|| anyhow!("扫描或文件操作正在进行，稍后重试"))?;
+    let _guard = match lookup_task_artist_id(conn, task) {
+        Some(artist_id) => control.try_claim_artist(artist_id),
+        None => control.try_claim(),
+    }
+    .ok_or_else(|| anyhow!("扫描或文件操作正在进行，稍后重试"))?;
     if automatic {
         let settings = load_netdisk_settings(conn)?;
         if !settings.enabled || !settings.auto_import {
@@ -520,11 +502,11 @@ pub fn import_task_with_mode(
     ensure_schema(conn)?;
     let result = import_inner(conn, task, roots, control, automatic);
     let (linked, total) = task_import_state(conn, task).unwrap_or((0, 0));
-    let all_done = total > 0 && linked >= total;
-    if all_done {
+    if total > 0 && linked >= total {
         conn.execute(
-            "INSERT INTO netdisk_import_status(task_id,error,updated_at,retry_count) VALUES(?1,'',strftime('%s','now'),0)
-            ON CONFLICT(task_id) DO UPDATE SET error='',updated_at=excluded.updated_at,retry_count=0",
+            "INSERT INTO netdisk_import_status(task_id,error,updated_at,retry_count)
+             VALUES(?1,'',strftime('%s','now'),0)
+             ON CONFLICT(task_id) DO UPDATE SET error='',updated_at=excluded.updated_at,retry_count=0",
             params![task.task_id],
         )?;
         return Ok(linked);
@@ -534,20 +516,30 @@ pub fn import_task_with_mode(
         .err()
         .map(ToString::to_string)
         .unwrap_or_default();
-    if message.is_empty() {
-        conn.execute(
-            "INSERT INTO netdisk_import_status(task_id,error,updated_at,retry_count) VALUES(?1,'',strftime('%s','now'),1)
-            ON CONFLICT(task_id) DO UPDATE SET error='',updated_at=excluded.updated_at,retry_count=COALESCE(netdisk_import_status.retry_count,0)+1",
-            params![task.task_id],
-        )?;
-    } else {
-        conn.execute(
-            "INSERT INTO netdisk_import_status(task_id,error,updated_at,retry_count) VALUES(?1,?2,strftime('%s','now'),1)
-            ON CONFLICT(task_id) DO UPDATE SET error=excluded.error,updated_at=excluded.updated_at,retry_count=COALESCE(netdisk_import_status.retry_count,0)+1",
-            params![task.task_id, message],
-        )?;
-    }
+    conn.execute(
+        "INSERT INTO netdisk_import_status(task_id,error,updated_at,retry_count)
+         VALUES(?1,?2,strftime('%s','now'),1)
+         ON CONFLICT(task_id) DO UPDATE SET
+             error=excluded.error, updated_at=excluded.updated_at,
+             retry_count=COALESCE(netdisk_import_status.retry_count,0)+1",
+        params![task.task_id, message],
+    )?;
     result
+}
+
+fn is_multivolume_name(
+    name: &str,
+    stem: &str,
+    stem_names: &HashMap<String, HashSet<String>>,
+) -> bool {
+    crate::media_type::is_archive_volume_filename(name)
+        || stem_names.get(stem).is_some_and(|s| s.len() > 1)
+}
+
+fn maybe_cleanup_after_import(conn: &Connection, task: &BridgeTask, roots: &MediaRoots) {
+    if load_netdisk_settings(conn).is_ok_and(|s| s.cleanup_after_import) {
+        let _ = cleanup_imported_task(conn, task, roots);
+    }
 }
 
 fn import_inner(
@@ -559,19 +551,16 @@ fn import_inner(
 ) -> Result<i64> {
     let (linked, total) = task_import_state(conn, task)?;
     if total > 0 && linked >= total {
-        let settings = load_netdisk_settings(conn)?;
-        if settings.cleanup_after_import {
-            let _ = cleanup_imported_task(conn, task, roots);
-        }
+        maybe_cleanup_after_import(conn, task, roots);
         return Ok(linked);
     }
     let raw: String = conn.query_row(
         "SELECT output_paths FROM pawchive_external_receipts
-        WHERE task_id=?1 AND manifest_version=?2 AND settled=1 ORDER BY recorded_at DESC LIMIT 1",
+         WHERE task_id=?1 AND manifest_version=?2 AND settled=1 ORDER BY recorded_at DESC LIMIT 1",
         params![task.task_id, task.manifest_version],
         |r| r.get(0),
     )?;
-    let mut paths: Vec<_> = raw
+    let mut paths: Vec<PathBuf> = raw
         .lines()
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
@@ -586,10 +575,8 @@ fn import_inner(
         folder,
         names,
     } = destination(conn, task, roots, &paths)?;
-    let mut stem_distinct_names: std::collections::HashMap<
-        String,
-        std::collections::HashSet<String>,
-    > = std::collections::HashMap::new();
+
+    let mut stem_distinct_names: HashMap<String, HashSet<String>> = HashMap::new();
     for name in &names {
         let lower = name.to_ascii_lowercase();
         if crate::media_type::is_archive_volume_filename(name)
@@ -601,17 +588,20 @@ fn import_inner(
             stem_distinct_names.entry(stem).or_default().insert(lower);
         }
     }
-    let mut occupied_multivolume_stems: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut occupied_multivolume_stems: HashSet<String> = HashSet::new();
     for name in &names {
         let stem = crate::media_type::strip_archive_volume_suffix(name).to_ascii_lowercase();
-        let is_mv = crate::media_type::is_archive_volume_filename(name)
-            || stem_distinct_names.get(&stem).is_some_and(|s| s.len() > 1);
-        if is_mv {
+        if is_multivolume_name(name, &stem, &stem_distinct_names) {
             let desired = folder.join(name);
             let occupied_other: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM download_publish_jobs WHERE target_path=?1 AND NOT (engine='netdisk' AND source_job_id=?2 AND manifest_version=?3))",
-                params![desired.to_string_lossy().as_ref(), task.task_id, task.manifest_version],
+                "SELECT EXISTS(SELECT 1 FROM download_publish_jobs
+                 WHERE target_path=?1
+                   AND NOT (engine='netdisk' AND source_job_id=?2 AND manifest_version=?3))",
+                params![
+                    desired.to_string_lossy().as_ref(),
+                    task.task_id,
+                    task.manifest_version
+                ],
                 |r| r.get(0),
             )?;
             if occupied_other {
@@ -619,6 +609,7 @@ fn import_inner(
             }
         }
     }
+
     let mut published = Vec::new();
     for (source, name) in paths.into_iter().zip(names) {
         if automatic {
@@ -629,7 +620,9 @@ fn import_inner(
         }
         let identity = source.to_string_lossy();
         let already_ingested: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM download_publish_jobs WHERE engine='netdisk' AND source_job_id=?1 AND source_identity=?2 AND manifest_version=?3 AND stage='ingested')",
+            "SELECT EXISTS(SELECT 1 FROM download_publish_jobs
+             WHERE engine='netdisk' AND source_job_id=?1 AND source_identity=?2
+               AND manifest_version=?3 AND stage='ingested')",
             params![task.task_id, identity, task.manifest_version],
             |r| r.get(0),
         )?;
@@ -650,36 +643,31 @@ fn import_inner(
         if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 {
             bail!("暂存输出不是有效普通文件");
         }
-        // Once chosen, a job's target is durable across retries/settings changes.
-        let existing: Option<String> = conn
-            .query_row(
-                "SELECT target_path FROM download_publish_jobs
-            WHERE engine='netdisk' AND source_job_id=?1 AND source_identity=?2 AND manifest_version=?3",
+        let existing: Option<String> = query_opt(conn, "SELECT target_path FROM download_publish_jobs
+                 WHERE engine='netdisk' AND source_job_id=?1 AND source_identity=?2 AND manifest_version=?3",
                 params![task.task_id, identity, task.manifest_version],
-                |r| r.get(0),
-            )
-            .optional()?;
+                |r| r.get(0))?;
         let target = match existing {
             Some(path) => PathBuf::from(path),
             None => {
                 let stem =
                     crate::media_type::strip_archive_volume_suffix(&name).to_ascii_lowercase();
                 let is_mv_occupied = occupied_multivolume_stems.contains(&stem)
-                    && (crate::media_type::is_archive_volume_filename(&name)
-                        || stem_distinct_names.get(&stem).is_some_and(|s| s.len() > 1));
+                    && is_multivolume_name(&name, &stem, &stem_distinct_names);
                 let desired = folder.join(name);
                 let occupied: bool = conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM download_publish_jobs WHERE target_path=?1)",
                     [desired.to_string_lossy().as_ref()],
                     |r| r.get(0),
                 )?;
-                if is_mv_occupied {
+                if is_mv_occupied || occupied {
+                    let key = if is_mv_occupied {
+                        stem.as_str()
+                    } else {
+                        identity.as_ref()
+                    };
                     let suffix =
-                        blake3::hash(format!("{}\n{}", task.task_id, stem).as_bytes()).to_hex();
-                    with_stable_suffix(&desired, &suffix[..8])
-                } else if occupied {
-                    let suffix =
-                        blake3::hash(format!("{}\n{}", task.task_id, identity).as_bytes()).to_hex();
+                        blake3::hash(format!("{}\n{key}", task.task_id).as_bytes()).to_hex();
                     with_stable_suffix(&desired, &suffix[..8])
                 } else {
                     desired
@@ -713,10 +701,7 @@ fn import_inner(
     }
     let (linked, total) = task_import_state(conn, task)?;
     if total > 0 && linked >= total {
-        let settings = load_netdisk_settings(conn)?;
-        if settings.cleanup_after_import {
-            let _ = cleanup_imported_task(conn, task, roots);
-        }
+        maybe_cleanup_after_import(conn, task, roots);
     }
     Ok(linked)
 }
@@ -742,8 +727,7 @@ fn published_stat_fingerprint(path: &Path) -> Result<PublishedFileStat> {
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as i128)
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos() as i128);
     Ok(PublishedFileStat {
         len: meta.len(),
         mtime_ns,
@@ -757,11 +741,8 @@ fn published_stat_fingerprint(path: &Path) -> Result<PublishedFileStat> {
     })
 }
 
-/// Large files whose `(len, mtime, dev, ino, ctime)` match the freshly
-/// published stat skip redundant post-scan full-file BLAKE3 re-reads.
 const SKIP_POST_SCAN_REHASH_MIN_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Index a verified publication through the real folder scan and candidate API.
 pub(crate) fn index_published_files(
     conn: &Connection,
     roots: &MediaRoots,
@@ -787,9 +768,6 @@ fn index_published_files_with_stats(
     folder: &Path,
     published: Vec<(i64, PathBuf, String, Option<PublishedFileStat>)>,
 ) -> Result<()> {
-    // Refuse modified publications before scanning can index them.
-    // Files freshly published by `import_inner` already carry a verified stat
-    // from the streaming copy + atomic rename and do not need a duplicate read.
     for (_, path, hash, pre_verified) in &published {
         if pre_verified.is_none() && digest(path)? != *hash {
             bail!("归位文件校验失败");
@@ -816,23 +794,20 @@ fn index_published_files_with_stats(
         if !stat_unchanged && digest(&path)? != hash {
             bail!("归位文件校验失败");
         }
-        let mut item: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM items WHERE file_path=?1 AND missing=0",
-                [&target],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let mut item: Option<i64> = query_opt(
+            conn,
+            "SELECT id FROM items WHERE file_path=?1 AND missing=0",
+            [&target],
+            |r| r.get(0),
+        )?;
         if item.is_none() {
-            let candidate: Option<i64> = conn
-                .query_row(
-                    "SELECT id FROM scan_candidates WHERE file_path=?1
-                AND status IN ('pending','candidate') ORDER BY id DESC LIMIT 1",
-                    [&target],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(candidate) = candidate {
+            if let Some(candidate) = query_opt(
+                conn,
+                "SELECT id FROM scan_candidates WHERE file_path=?1
+                     AND status IN ('pending','candidate') ORDER BY id DESC LIMIT 1",
+                [&target],
+                |r| r.get::<_, i64>(0),
+            )? {
                 let response = crate::scan_candidates_write::create_new_item_response_with_roots(
                     conn, roots, candidate,
                 )?;
@@ -840,13 +815,9 @@ fn index_published_files_with_stats(
             }
         }
         let Some(item) = item else {
-            // A file the scanner has no media type for (PDF, ISO, …) can never
-            // gain an `items` row. Record the handoff and keep going with the
-            // rest of the batch; bailing here aborted every later file in the
-            // same task and left it stuck at 待入库 forever.
             let name = path
                 .file_name()
-                .map(|value| value.to_string_lossy().to_string())
+                .map(|v| v.to_string_lossy().to_string())
                 .unwrap_or_default();
             if crate::media_type::media_type_for_file(&name).is_none() {
                 crate::ingest_publish::mark_job_delivered_unindexed(conn, job_id)?;
@@ -859,7 +830,7 @@ fn index_published_files_with_stats(
     Ok(())
 }
 
-/// Clean up staging files and issue remove command for a fully imported task.
+/// Clean up staging files and enqueue a JD `remove` command for a fully imported task.
 pub fn cleanup_imported_task(
     conn: &Connection,
     task: &BridgeTask,
@@ -869,8 +840,6 @@ pub fn cleanup_imported_task(
     if total == 0 || linked < total {
         return Ok(());
     }
-
-    // 1. Enqueue remove command to JDownloader via bridge if not already present.
     let existing_remove: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM netdisk_bridge_commands WHERE job_id = ?1 AND action = 'remove')",
         params![task.task_id],
@@ -886,10 +855,6 @@ pub fn cleanup_imported_task(
         );
     }
 
-    // 2. Resolve and canonicalize staging directory.
-    // Prefer the task's submitted per-task staging folder over current
-    // `settings.staging_dir` so changing staging settings later does not strand
-    // older tasks' files.
     let settings = load_netdisk_settings(conn)?;
     let (staging_dir, is_task_folder) = if let Some(submitted_dir) =
         crate::netdisk::task_submitted_staging_dir(conn, &task.task_id)?
@@ -902,87 +867,45 @@ pub fn cleanup_imported_task(
     } else {
         bail!("无法确定暂存目录");
     };
-    let staging_dir_canon = match crate::fs_util::safe_canonicalize(&staging_dir) {
-        Ok(c) => c,
-        Err(_) => return Ok(()),
+    let Ok(staging_dir_canon) = crate::fs_util::safe_canonicalize(&staging_dir) else {
+        return Ok(());
     };
-    // Shared roots that must never be removed even if empty.
-    let protected_roots: Vec<PathBuf> = {
-        let mut protected = Vec::new();
-        if !settings.staging_dir.trim().is_empty() {
-            if let Ok(c) = crate::fs_util::safe_canonicalize(Path::new(settings.staging_dir.trim()))
-            {
-                protected.push(c);
-            }
+    let mut protected_roots = Vec::new();
+    for raw in std::iter::once(settings.staging_dir.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .chain(resolve_netdisk_staging_directory(roots).map(|p| p.to_string_lossy().into_owned()))
+        .chain(roots.allowed_roots())
+    {
+        if let Ok(c) = crate::fs_util::safe_canonicalize(Path::new(&raw)) {
+            protected_roots.push(c);
         }
-        if let Some(default_staging) = resolve_netdisk_staging_directory(roots) {
-            if let Ok(c) = crate::fs_util::safe_canonicalize(&default_staging) {
-                protected.push(c);
-            }
-        }
-        for root in roots.allowed_roots() {
-            if let Ok(c) = crate::fs_util::safe_canonicalize(Path::new(&root)) {
-                protected.push(c);
-            }
-        }
-        protected
-    };
+    }
 
-    // 3. Query all successfully ingested files for this task.
-    let mut stmt = conn.prepare(
-        // Delivered rows include the ones marked ingested without an item row
-        // (a PDF/ISO the scanner cannot index): their staging copy was still
-        // copied into the library, so it must be cleaned up too. The checks
-        // below verify the source is under the staging directory and differs
-        // from the published target, which is what actually keeps this safe.
-        "SELECT source_identity, target_path FROM download_publish_jobs
-         WHERE engine='netdisk' AND source_job_id=?1 AND manifest_version=?2
-           AND stage='ingested'",
-    )?;
-    let jobs = stmt
-        .query_map(params![task.task_id, task.manifest_version], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let jobs: Vec<(String, String)> = query_vec(conn, "SELECT source_identity, target_path FROM download_publish_jobs
+             WHERE engine='netdisk' AND source_job_id=?1 AND manifest_version=?2 AND stage='ingested'", params![task.task_id, task.manifest_version], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
 
-    let mut parent_dirs = std::collections::HashSet::new();
+    let mut parent_dirs = HashSet::new();
     for (source_identity, target_path) in jobs {
         let source = PathBuf::from(&source_identity);
         let target = PathBuf::from(&target_path);
-
-        if !source.exists() {
+        if !source.exists() || !target.is_file() {
             continue;
         }
-
-        let source_sym_meta = match std::fs::symlink_metadata(&source) {
-            Ok(m) => m,
-            Err(_) => continue,
+        let Ok(source_sym_meta) = std::fs::symlink_metadata(&source) else {
+            continue;
         };
-        // Safety: strictly reject symlinks and non-files
         if source_sym_meta.file_type().is_symlink() || !source_sym_meta.is_file() {
             continue;
         }
-
-        // Safety: source must reside strictly within the staging directory
-        let source_canon = match crate::fs_util::safe_canonicalize(&source) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        if !source_canon.starts_with(&staging_dir_canon) {
-            continue;
-        }
-
-        // Safety: target must exist in the library as a regular file
-        if !target.is_file() {
-            continue;
-        }
-
-        // Safety (fail-closed): source and target must canonicalize cleanly and
-        // must not be the same file or share an inode.
-        let Ok(target_canon) = crate::fs_util::safe_canonicalize(&target) else {
+        let (Ok(source_canon), Ok(target_canon)) = (
+            crate::fs_util::safe_canonicalize(&source),
+            crate::fs_util::safe_canonicalize(&target),
+        ) else {
             continue;
         };
-        if source_canon == target_canon {
+        if !source_canon.starts_with(&staging_dir_canon) || source_canon == target_canon {
             continue;
         }
         #[cfg(unix)]
@@ -997,18 +920,12 @@ pub fn cleanup_imported_task(
                 continue;
             }
         }
-
         if let Some(parent) = source.parent() {
             parent_dirs.insert(parent.to_path_buf());
         }
-
         let _ = std::fs::remove_file(&source);
     }
 
-    // Safely attempt to remove empty task subdirectories inside staging.
-    // When `staging_dir` is the task's own submitted folder (`gallery-<id>`),
-    // also remove that empty task folder once its contents are cleaned up,
-    // while never touching any shared staging root or media root.
     let mut dirs_to_prune: Vec<PathBuf> = parent_dirs.into_iter().collect();
     dirs_to_prune.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
     for parent in dirs_to_prune {
@@ -1021,20 +938,14 @@ pub fn cleanup_imported_task(
                 break;
             }
             let at_staging_root = dir_canon == staging_dir_canon;
-            if at_staging_root
-                && (!is_task_folder || protected_roots.iter().any(|p| p == &dir_canon))
-            {
+            if at_staging_root && (!is_task_folder || protected_roots.contains(&dir_canon)) {
                 break;
             }
-            if std::fs::remove_dir(&dir).is_err() {
-                break;
-            }
-            if at_staging_root {
+            if std::fs::remove_dir(&dir).is_err() || at_staging_root {
                 break;
             }
             current = dir.parent().map(Path::to_path_buf);
         }
     }
-
     Ok(())
 }

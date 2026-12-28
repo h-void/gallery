@@ -16,13 +16,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::character_ccip::character_model_path;
+use crate::db::{env_bool, get_app_setting, now_unix_secs, set_app_setting};
 
 const ONNX_VERSION: &str = "1.24.1";
 
@@ -63,22 +64,8 @@ const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 const DOWNLOAD_MAX_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 const DOWNLOAD_ATTEMPTS: u32 = 3;
 
-fn env_bool(key: &str, default: bool) -> bool {
-    std::env::var(key)
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(default)
-}
-
 fn now_epoch() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    now_unix_secs() as u64
 }
 
 /// `auto | cuda | openvino | cpu` — unified in `model_config`.
@@ -171,26 +158,18 @@ pub fn set_download_source(conn: &rusqlite::Connection, source: &str) -> Result<
     if source != "official" && source != "china" {
         bail!("download_source must be 'official' or 'china'");
     }
-    conn.execute(
-        "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, strftime('%s','now'))\
-         ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=strftime('%s','now')",
-        rusqlite::params!["ml_download_source", source],
-    )?;
-    Ok(())
+    set_app_setting(conn, "ml_download_source", source)
 }
 
 fn persisted_download_source(conn: &rusqlite::Connection) -> String {
     if let Some(source) = env_download_source_override() {
         return source;
     }
-    conn.query_row(
-        "SELECT value FROM app_settings WHERE key='ml_download_source'",
-        [],
-        |r| r.get::<_, String>(0),
-    )
-    .ok()
-    .filter(|v| v == "china")
-    .unwrap_or_else(|| "official".to_string())
+    get_app_setting(conn, "ml_download_source")
+        .ok()
+        .flatten()
+        .filter(|v| v == "china")
+        .unwrap_or_else(|| "official".to_string())
 }
 
 fn hf_base_url(source: &str) -> &str {
@@ -379,9 +358,67 @@ struct RuntimeState {
     custom_model_unmanaged: bool,
 }
 
+impl RuntimeState {
+    fn artifact_mut(&mut self, kind: ArtifactKind) -> &mut ArtifactStatus {
+        match kind {
+            ArtifactKind::Model => &mut self.model,
+            ArtifactKind::Cuda => &mut self.cuda,
+        }
+    }
+
+    fn artifact(&self, kind: ArtifactKind) -> &ArtifactStatus {
+        match kind {
+            ArtifactKind::Model => &self.model,
+            ArtifactKind::Cuda => &self.cuda,
+        }
+    }
+}
+
 struct Shared {
     state: Mutex<RuntimeState>,
     condvar: Condvar,
+}
+
+impl Shared {
+    fn update(&self, f: impl FnOnce(&mut RuntimeState)) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut s);
+        self.condvar.notify_all();
+    }
+
+    fn set_ready(&self, kind: ArtifactKind, verified_path: PathBuf, end: bool) {
+        self.update(|s| {
+            let st = s.artifact_mut(kind);
+            if end {
+                st.end_epoch = Some(now_epoch());
+            }
+            st.state = ArtifactState::Ready;
+            st.verified_path = Some(verified_path);
+            st.last_error = None;
+        });
+    }
+
+    fn set_error(&self, kind: ArtifactKind, err: impl Into<String>, end: bool) {
+        self.update(|s| {
+            let st = s.artifact_mut(kind);
+            if end {
+                st.end_epoch = Some(now_epoch());
+            }
+            st.state = ArtifactState::Error;
+            st.last_error = Some(err.into());
+        });
+    }
+
+    fn set_downloading(&self, kind: ArtifactKind, total_bytes: u64) {
+        self.update(|s| {
+            let st = s.artifact_mut(kind);
+            st.state = ArtifactState::Downloading;
+            st.total_bytes = total_bytes;
+            st.downloaded_bytes = 0;
+            st.start_epoch = Some(now_epoch());
+            st.last_error = None;
+        });
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -398,12 +435,8 @@ struct ProgressSink {
 
 impl ProgressSink {
     fn set_downloaded(&self, bytes: u64) {
-        let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        match self.kind {
-            ArtifactKind::Model => s.model.downloaded_bytes = bytes,
-            ArtifactKind::Cuda => s.cuda.downloaded_bytes = bytes,
-        }
-        self.shared.condvar.notify_all();
+        self.shared
+            .update(|s| s.artifact_mut(self.kind).downloaded_bytes = bytes);
     }
 }
 
@@ -556,6 +589,52 @@ async fn download_verified(
     Ok(())
 }
 
+fn atomic_swap_path(
+    staging: &Path,
+    target: &Path,
+    backup_name: String,
+    is_dir: bool,
+) -> Result<()> {
+    let parent = target
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let old = parent.join(backup_name);
+    let had_target = target.exists();
+    if had_target {
+        std::fs::rename(target, &old)
+            .with_context(|| format!("move old target {}", target.display()))?;
+    }
+    match std::fs::rename(staging, target) {
+        Ok(()) => {
+            if had_target {
+                let _ = if is_dir {
+                    std::fs::remove_dir_all(&old)
+                } else {
+                    std::fs::remove_file(&old)
+                };
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let restore = had_target
+                .then(|| std::fs::rename(&old, target).err())
+                .flatten();
+            if let Some(restore) = restore {
+                Err(anyhow!(
+                    "publish {} -> {} failed: {error}; restore failed: {restore}",
+                    staging.display(),
+                    target.display()
+                ))
+            } else {
+                Err(error).with_context(|| {
+                    format!("publish {} -> {}", staging.display(), target.display())
+                })
+            }
+        }
+    }
+}
+
 /// Atomic publish of a verified staging file. Never removes a valid target
 /// first: verification happens on staging before any rename.
 fn publish_verified(
@@ -570,11 +649,7 @@ fn publish_verified(
             staging.display()
         );
     }
-    let parent = target
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let old = parent.join(format!(
+    let backup_name = format!(
         ".{}.old.{}.{}",
         target
             .file_name()
@@ -582,40 +657,8 @@ fn publish_verified(
             .unwrap_or("artifact"),
         std::process::id(),
         now_epoch()
-    ));
-    let had_target = target.exists();
-    if had_target {
-        std::fs::rename(target, &old)
-            .with_context(|| format!("move old target {}", target.display()))?;
-    }
-    match std::fs::rename(staging, target) {
-        Ok(()) => {
-            if had_target {
-                let _ = std::fs::remove_file(&old);
-            }
-            Ok(())
-        }
-        Err(error) => {
-            let restore = if had_target {
-                std::fs::rename(&old, target).err()
-            } else {
-                None
-            };
-            if let Some(restore) = restore {
-                Err(anyhow!(
-                    "publish {} -> {} failed: {}; restore failed: {}",
-                    staging.display(),
-                    target.display(),
-                    error,
-                    restore
-                ))
-            } else {
-                Err(error).with_context(|| {
-                    format!("publish {} -> {}", staging.display(), target.display())
-                })
-            }
-        }
-    }
+    );
+    atomic_swap_path(staging, target, backup_name, false)
 }
 
 fn cuda_manifest_contents(sizes: &[(&str, u64)]) -> String {
@@ -704,52 +747,8 @@ fn extract_cuda_libs_with_sizes(
 }
 
 fn publish_dir(staging_dir: &Path, target_dir: &Path) -> Result<()> {
-    let parent = target_dir
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let old = parent.join(format!(
-        ".cuda-1.24.1.old.{}.{}",
-        std::process::id(),
-        now_epoch()
-    ));
-    let had_target = target_dir.exists();
-    if had_target {
-        std::fs::rename(target_dir, &old)
-            .with_context(|| format!("move stale target {}", target_dir.display()))?;
-    }
-    match std::fs::rename(staging_dir, target_dir) {
-        Ok(()) => {
-            if had_target {
-                let _ = std::fs::remove_dir_all(&old);
-            }
-            Ok(())
-        }
-        Err(error) => {
-            let restore = if had_target {
-                std::fs::rename(&old, target_dir).err()
-            } else {
-                None
-            };
-            if let Some(restore) = restore {
-                Err(anyhow!(
-                    "publish {} -> {} failed: {}; restore failed: {}",
-                    staging_dir.display(),
-                    target_dir.display(),
-                    error,
-                    restore
-                ))
-            } else {
-                Err(error).with_context(|| {
-                    format!(
-                        "rename {} -> {}",
-                        staging_dir.display(),
-                        target_dir.display()
-                    )
-                })
-            }
-        }
-    }
+    let backup_name = format!(".cuda-1.24.1.old.{}.{}", std::process::id(), now_epoch());
+    atomic_swap_path(staging_dir, target_dir, backup_name, true)
 }
 
 #[cfg(unix)]
@@ -763,154 +762,100 @@ fn make_executable(_path: &Path) {}
 
 // ── Preparation workers ──────────────────────────────────────────────────────
 
+fn run_with_retries(mut step: impl FnMut(u32) -> Result<()>) -> std::result::Result<(), String> {
+    let mut last_err = None;
+    for attempt in 0..DOWNLOAD_ATTEMPTS {
+        match step(attempt) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e.to_string()),
+        }
+        if attempt + 1 < DOWNLOAD_ATTEMPTS {
+            std::thread::sleep(Duration::from_secs(2 + attempt as u64));
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "unknown download failure".into()))
+}
+
 fn prepare_model(shared: &std::sync::Arc<Shared>, source: &str, progress: ProgressSink) {
     let model_path = character_model_path();
-    let custom = !is_default_model_config();
-    if custom {
-        let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.custom_model_unmanaged = true;
-        if model_path.is_file() {
-            s.model.state = ArtifactState::Ready;
-            s.model.verified_path = Some(model_path);
-            s.model.last_error = None;
-        } else {
-            s.model.state = ArtifactState::Error;
-            s.model.last_error = Some("custom_model_unmanaged".to_string());
-        }
-        shared.condvar.notify_all();
+    if !is_default_model_config() {
+        shared.update(|s| {
+            s.custom_model_unmanaged = true;
+            if model_path.is_file() {
+                s.model.state = ArtifactState::Ready;
+                s.model.verified_path = Some(model_path);
+                s.model.last_error = None;
+            } else {
+                s.model.state = ArtifactState::Error;
+                s.model.last_error = Some("custom_model_unmanaged".to_string());
+            }
+        });
         return;
     }
     if model_path.is_file() && verify_file(&model_path, CCIP_MODEL_SIZE, CCIP_MODEL_SHA256) {
-        let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.model.state = ArtifactState::Ready;
-        s.model.verified_path = Some(model_path);
-        s.model.last_error = None;
-        shared.condvar.notify_all();
+        shared.set_ready(ArtifactKind::Model, model_path, false);
         return;
     }
     if !onnxruntime_auto_download() {
-        let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.model.state = ArtifactState::Error;
-        s.model.last_error = Some("auto_download_disabled".to_string());
-        shared.condvar.notify_all();
+        shared.set_error(ArtifactKind::Model, "auto_download_disabled", false);
         return;
     }
-    {
-        let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.model.state = ArtifactState::Downloading;
-        s.model.total_bytes = CCIP_MODEL_SIZE;
-        s.model.downloaded_bytes = 0;
-        s.model.start_epoch = Some(now_epoch());
-        s.model.last_error = None;
-        shared.condvar.notify_all();
-    }
+    shared.set_downloading(ArtifactKind::Model, CCIP_MODEL_SIZE);
     let parent = model_path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let _ = std::fs::create_dir_all(&parent);
     if let Err(error) = ensure_disk_space(&parent, CCIP_MODEL_SIZE) {
-        let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.model.end_epoch = Some(now_epoch());
-        s.model.state = ArtifactState::Error;
-        s.model.last_error = Some(error.to_string());
-        shared.condvar.notify_all();
+        shared.set_error(ArtifactKind::Model, error.to_string(), true);
         return;
     }
     let url = ccip_model_url(source);
-    let mut last_err = None;
-    let mut published = false;
-    for attempt in 0..DOWNLOAD_ATTEMPTS {
+    let res = run_with_retries(|attempt| {
         let staging = parent.join(format!(
             ".ccip-model.{}.{}.part",
             std::process::id(),
             attempt
         ));
         let _ = std::fs::remove_file(&staging);
-        match download_verified_blocking(
+        let outcome = download_verified_blocking(
             &url,
             &staging,
             CCIP_MODEL_SIZE,
             CCIP_MODEL_SHA256,
             &progress,
-        ) {
-            Ok(()) => {
-                match publish_verified(&staging, &model_path, CCIP_MODEL_SIZE, CCIP_MODEL_SHA256) {
-                    Ok(()) => {
-                        published = true;
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = Some(e.to_string());
-                        let _ = std::fs::remove_file(&staging);
-                    }
-                }
-            }
-            Err(e) => {
-                last_err = Some(e.to_string());
-                let _ = std::fs::remove_file(&staging);
-            }
+        )
+        .and_then(|()| publish_verified(&staging, &model_path, CCIP_MODEL_SIZE, CCIP_MODEL_SHA256));
+        if outcome.is_err() {
+            let _ = std::fs::remove_file(&staging);
         }
-        if attempt + 1 < DOWNLOAD_ATTEMPTS {
-            std::thread::sleep(Duration::from_secs(2 + attempt as u64));
-        }
-    }
-    {
-        let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.model.end_epoch = Some(now_epoch());
-        if published {
-            s.model.state = ArtifactState::Ready;
-            s.model.verified_path = Some(model_path);
-            s.model.last_error = None;
-        } else {
-            s.model.state = ArtifactState::Error;
-            s.model.last_error =
-                Some(last_err.unwrap_or_else(|| "unknown model download failure".into()));
-        }
-        shared.condvar.notify_all();
+        outcome
+    });
+    match res {
+        Ok(()) => shared.set_ready(ArtifactKind::Model, model_path, true),
+        Err(err) => shared.set_error(ArtifactKind::Model, err, true),
     }
 }
 
 fn prepare_cuda(shared: &std::sync::Arc<Shared>, source: &str, progress: ProgressSink) {
     let dir = cuda_runtime_dir();
     if cuda_cache_is_valid(&dir) {
-        let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.cuda.state = ArtifactState::Ready;
-        s.cuda.verified_path = Some(dir.join(CUDA_LIB_ENTRIES[0].1));
-        s.cuda.last_error = None;
-        shared.condvar.notify_all();
+        shared.set_ready(ArtifactKind::Cuda, dir.join(CUDA_LIB_ENTRIES[0].1), false);
         return;
     }
     if !onnxruntime_auto_download() {
-        let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.cuda.state = ArtifactState::Error;
-        s.cuda.last_error = Some("auto_download_disabled".to_string());
-        shared.condvar.notify_all();
+        shared.set_error(ArtifactKind::Cuda, "auto_download_disabled", false);
         return;
     }
-    {
-        let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.cuda.state = ArtifactState::Downloading;
-        s.cuda.total_bytes = CUDA_WHEEL_SIZE;
-        s.cuda.downloaded_bytes = 0;
-        s.cuda.start_epoch = Some(now_epoch());
-        s.cuda.last_error = None;
-        shared.condvar.notify_all();
-    }
+    shared.set_downloading(ArtifactKind::Cuda, CUDA_WHEEL_SIZE);
     let ort = ort_dir();
     let _ = std::fs::create_dir_all(&ort);
     if let Err(error) = ensure_disk_space(&ort, CUDA_WHEEL_SIZE) {
-        let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.cuda.end_epoch = Some(now_epoch());
-        s.cuda.state = ArtifactState::Error;
-        s.cuda.last_error = Some(error.to_string());
-        shared.condvar.notify_all();
+        shared.set_error(ArtifactKind::Cuda, error.to_string(), true);
         return;
     }
     let url = cuda_wheel_url(source);
-    let mut last_err = None;
-    let mut published = false;
-    for attempt in 0..DOWNLOAD_ATTEMPTS {
+    let res = run_with_retries(|attempt| {
         let wheel_staging = ort.join(format!(
             ".cuda-wheel.{}.{}.part",
             std::process::id(),
@@ -924,12 +869,8 @@ fn prepare_cuda(shared: &std::sync::Arc<Shared>, source: &str, progress: Progres
             CUDA_WHEEL_SHA256,
             &progress,
         ) {
-            last_err = Some(e.to_string());
             let _ = std::fs::remove_file(&wheel_staging);
-            if attempt + 1 < DOWNLOAD_ATTEMPTS {
-                std::thread::sleep(Duration::from_secs(2 + attempt as u64));
-            }
-            continue;
+            return Err(e);
         }
         let staging_dir = ort.join(format!(
             ".cuda-1.24.1.{}.{}.tmp",
@@ -939,48 +880,28 @@ fn prepare_cuda(shared: &std::sync::Arc<Shared>, source: &str, progress: Progres
         let _ = std::fs::remove_dir_all(&staging_dir);
         let extract_res = extract_cuda_libs(&wheel_staging, &staging_dir);
         let _ = std::fs::remove_file(&wheel_staging);
-        match extract_res {
+        if let Err(e) = extract_res {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(e);
+        }
+        for (_, out_name) in CUDA_LIB_ENTRIES {
+            make_executable(&staging_dir.join(out_name));
+        }
+        match publish_dir(&staging_dir, &dir) {
+            Ok(()) if cuda_cache_is_valid(&dir) => Ok(()),
             Ok(()) => {
-                for (_, out_name) in CUDA_LIB_ENTRIES {
-                    make_executable(&staging_dir.join(out_name));
-                }
-                match publish_dir(&staging_dir, &dir) {
-                    Ok(()) if cuda_cache_is_valid(&dir) => {
-                        published = true;
-                        break;
-                    }
-                    Ok(()) => {
-                        last_err = Some("published CUDA runtime failed manifest validation".into());
-                        let _ = std::fs::remove_dir_all(&dir);
-                    }
-                    Err(e) => {
-                        last_err = Some(format!("publish cuda runtime: {e}"));
-                        let _ = std::fs::remove_dir_all(&staging_dir);
-                    }
-                }
+                let _ = std::fs::remove_dir_all(&dir);
+                bail!("published CUDA runtime failed manifest validation");
             }
             Err(e) => {
-                last_err = Some(e.to_string());
                 let _ = std::fs::remove_dir_all(&staging_dir);
+                bail!("publish cuda runtime: {e}");
             }
         }
-        if attempt + 1 < DOWNLOAD_ATTEMPTS {
-            std::thread::sleep(Duration::from_secs(2 + attempt as u64));
-        }
-    }
-    {
-        let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.cuda.end_epoch = Some(now_epoch());
-        if published {
-            s.cuda.state = ArtifactState::Ready;
-            s.cuda.verified_path = Some(dir.join(CUDA_LIB_ENTRIES[0].1));
-            s.cuda.last_error = None;
-        } else {
-            s.cuda.state = ArtifactState::Error;
-            s.cuda.last_error =
-                Some(last_err.unwrap_or_else(|| "unknown cuda download failure".into()));
-        }
-        shared.condvar.notify_all();
+    });
+    match res {
+        Ok(()) => shared.set_ready(ArtifactKind::Cuda, dir.join(CUDA_LIB_ENTRIES[0].1), true),
+        Err(err) => shared.set_error(ArtifactKind::Cuda, err, true),
     }
 }
 
@@ -1237,13 +1158,11 @@ pub fn retry_missing_runtimes(conn: &rusqlite::Connection) -> Value {
     })
 }
 
-/// Block until the current CCIP model preparation round concludes (or until it
-/// is clear no preparation is running). Used by the first inference.
-pub fn wait_for_character_model() {
+fn wait_for_artifact(kind: ArtifactKind) {
     let shared = shared();
     let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if (!s.in_progress && s.model.state != ArtifactState::Downloading) || s.prepared {
+        if (!s.in_progress && s.artifact(kind).state != ArtifactState::Downloading) || s.prepared {
             return;
         }
         let (guard, _) = shared
@@ -1254,21 +1173,14 @@ pub fn wait_for_character_model() {
     }
 }
 
-/// Block until the current CUDA runtime preparation round concludes. Returns
-/// immediately when no CUDA preparation is running or will run.
+/// Block until the current CCIP model preparation round concludes.
+pub fn wait_for_character_model() {
+    wait_for_artifact(ArtifactKind::Model);
+}
+
+/// Block until the current CUDA runtime preparation round concludes.
 pub fn wait_for_cuda_runtime() {
-    let shared = shared();
-    let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        if (!s.in_progress && s.cuda.state != ArtifactState::Downloading) || s.prepared {
-            return;
-        }
-        let (guard, _) = shared
-            .condvar
-            .wait_timeout(s, Duration::from_secs(10))
-            .unwrap_or_else(|e| e.into_inner());
-        s = guard;
-    }
+    wait_for_artifact(ArtifactKind::Cuda);
 }
 
 /// Returns the verified CUDA ORT library path once the runtime is `ready`.

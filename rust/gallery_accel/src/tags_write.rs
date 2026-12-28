@@ -1,8 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, Context, Result};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde_json::{json, Value};
+
+use crate::db::{query_vec, sql_placeholders, table_exists};
 
 /// Bound SQLite `IN (?, ...)` parameter lists well below `SQLITE_MAX_VARIABLE_NUMBER`.
 const SQL_IN_CHUNK_SIZE: usize = 500;
@@ -10,6 +14,8 @@ const SQL_IN_CHUNK_SIZE: usize = 500;
 const SQL_IN_WITH_SCALAR_CHUNK_SIZE: usize = SQL_IN_CHUNK_SIZE - 1;
 /// When two `IN (...)` clauses appear in the same query (`item_id IN (...) AND tag_id IN (...)`).
 const SQL_IN_PAIR_CHUNK_SIZE: usize = SQL_IN_CHUNK_SIZE / 2;
+const ACTIVE_MEDIA_FILTER: &str =
+    "(media_type IN ('image', 'video', 'source', 'archive', 'text') OR is_archive=1)";
 
 /// Create a new tag. Returns the tag dict (`id`, `name`, `sort_order`) on
 /// success. If the tag already exists (duplicate artist_id + name), returns
@@ -348,10 +354,12 @@ pub(crate) fn update_item_tags_in_tx(
 
     if mode == "set" {
         for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
-            let placeholders = placeholders(chunk.len());
             tx.execute(
-                &format!("DELETE FROM item_tags WHERE item_id IN ({placeholders})"),
-                rusqlite::params_from_iter(chunk.iter()),
+                &format!(
+                    "DELETE FROM item_tags WHERE item_id IN ({})",
+                    sql_placeholders(chunk.len())
+                ),
+                params_from_iter(chunk.iter()),
             )
             .context("clear item tags")?;
         }
@@ -364,27 +372,12 @@ pub(crate) fn update_item_tags_in_tx(
         for item_id in ids {
             for tag_id in valid_tags {
                 insert
-                    .execute(rusqlite::params![item_id, tag_id])
+                    .execute(params![item_id, tag_id])
                     .context("insert item tag")?;
             }
         }
     } else if mode == "remove" && !valid_tags.is_empty() {
-        for item_chunk in ids.chunks(SQL_IN_PAIR_CHUNK_SIZE) {
-            let item_placeholders = placeholders(item_chunk.len());
-            for tag_chunk in valid_tags.chunks(SQL_IN_PAIR_CHUNK_SIZE) {
-                let tag_placeholders = placeholders(tag_chunk.len());
-                let mut params = Vec::with_capacity(item_chunk.len() + tag_chunk.len());
-                params.extend_from_slice(item_chunk);
-                params.extend_from_slice(tag_chunk);
-                tx.execute(
-                    &format!(
-                        "DELETE FROM item_tags WHERE item_id IN ({item_placeholders}) AND tag_id IN ({tag_placeholders})"
-                    ),
-                    rusqlite::params_from_iter(params.iter()),
-                )
-                .context("remove item tags")?;
-            }
-        }
+        delete_item_tag_pairs(tx, ids, valid_tags, "remove item tags")?;
     }
 
     let after_by_item = item_tag_sets(tx, ids)?;
@@ -475,29 +468,43 @@ fn normalize_tag_names(tag_names: &[String]) -> Vec<String> {
     names
 }
 
+fn delete_item_tag_pairs(
+    conn: &Connection,
+    item_ids: &[i64],
+    tag_ids: &[i64],
+    ctx: &'static str,
+) -> Result<usize> {
+    let mut removed = 0usize;
+    for item_chunk in item_ids.chunks(SQL_IN_PAIR_CHUNK_SIZE) {
+        let item_ph = sql_placeholders(item_chunk.len());
+        for tag_chunk in tag_ids.chunks(SQL_IN_PAIR_CHUNK_SIZE) {
+            let tag_ph = sql_placeholders(tag_chunk.len());
+            let mut bind = Vec::with_capacity(item_chunk.len() + tag_chunk.len());
+            bind.extend_from_slice(item_chunk);
+            bind.extend_from_slice(tag_chunk);
+            removed += conn
+                .execute(
+                    &format!(
+                        "DELETE FROM item_tags WHERE item_id IN ({item_ph}) AND tag_id IN ({tag_ph})"
+                    ),
+                    params_from_iter(bind.iter()),
+                )
+                .context(ctx)?;
+        }
+    }
+    Ok(removed)
+}
+
 fn items_grouped_by_artist(conn: &Connection, item_ids: &[i64]) -> Result<BTreeMap<i64, Vec<i64>>> {
     let mut by_artist: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
-    if item_ids.is_empty() {
-        return Ok(by_artist);
-    }
     for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
-        let item_placeholders = placeholders(chunk.len());
-        let mut stmt = conn
-            .prepare(&format!(
-                r#"
-                SELECT id, artist_id FROM items
-                WHERE missing=0
-                  AND (media_type IN ('image', 'video', 'source', 'archive', 'text') OR is_archive=1)
-                  AND id IN ({item_placeholders})
-                ORDER BY artist_id, id
-                "#
-            ))
-            .context("prepare items grouped by artist")?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+        let sql = format!(
+            "SELECT id, artist_id FROM items WHERE missing=0 AND {ACTIVE_MEDIA_FILTER} AND id IN ({}) ORDER BY artist_id, id",
+            sql_placeholders(chunk.len())
+        );
+        for (item_id, artist_id) in query_vec(conn, &sql, params_from_iter(chunk.iter()), |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-        })?;
-        for row in rows {
-            let (item_id, artist_id) = row?;
+        })? {
             by_artist.entry(artist_id).or_default().push(item_id);
         }
     }
@@ -509,84 +516,62 @@ fn items_grouped_by_artist(conn: &Connection, item_ids: &[i64]) -> Result<BTreeM
 }
 
 fn tag_ids_for_names(conn: &Connection, artist_id: i64, names: &[String]) -> Result<Vec<i64>> {
-    if names.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut ids = BTreeSet::new();
     for chunk in names.chunks(SQL_IN_WITH_SCALAR_CHUNK_SIZE) {
-        let name_placeholders = placeholders(chunk.len());
-        let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
-        params.push(rusqlite::types::Value::Integer(artist_id));
-        for name in chunk {
-            params.push(rusqlite::types::Value::Text(name.clone()));
-        }
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT id FROM tags WHERE artist_id=? AND name IN ({name_placeholders}) ORDER BY id"
-            ))
-            .context("prepare tag ids for names")?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| row.get(0))?;
-        for id in collect_i64(rows)? {
-            ids.insert(id);
-        }
+        let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+        bind.push(rusqlite::types::Value::Integer(artist_id));
+        bind.extend(chunk.iter().cloned().map(rusqlite::types::Value::Text));
+        let sql = format!(
+            "SELECT id FROM tags WHERE artist_id=? AND name IN ({}) ORDER BY id",
+            sql_placeholders(chunk.len())
+        );
+        ids.extend(query_vec(conn, &sql, params_from_iter(bind.iter()), |r| {
+            r.get::<_, i64>(0)
+        })?);
     }
     Ok(ids.into_iter().collect())
 }
 
-fn placeholders(len: usize) -> String {
-    std::iter::repeat_n("?", len).collect::<Vec<_>>().join(",")
+fn valid_ids_for_artist(
+    conn: &Connection,
+    artist_id: i64,
+    ids_in: &[i64],
+    sql_prefix: &str,
+) -> Result<Vec<i64>> {
+    let mut ids = BTreeSet::new();
+    for chunk in ids_in.chunks(SQL_IN_WITH_SCALAR_CHUNK_SIZE) {
+        let mut bind = Vec::with_capacity(chunk.len() + 1);
+        bind.push(artist_id);
+        bind.extend_from_slice(chunk);
+        let sql = format!(
+            "{sql_prefix} IN ({}) ORDER BY id",
+            sql_placeholders(chunk.len())
+        );
+        ids.extend(query_vec(conn, &sql, params_from_iter(bind.iter()), |r| {
+            r.get::<_, i64>(0)
+        })?);
+    }
+    Ok(ids.into_iter().collect())
 }
 
 fn valid_item_ids(conn: &Connection, artist_id: i64, item_ids: &[i64]) -> Result<Vec<i64>> {
-    if item_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut ids = BTreeSet::new();
-    for chunk in item_ids.chunks(SQL_IN_WITH_SCALAR_CHUNK_SIZE) {
-        let item_placeholders = placeholders(chunk.len());
-        let mut params = Vec::with_capacity(chunk.len() + 1);
-        params.push(artist_id);
-        params.extend_from_slice(chunk);
-        let mut stmt = conn
-            .prepare(&format!(
-                r#"
-                SELECT id FROM items
-                WHERE artist_id=? AND missing=0
-                  AND (media_type IN ('image', 'video', 'source', 'archive', 'text') OR is_archive=1)
-                  AND id IN ({item_placeholders})
-                ORDER BY id
-                "#
-            ))
-            .context("prepare valid item ids")?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| row.get(0))?;
-        for id in collect_i64(rows)? {
-            ids.insert(id);
-        }
-    }
-    Ok(ids.into_iter().collect())
+    valid_ids_for_artist(
+        conn,
+        artist_id,
+        item_ids,
+        &format!(
+            "SELECT id FROM items WHERE artist_id=? AND missing=0 AND {ACTIVE_MEDIA_FILTER} AND id"
+        ),
+    )
 }
 
 fn valid_tag_ids(conn: &Connection, artist_id: i64, tag_ids: &[i64]) -> Result<Vec<i64>> {
-    if tag_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut ids = BTreeSet::new();
-    for chunk in tag_ids.chunks(SQL_IN_WITH_SCALAR_CHUNK_SIZE) {
-        let tag_placeholders = placeholders(chunk.len());
-        let mut params = Vec::with_capacity(chunk.len() + 1);
-        params.push(artist_id);
-        params.extend_from_slice(chunk);
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT id FROM tags WHERE artist_id=? AND id IN ({tag_placeholders}) ORDER BY id"
-            ))
-            .context("prepare valid tag ids")?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| row.get(0))?;
-        for id in collect_i64(rows)? {
-            ids.insert(id);
-        }
-    }
-    Ok(ids.into_iter().collect())
+    valid_ids_for_artist(
+        conn,
+        artist_id,
+        tag_ids,
+        "SELECT id FROM tags WHERE artist_id=? AND id",
+    )
 }
 
 fn item_tag_sets(conn: &Connection, item_ids: &[i64]) -> Result<BTreeMap<i64, BTreeSet<i64>>> {
@@ -595,21 +580,14 @@ fn item_tag_sets(conn: &Connection, item_ids: &[i64]) -> Result<BTreeMap<i64, BT
         .copied()
         .map(|item_id| (item_id, BTreeSet::new()))
         .collect();
-    if item_ids.is_empty() {
-        return Ok(by_item);
-    }
     for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
-        let item_placeholders = placeholders(chunk.len());
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT item_id, tag_id FROM item_tags WHERE item_id IN ({item_placeholders})"
-            ))
-            .context("prepare item tag sets")?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+        let sql = format!(
+            "SELECT item_id, tag_id FROM item_tags WHERE item_id IN ({})",
+            sql_placeholders(chunk.len())
+        );
+        for (item_id, tag_id) in query_vec(conn, &sql, params_from_iter(chunk.iter()), |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-        })?;
-        for row in rows {
-            let (item_id, tag_id) = row?;
+        })? {
             by_item.entry(item_id).or_default().insert(tag_id);
         }
     }
@@ -643,7 +621,7 @@ fn propagate_hash_tags_for_groups(
                     continue;
                 }
                 insert
-                    .execute(rusqlite::params![item_id, tag_id])
+                    .execute(params![item_id, tag_id])
                     .context("insert propagated item tag")?;
                 inserted += 1;
                 changed_item_ids.insert(*item_id);
@@ -673,26 +651,13 @@ fn propagate_hash_tag_removals_for_groups(
         if existing.is_empty() {
             continue;
         }
-        for item_chunk in group_item_ids.chunks(SQL_IN_PAIR_CHUNK_SIZE) {
-            let item_placeholders = placeholders(item_chunk.len());
-            for tag_chunk in tag_ids.chunks(SQL_IN_PAIR_CHUNK_SIZE) {
-                let tag_placeholders = placeholders(tag_chunk.len());
-                let mut params = Vec::with_capacity(item_chunk.len() + tag_chunk.len());
-                params.extend_from_slice(item_chunk);
-                params.extend_from_slice(tag_chunk);
-                removed += conn
-                    .execute(
-                        &format!(
-                            "DELETE FROM item_tags WHERE item_id IN ({item_placeholders}) AND tag_id IN ({tag_placeholders})"
-                        ),
-                        rusqlite::params_from_iter(params.iter()),
-                    )
-                    .context("remove propagated item tags")?;
-            }
-        }
-        for (item_id, _) in existing {
-            changed_item_ids.insert(item_id);
-        }
+        removed += delete_item_tag_pairs(
+            conn,
+            &group_item_ids,
+            tag_ids,
+            "remove propagated item tags",
+        )?;
+        changed_item_ids.extend(existing.into_iter().map(|(item_id, _)| item_id));
     }
     Ok((removed, changed_item_ids))
 }
@@ -701,88 +666,58 @@ fn propagate_hash_tag_removals_for_groups(
 /// at least one other active twin in the same artist, skipping singleton items
 /// that have nothing to propagate to.
 fn active_hash_groups_for_items(conn: &Connection, item_ids: &[i64]) -> Result<Vec<(i64, String)>> {
-    if item_ids.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut groups = BTreeSet::new();
     for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
-        let item_placeholders = placeholders(chunk.len());
-        let mut stmt = conn
-            .prepare(&format!(
-                r#"
-                SELECT DISTINCT i.artist_id, i.content_hash
-                FROM items i
-                WHERE i.id IN ({item_placeholders})
-                  AND i.missing=0
-                  AND i.is_archive=0
-                  AND i.media_type IN ('image', 'video', 'source')
-                  AND i.hash_status='done'
-                  AND i.content_hash != ''
-                  AND EXISTS (
-                      SELECT 1
-                      FROM items d
-                      WHERE d.artist_id = i.artist_id
-                        AND d.content_hash = i.content_hash
-                        AND d.missing = 0
-                        AND d.is_archive = 0
-                        AND d.hash_status = 'done'
-                        AND d.media_type IN ('image', 'video', 'source')
-                        AND d.id != i.id
-                  )
-                "#
-            ))
-            .context("prepare active hash groups")?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            groups.insert(row?);
-        }
+        let sql = format!(
+            "SELECT DISTINCT i.artist_id, i.content_hash
+             FROM items i
+             WHERE i.id IN ({})
+               AND i.missing=0 AND i.is_archive=0
+               AND i.media_type IN ('image', 'video', 'source')
+               AND i.hash_status='done' AND i.content_hash != ''
+               AND EXISTS (
+                   SELECT 1 FROM items d
+                   WHERE d.artist_id = i.artist_id AND d.content_hash = i.content_hash
+                     AND d.missing = 0 AND d.is_archive = 0 AND d.hash_status = 'done'
+                     AND d.media_type IN ('image', 'video', 'source') AND d.id != i.id
+               )",
+            sql_placeholders(chunk.len())
+        );
+        groups.extend(query_vec(
+            conn,
+            &sql,
+            params_from_iter(chunk.iter()),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )?);
     }
     Ok(groups.into_iter().collect())
 }
 
 fn group_item_ids(conn: &Connection, artist_id: i64, content_hash: &str) -> Result<Vec<i64>> {
-    let mut stmt = conn
-        .prepare_cached(
-            r#"
-            SELECT id
-            FROM items
-            WHERE artist_id=?1
-              AND content_hash=?2
-              AND hash_status='done'
-              AND missing=0
-              AND is_archive=0
-              AND media_type IN ('image', 'video', 'source')
-            ORDER BY id
-            "#,
-        )
-        .context("prepare hash group item ids")?;
-    let rows = stmt.query_map(rusqlite::params![artist_id, content_hash], |row| row.get(0))?;
-    collect_i64(rows)
+    query_vec(
+        conn,
+        "SELECT id FROM items
+         WHERE artist_id=?1 AND content_hash=?2 AND hash_status='done'
+           AND missing=0 AND is_archive=0 AND media_type IN ('image', 'video', 'source')
+         ORDER BY id",
+        params![artist_id, content_hash],
+        |row| row.get(0),
+    )
 }
 
 fn tag_ids_for_items(conn: &Connection, item_ids: &[i64]) -> Result<Vec<i64>> {
-    if item_ids.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut tags = BTreeSet::new();
     for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
-        let item_placeholders = placeholders(chunk.len());
-        let mut stmt = conn
-            .prepare(&format!(
-                r#"
-                SELECT DISTINCT tag_id
-                FROM item_tags
-                WHERE item_id IN ({item_placeholders})
-                ORDER BY tag_id
-                "#
-            ))
-            .context("prepare hash group tag ids")?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| row.get(0))?;
-        for tag_id in collect_i64(rows)? {
-            tags.insert(tag_id);
-        }
+        let sql = format!(
+            "SELECT DISTINCT tag_id FROM item_tags WHERE item_id IN ({}) ORDER BY tag_id",
+            sql_placeholders(chunk.len())
+        );
+        tags.extend(query_vec(
+            conn,
+            &sql,
+            params_from_iter(chunk.iter()),
+            |r| r.get::<_, i64>(0),
+        )?);
     }
     Ok(tags.into_iter().collect())
 }
@@ -792,33 +727,23 @@ fn existing_pairs(
     item_ids: &[i64],
     tag_ids: &[i64],
 ) -> Result<BTreeSet<(i64, i64)>> {
-    if item_ids.is_empty() || tag_ids.is_empty() {
-        return Ok(BTreeSet::new());
-    }
     let mut pairs = BTreeSet::new();
     for item_chunk in item_ids.chunks(SQL_IN_PAIR_CHUNK_SIZE) {
-        let item_placeholders = placeholders(item_chunk.len());
+        let item_ph = sql_placeholders(item_chunk.len());
         for tag_chunk in tag_ids.chunks(SQL_IN_PAIR_CHUNK_SIZE) {
-            let tag_placeholders = placeholders(tag_chunk.len());
-            let mut params = Vec::with_capacity(item_chunk.len() + tag_chunk.len());
-            params.extend_from_slice(item_chunk);
-            params.extend_from_slice(tag_chunk);
-            let mut stmt = conn
-                .prepare(&format!(
-                    r#"
-                    SELECT item_id, tag_id
-                    FROM item_tags
-                    WHERE item_id IN ({item_placeholders})
-                      AND tag_id IN ({tag_placeholders})
-                    "#
-                ))
-                .context("prepare existing item tag pairs")?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            })?;
-            for row in rows {
-                pairs.insert(row?);
-            }
+            let tag_ph = sql_placeholders(tag_chunk.len());
+            let mut bind = Vec::with_capacity(item_chunk.len() + tag_chunk.len());
+            bind.extend_from_slice(item_chunk);
+            bind.extend_from_slice(tag_chunk);
+            let sql = format!(
+                "SELECT item_id, tag_id FROM item_tags WHERE item_id IN ({item_ph}) AND tag_id IN ({tag_ph})"
+            );
+            pairs.extend(query_vec(
+                conn,
+                &sql,
+                params_from_iter(bind.iter()),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?);
         }
     }
     Ok(pairs)
@@ -827,51 +752,44 @@ fn existing_pairs(
 /// Items currently carrying `tag_id`, collected before the association rows
 /// change so a rename/delete can demote their folder plans.
 fn tag_item_ids(conn: &Connection, tag_id: i64) -> Result<BTreeSet<i64>> {
-    let mut stmt = conn.prepare("SELECT item_id FROM item_tags WHERE tag_id=?")?;
-    let rows = stmt.query_map(rusqlite::params![tag_id], |row| row.get(0))?;
-    let mut ids = BTreeSet::new();
-    for row in rows {
-        ids.insert(row?);
-    }
-    Ok(ids)
+    Ok(query_vec(
+        conn,
+        "SELECT item_id FROM item_tags WHERE tag_id=?",
+        params![tag_id],
+        |row| row.get(0),
+    )?
+    .into_iter()
+    .collect())
 }
 
 fn invalidate_plans_for_changed_items(
     tx: &Transaction,
     changed_item_ids: &BTreeSet<i64>,
 ) -> Result<()> {
-    let has_plans: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='folder_rename_plans')",
-            [],
-            |row| row.get(0),
-        )
-        .context("check folder rename plan schema")?;
-    if !has_plans || changed_item_ids.is_empty() {
+    if changed_item_ids.is_empty()
+        || !table_exists(tx, "folder_rename_plans").context("check folder rename plan schema")?
+    {
         return Ok(());
     }
     let ids: Vec<i64> = changed_item_ids.iter().copied().collect();
     let mut by_artist: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
     for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
-        let item_placeholders = placeholders(chunk.len());
-        let mut stmt = tx.prepare(&format!(
+        let sql = format!(
             "SELECT i.artist_id, a.path, i.file_path, i.folder_name
-             FROM items i
-             JOIN artists a ON a.id = i.artist_id
-             WHERE i.id IN ({item_placeholders})"
-        ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (artist_id, artist_path, file_path, folder_name) = row?;
-            // Same key plan discovery stores in `folder_rename_plans.source_folder`,
-            // fallback included, so every plan this change can stale is matched.
+             FROM items i JOIN artists a ON a.id = i.artist_id
+             WHERE i.id IN ({})",
+            sql_placeholders(chunk.len())
+        );
+        for (artist_id, artist_path, file_path, folder_name) in
+            query_vec(tx, &sql, params_from_iter(chunk.iter()), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+        {
             let folder = crate::folder_archive::source_folder_for_item(
                 &artist_path,
                 &file_path,
@@ -892,14 +810,4 @@ fn invalidate_plans_for_changed_items(
         )?;
     }
     Ok(())
-}
-
-fn collect_i64(
-    rows: rusqlite::MappedRows<'_, impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<i64>>,
-) -> Result<Vec<i64>> {
-    let mut values = Vec::new();
-    for row in rows {
-        values.push(row?);
-    }
-    Ok(values)
 }

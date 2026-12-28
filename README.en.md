@@ -26,26 +26,26 @@
 ## Key Features
 
 - **Multi-Format Browsing & Studio Folio Aesthetics**
-  - **Broad media support**: Browse JPG/PNG/WebP/AVIF/BMP images, inline GIF hover previews (with automatic aspect-ratio probing on load for unmeasured GIFs), and streamed MP4/WebM/MOV/MKV videos (`ffmpeg` / HLS), alongside `.txt`/`.md`/`.html` text files, fast layer-free embedded thumbnail extraction for `.psd`/`.psb`/`.clip` source files, and one-click `.7z` cold-storage compression for selected raw source files.
-  - **In-archive inspection & smart batch extraction**: Click ZIP/RAR/7Z cards to inspect directory trees, file sizes, and image previews on demand (bounded per-entry memory, with arrow-key navigation and index counters). Extract selected archives or all archives under an artist in one click (skipping passwordless `.7z` cold-storage archives by default while extracting `.zip`, `.rar`, and encrypted `.7z`, remembering `current_folder` vs `new_folder` preference, and repairing Shift-JIS/GBK mojibake filenames), with automatic password seeding and trial from sibling `.txt` notes, subscription posts/announcements, netdisk passcodes, and a manageable per-artist password list, plus automatic source recycling.
-  - **Fluid views, drag-and-drop & URL state**: Switch between `4:3 Full` and `3:4 Portrait` grids and a high-density single-row list, paired with warm-paper light mode, the ink-charcoal Studio Folio Dark palette, and instant English/Chinese switching. The full-screen lightbox supports smooth pan/zoom, media spec inspection, clickable tag filtering, and one-click folder location; drag cards directly onto sidebar folders to move files or onto character rows to assign tags; use `Shift + Click` for contiguous range selection, with active filters, sorting, and scroll state synced to the URL bar.
-- **Artist Partitioning & Multi-Facet Search**
-  - **Per-artist & cross-artist browsing**: First-level subfolders under each media root map to artists, supporting both single-artist views and cross-artist `All Artists` browsing, collapsible folder trees with pinyin filtering, combined character-tag and media-type filtering, date-range and `Undated` filters, and `All / Pending / Archived` organization views.
-  - **Fast batch tagging & search**: Apply or remove tags via single selection, marquee drag-selection, or whole-folder actions (tags are case-sensitive identities and propagate across same-hash copies); pin an "Untagged" character backlog in the sidebar; search artists, folders, and tags with native pinyin matching and a `Character names only` mode.
+  - **Broad media support & reading modes**: Browse JPG/PNG/WebP/AVIF/HEIC/BMP images, inline GIF hover previews (with automatic aspect-ratio probing on load for unmeasured GIFs), and streamed MP4/WebM/MOV/MKV videos (4-tier hardware-aware `NVENC → QSV → VAAPI → CPU` `ffmpeg` HLS transcoding), alongside `.txt`/`.md`/`.html` text files, fast layer-free embedded thumbnail extraction for `.psd`/`.psb`/`.clip`/`.kra` source files, and sync/async `.7z` cold-storage compression; includes a comic/CBZ reader, Pixiv Ugoira player, and read-only OPDS 1.2 / 2.0 catalog.
+  - **In-archive inspection & smart batch extraction**: Click ZIP/CBZ/RAR/7Z cards to inspect directory trees, file sizes, and streamed image previews on demand (bounded per-entry memory, with arrow-key navigation and index counters). Extract selected archives or all archives under an artist in one click (skipping passwordless `.7z` cold-storage archives by default while extracting `.zip`, `.rar`, and encrypted `.7z`, remembering `current_folder` vs `new_folder` preference, and repairing Shift-JIS/GBK mojibake filenames), with automatic password seeding and trial from sibling `.txt` notes, subscription posts/announcements, netdisk passcodes, and a manageable per-artist password list, plus automatic source recycling.
+  - **Fluid views, 755k-scale virtualization & PWA**: Switch between `4:3 Full` and `3:4 Portrait` grids, an artist cover wall, and a high-density single-row list with windowed virtual scrolling for 755k+ item libraries, paired with warm-paper light mode, the ink-charcoal Studio Folio Dark palette, instant English/Chinese switching, and an installable PWA shell. The full-screen lightbox supports smooth pan/zoom, slideshow, mobile touch gestures, a 2–4 item side-by-side compare workbench, an AI prompt/EXIF metadata drawer, and SauceNAO/IQDB reverse image lookup; drag cards onto sidebar folders/tags, use `Shift + Click` range selection, toggle server-enforced SFW mode in the top bar, and undo safe actions from toasts.
+- **Artist Partitioning, Metadata Search & Taxonomy**
+  - **Per-artist & cross-artist browsing**: First-level subfolders under each media root map to artists, supporting both single-artist views and cross-artist `All Artists` browsing, collapsible folder trees with pinyin filtering, multi-tag AND queries, tag aliases and IP/work implications, 0–5 star ratings, resolution/aspect/size filters, saved Smart Views, and ordered virtual Pools.
+  - **Fast batch tagging, FTS5 metadata & pinyin search**: Apply or remove tags via single selection, marquee drag-selection, or whole-folder actions (tags are case-sensitive identities and propagate across same-hash copies); parses PNG AI prompts (A1111/ComfyUI/NovelAI), EXIF, and `gallery-dl` sidecars into FTS5 full-text search; native pinyin matching and `Character names only` mode across artists, folders, and tags.
   - **Automatic link indexing**: Extracts web URLs, cloud-drive links, and passcodes from artist text files, and manages external creator profiles (Pixiv, Fanbox, Patreon, Twitter/X, Bilibili).
-- **AI Character Recognition (CCIP) & Cluster Discovery**
-  - **Automatic hardware acceleration**: Enabled by default for both images and sampled video frames (with automatic fallback past black/white fade-in frames); prepares the CCIP model and CUDA runtime in the background after startup and automatically selects `CUDA → OpenVINO → CPU` (with automatic CPU fallback).
-  - **Reference library, candidate mining & cluster discovery**: Bind characters to their source work/IP (`series`) for filtering and search; extract reference embeddings from single-character works (pruning ≥0.95 near-duplicates and outliers), with background character import, manual reference uploads, and one-click `Discover candidates` plus an `Unverified only` review filter for individual or batch approval; includes a built-in Character Cluster Discovery workbench and APIs using ≥0.95 near-duplicate variant folding and Complete-Linkage feature clustering for one-click known-character prefilter tagging and visual cluster review.
-- **Content-Hash Deduplication & Move Tracking**
-  - **BLAKE3 deduplication**: Groups duplicate folders and files in the sidebar and silently refreshes views as background hashing completes.
+- **AI Character Recognition (CCIP), WD14 & Native MCP**
+  - **Automatic hardware acceleration & cache isolation**: Enabled by default for both images and sampled video frames (with automatic fallback past black/white fade-in frames); isolates high-churn embeddings in cache-side `ml_embeddings.db` (keeping DB backups lean), prepares the CCIP model and CUDA runtime in the background after startup, and selects `CUDA → OpenVINO → CPU`; includes single-slot WD14 auto-tagging into a separate auto-tag table without overwriting manual tags.
+  - **Reference library, candidate mining & cluster discovery**: Bind characters to their source work/IP (`series`) for filtering and search; extract reference embeddings from single-character works (pruning ≥0.95 near-duplicates and outliers), with background character import, manual reference uploads, and one-click `Discover candidates` plus an `Unverified only` review filter for individual or batch approval; includes a built-in Character Cluster Discovery workbench and APIs with dismissed/unknown cooldowns, known-character prefilter tagging, and visual cluster review.
+  - **Native MCP server & human approval queue**: Exposes a pure-Rust Streamable HTTP `/mcp` server for external AI Agents where mutating tool calls enqueue persistent human approvals in the Maintenance Automation workbench.
+- **Content-Hash Deduplication, Perceptual Stacks & Move Tracking**
+  - **BLAKE3 deduplication & visual variant stacks**: Groups duplicate folders and files in the sidebar, and computes visual dHash/pHash fingerprints during hashing for similar-image lookup, variant Stacks, and quality-best cleanup.
   - **Automatic move reconciliation**: Relinks externally renamed or moved files via BLAKE3 hash and inode; same-artist moves preserve their tags automatically, while cross-artist conflicts route to Maintenance review.
-- **Standardized Folder Archiving & Dual-Mode Recycle Bin**
-  - **Rule engine & inline conflict resolution**: Uses an editable `Default` template (default `{year}/{date} {tags}`, deriving missing dates from filenames or Twitter/X snowflake posting dates). Fill missing character tags or manual dates directly from the folder sidebar, archive the current folder in one click, bundle selected files into a target subfolder, resolve `date_conflict` plans inline from the Maintenance panel (unify folder dates or switch to tag/date split archiving), and preview library-wide naming-rule migrations before switching.
-  - **Transactional & backup safety**: Takes an automatic SQLite online backup before moving files; preserves existing targets and rolls back on failure; supports optional auto-archiving after completed full-library scans.
-  - **Dual-mode recycle bin**: Switch between native fnOS system trash and internal app trash from the Maintenance panel (with comparison cards); supports file and folder deletion, image/video/archive cover thumbnail previews, grid/list view toggle, one-click batch restore (including tag and favorite snapshots), and permanent deletion.
-- **Download Subscriptions & Netdisk Dispatch**
-  - **Subscription sync & coverage calendar**: Subscribe to creator profiles in automatic or manual mode for round-based discovery, local folder reconciliation, and resumable downloads, with a full-width 53-week coverage calendar on each card showing daily gaps and post details.
-  - **All Works & JDownloader bridge**: Filter across all subscriptions, inspect file delivery states, and import local works; dispatch subscription-post cloud links or artist-bound standalone cloud links to JDownloader via the local Event Scripter bridge with automatic archive import.
+- **Standardized Folder Archiving, Safety Primitives & Ops**
+  - **Rule engine, archive audit undo & safe merge**: Uses an editable `Default` template (default `{year}/{date} {tags}`, deriving missing dates from filenames or Twitter/X snowflake posting dates). Fill missing tags/dates from the sidebar, archive/bundle/cross-artist move from the edit bar, review and undo archive execution batches (including `split_by_tag`) from Maintenance, safely preview and merge duplicate artists, resolve `date_conflict` plans inline, and preview library-wide naming-rule migrations.
+  - **Transactional safety, dual-mode trash & ops insights**: Takes an automatic SQLite online backup before moving files; switches between native fnOS system trash and internal app trash with batch restore; includes a live SSE activity drawer, Prometheus `/metrics`, Webhook/Bark/Gotify/ntfy alerts, worker quiet hours & `HASH_MAX_MBPS` throttling, DB `quick_check` & staged atomic restore, SVG library insights, encrypted WebDAV/S3 remote backups, and JSONL plus read-only Eagle/Billfish/Hydrus metadata importers.
+- **Subscriptions, Web Clipper & Multi-Source Bridges**
+  - **Subscription sync, coverage calendar & RSS/mirrors**: Subscribe to creator profiles (including custom Kemono mirrors and RSS 2.0 / Atom 1.0 feeds) with round-based discovery, local folder reconciliation, resumable downloads, a 53-week coverage calendar, and cross-artist `All Works` filtering.
+  - **Browser Web Clipper & dual download bridges**: Ships a zero-dependency Manifest V3 browser extension under [`extensions/web-clipper/`](extensions/web-clipper/README.md) with independent rotatable `clipper_token` auth and in-page duplicate badges, alongside the local JDownloader Event Scripter bridge and a native Rust `aria2` JSON-RPC 2.0 bridge.
 
 > [!WARNING]
 > **Network security**: Gallery listens on port `8899` and ships without built-in user authentication, so it fits a home or trusted LAN. For public access, add authentication through fnOS or an upstream reverse proxy (Nginx / Caddy).
@@ -58,8 +58,8 @@
 
 Gallery ships as a native fnOS package (FPK) that runs a single Rust binary directly on the host, binding its port immediately on launch while completing initialization in the background, with `jemalloc` memory reclamation and a bundled `7zz` engine.
 
-1. **Download & Install**: Download `gallery_<version>_x86_64.fpk` from [Releases](https://github.com/h-void/gallery/releases) and install it manually via the fnOS App Center.
-2. **Authorize Media Folders**: Select the media shares you want Gallery to manage during the setup wizard.
+1. **Download & Install**: Download `gallery_<version>_x86_64.fpk` from [Releases](https://github.com/h-void/gallery/releases) (source builds also support `--arch arm64`) and install it manually via the fnOS App Center.
+2. **Setup Wizard & Media Folders**: Select the media shares to manage and tune AI provider, scan interval, and backup defaults in the fnOS install/config wizard (supports `GALLERY_BASE_PATH` reverse-proxy subpaths and Unix Socket gateway mode).
 3. **Launch & Scan**: Open `http://<NAS_IP>:8899/` and click **Scan All** to build the initial index.
 
 Persistent application state is stored under `@appshare/gallery` (strictly separated from your media roots):
@@ -140,7 +140,7 @@ Most deployments need no manual tuning. In Docker, customize settings via `.env`
 
 ## AI Agent & HTTP API
 
-Gallery exposes a complete HTTP REST API and ships with [`docs/API_USAGE.md`](docs/API_USAGE.md), an operational playbook written for multimodal and coding AI Agents. Point your Agent to [`docs/API_USAGE.md`](docs/API_USAGE.md) as context or a skill so it can autonomously inspect artist portfolios, test passwords and unpack archives, deduplicate via BLAKE3, run multimodal character clustering and tagging, execute folder archiving, and dispatch JDownloader tasks under built-in approval guardrails.
+Gallery exposes a complete HTTP REST API plus a native Streamable HTTP MCP server (`/mcp`, with persistent human approval gating on mutating tools) and ships with [`docs/API_USAGE.md`](docs/API_USAGE.md), an operational playbook written for multimodal and coding AI Agents. Point your Agent to [`docs/API_USAGE.md`](docs/API_USAGE.md) as context or connect it directly to `/mcp` so it can autonomously inspect artist portfolios, test passwords and unpack archives, deduplicate via BLAKE3 and perceptual hashes, run multimodal character clustering and tagging, execute folder archiving, and dispatch downloads under built-in approval guardrails.
 
 ---
 
@@ -162,13 +162,14 @@ python tools/build_rust_accel.py
 
 ```text
 gallery/
-├── rust/gallery_accel/   # Pure-Rust backend: Axum HTTP API, SQLite pool, scan/hash workers, CCIP inference & subscriptions
-├── app/static/           # Responsive web SPA: HTML5 shell, 4-layer CSS design system, and native ES-module scripts
-├── fnpack/               # fnOS native package manifest (package.json), lifecycle scripts (cmd/main), and permissions
-├── Dockerfile            # Pure-Rust Docker image build definition (Dockerfile.cuda for CUDA variant)
+├── rust/gallery_accel/   # Pure-Rust backend: Axum HTTP/MCP/OPDS API, SQLite pool, scan/hash workers, CCIP/WD14 & bridges
+├── app/static/           # Responsive web SPA: HTML5/PWA shell, 4-layer CSS design system, and native ES modules (GALLERY_BASE_PATH ready)
+├── extensions/web-clipper/ # Zero-dependency Manifest V3 Web Clipper extension (rotatable clipper_token + duplicate badge)
+├── fnpack/               # fnOS native package manifest (package.json), install/config wizard (wizard/), lifecycle scripts (cmd/main) & privileges
+├── Dockerfile            # Pure-Rust Docker image build definition (with VAAPI drivers; Dockerfile.cuda for CUDA variant)
 ├── docker-compose.yml    # Docker Compose configuration (with .gpu.yml, .cuda.yml, .env, gallery.yml, start.cmd, and start.sh)
 ├── docs/API_USAGE.md     # AI-Agent HTTP REST API operational playbook and core route reference
-└── tools/                # Build pipelines, FPK packager, local launcher, and public-release generator
+└── tools/                # Build pipelines (x86_64/arm64), FPK packager, local launcher, and public-release generator
 ```
 
 ---

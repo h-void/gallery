@@ -21,11 +21,17 @@ MANIFEST_RELATIVE = "rust/gallery_accel/Cargo.toml"
 GNU_BINARY_TARGETED = (
     ROOT / "rust/gallery_accel/target/x86_64-unknown-linux-gnu/release/gallery_accel"
 )
+GNU_BINARY_TARGETED_ARM64 = (
+    ROOT / "rust/gallery_accel/target/aarch64-unknown-linux-gnu/release/gallery_accel"
+)
 GNU_BINARY_NATIVE = ROOT / "rust/gallery_accel/target/release/gallery_accel"
 OUTPUT_RELATIVE = "output/rust/gallery-accel"
 ORT_LIBS_DIR = ROOT / "output" / "rust" / "ort-libs"
+ARM64_OUTPUT = ROOT / "output" / "rust" / "arm64" / "gallery-accel"
+ARM64_ORT_LIBS_DIR = ROOT / "output" / "rust" / "arm64" / "ort-libs"
 MANIFEST = ROOT / MANIFEST_RELATIVE
 DEFAULT_OUTPUT = ROOT / OUTPUT_RELATIVE
+SUPPORTED_ARCHES = ("x86_64", "arm64")
 # Deliberately pinned release builder. To update: resolve the desired `rust:*-bookworm`
 # manifest digest, replace this value, then re-run tests/test_rust_binary_validation.py.
 PODMAN_IMAGE = "docker.io/library/rust:1-bookworm@sha256:7d0723df719e7f213b69dc7c8c595985c3f4b060cfbee4f7bc0e347a86fe3b6a"
@@ -51,13 +57,49 @@ def _windows_root_as_wsl_path() -> str:
     return _windows_path_as_wsl_path(ROOT)
 
 
-def _assert_linux_x86_64_elf(path: Path) -> None:
-    """Refuse to stage binaries that are not real x86_64 Linux ELF files.
+def normalize_arch(arch: str) -> str:
+    cleaned = (arch or "").strip().lower()
+    if cleaned in ("x86_64", "amd64", "x64"):
+        return "x86_64"
+    if cleaned in ("arm64", "aarch64"):
+        return "arm64"
+    raise ValueError(f"unsupported architecture: {arch!r} (expected x86_64 or arm64)")
+
+
+def arch_config(arch: str = "x86_64") -> dict[str, object]:
+    normalized = normalize_arch(arch)
+    if normalized == "arm64":
+        return {
+            "arch": "arm64",
+            "rust_target": "aarch64-unknown-linux-gnu",
+            "elf_machine": 183,  # EM_AARCH64
+            "elf_label": "aarch64",
+            "default_output": ARM64_OUTPUT,
+            "ort_libs_dir": ARM64_ORT_LIBS_DIR,
+            "required_ort_files": ("libonnxruntime.so.1.24.1", "libonnxruntime_providers_shared.so"),
+        }
+    return {
+        "arch": "x86_64",
+        "rust_target": "x86_64-unknown-linux-gnu",
+        "elf_machine": 62,  # EM_X86_64
+        "elf_label": "x86_64",
+        "default_output": DEFAULT_OUTPUT,
+        "ort_libs_dir": ORT_LIBS_DIR,
+        "required_ort_files": ("libonnxruntime.so.1.24.1", "libopenvino_intel_gpu_plugin.so"),
+    }
+
+
+def _assert_linux_elf(path: Path, *, arch: str = "x86_64") -> None:
+    """Refuse to stage binaries that are not real 64-bit Linux ELF files for ``arch``.
 
     Staging a text file, a zip, a 32-bit ELF, or a binary built for the wrong
     architecture would silently produce a broken FPK. Fail closed so a release
     can never ship a stale / wrong-arch / non-ELF artifact.
     """
+    cfg = arch_config(arch)
+    expected_machine = int(cfg["elf_machine"])
+    expected_label = str(cfg["elf_label"])
+
     if not path.is_file():
         raise FileNotFoundError(f"rust binary missing: {path}")
     data = path.read_bytes()
@@ -79,11 +121,16 @@ def _assert_linux_x86_64_elf(path: Path) -> None:
     if ei_data != 1:  # ELFDATA2LSB (little-endian)
         raise ValueError(f"{path.name} is not little-endian; unexpected ELF encoding")
     e_machine = struct.unpack_from("<H", data, 18)[0]
-    if e_machine != 62:  # EM_X86_64
+    if e_machine != expected_machine:
         raise ValueError(
-            f"{path.name} targets e_machine={e_machine}, not x86_64 (62); "
-            "FPK requires a Linux x86_64 binary"
+            f"{path.name} targets e_machine={e_machine}, not {expected_label} ({expected_machine}); "
+            f"FPK requires a Linux {expected_label} binary"
         )
+
+
+def _assert_linux_x86_64_elf(path: Path) -> None:
+    """Refuse to stage binaries that are not real x86_64 Linux ELF files."""
+    _assert_linux_elf(path, arch="x86_64")
 
 
 def _resolve_binary(*, used_target: str | None = None) -> Path:
@@ -95,6 +142,8 @@ def _resolve_binary(*, used_target: str | None = None) -> Path:
     """
     if used_target == "x86_64-unknown-linux-gnu":
         candidate = GNU_BINARY_TARGETED
+    elif used_target == "aarch64-unknown-linux-gnu":
+        candidate = GNU_BINARY_TARGETED_ARM64
     elif used_target == "host":
         candidate = GNU_BINARY_NATIVE
     else:
@@ -109,19 +158,25 @@ def _resolve_binary(*, used_target: str | None = None) -> Path:
     return candidate
 
 
-def _ensure_ort_libs() -> None:
-    """Extract OpenVINO-enabled ORT + GPU plugin from onnxruntime-openvino wheel."""
-    so = ORT_LIBS_DIR / "libonnxruntime.so.1.24.1"
-    gpu = ORT_LIBS_DIR / "libopenvino_intel_gpu_plugin.so"
-    if so.is_file() and gpu.is_file():
+def _ensure_ort_libs(arch: str = "x86_64") -> None:
+    """Extract architecture-appropriate ORT shared libraries."""
+    cfg = arch_config(arch)
+    normalized = str(cfg["arch"])
+    ort_dir = Path(cfg["ort_libs_dir"])
+    required = tuple(cfg["required_ort_files"])  # type: ignore[arg-type]
+    if all((ort_dir / name).is_file() for name in required):
         return
     script = ROOT / "tools" / "_fetch_ort_openvino_libs.py"
     if not script.is_file():
-        raise FileNotFoundError(f"missing OpenVINO ORT extract script: {script}")
-    subprocess.run([sys.executable, str(script)], check=True)
-    if not so.is_file() or not gpu.is_file():
+        raise FileNotFoundError(f"missing ORT extract script: {script}")
+    cmd = [sys.executable, str(script)]
+    if normalized != "x86_64":
+        cmd.extend(["--arch", normalized, "--dest", str(ort_dir)])
+    subprocess.run(cmd, check=True)
+    missing = [name for name in required if not (ort_dir / name).is_file()]
+    if missing:
         raise FileNotFoundError(
-            f"ORT/OpenVINO libs missing after fetch: need {so.name} and {gpu.name} in {ORT_LIBS_DIR}"
+            f"ORT libs missing after fetch ({normalized}): need {', '.join(missing)} in {ort_dir}"
         )
 
 
@@ -133,7 +188,10 @@ def _wsl_has_podman() -> bool:
     return probe.returncode == 0
 
 
-def _build_clean_via_podman_wsl(wsl_root: str, output: Path) -> Path:
+def _build_clean_via_podman_wsl(wsl_root: str, output: Path, *, arch: str = "x86_64") -> Path:
+    cfg = arch_config(arch)
+    normalized = str(cfg["arch"])
+    rust_target = str(cfg["rust_target"])
     output_wsl = _windows_path_as_wsl_path(output)
     output_parent_wsl = str(PurePosixPath(output_wsl).parent)
     session_id = uuid.uuid4().hex[:8]
@@ -153,6 +211,25 @@ def _build_clean_via_podman_wsl(wsl_root: str, output: Path) -> Path:
         'fi; '
         'done'
     )
+    if normalized == "arm64":
+        podman_extra_env = (
+            "-e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc "
+            "-e CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc "
+        )
+        cargo_cmd = (
+            "sh -lc "
+            + shlex.quote(
+                "set -eu; "
+                "rustup target add aarch64-unknown-linux-gnu; "
+                "if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then "
+                "apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross; "
+                "fi; "
+                f"cargo build --release --locked --target {rust_target}"
+            )
+        )
+    else:
+        podman_extra_env = ""
+        cargo_cmd = f"cargo build --release --locked --target {rust_target}"
     # DrvFS can preserve a stale Cargo target. Build a temporary WSL copy of
     # the current crate with persistent native target cache, then copy only the verified ELF.
     command = (
@@ -176,29 +253,49 @@ def _build_clean_via_podman_wsl(wsl_root: str, output: Path) -> Path:
         # thread stack in the build container (stable SIGSEGV compiling
         # main.rs, rustc suggesting RUST_MIN_STACK=33554432 / 67108864).
         "-e RUST_MIN_STACK=67108864 "
+        f"{podman_extra_env}"
         f"{shlex.quote(image)} "
-        "cargo build --release --locked --target x86_64-unknown-linux-gnu; "
+        f"{cargo_cmd}; "
         f"mkdir -p {shlex.quote(output_parent_wsl)}; "
-        f'cp "{target_cache}/x86_64-unknown-linux-gnu/release/gallery_accel" {shlex.quote(output_wsl)}'
+        f'cp "{target_cache}/{rust_target}/release/gallery_accel" {shlex.quote(output_wsl)}'
     )
     subprocess.run(["wsl", "bash", "-lc", command], check=True)
     return output
 
 
-def _run_via_host_wsl(wsl_root: str) -> str:
+def _run_via_host_wsl(wsl_root: str, *, arch: str = "x86_64") -> str:
+    cfg = arch_config(arch)
+    normalized = str(cfg["arch"])
+    rust_target = str(cfg["rust_target"])
+    if normalized == "arm64":
+        command = "\n".join(
+            (
+                "set -eu",
+                f"cd {shlex.quote(wsl_root)}",
+                "export PATH=\"/root/.cargo/bin:$PATH\"",
+                "export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc",
+                "export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc",
+                f"cargo build --release --locked -p gallery_server --bin gallery_accel --manifest-path rust/gallery_accel/Cargo.toml --target {rust_target}",
+            )
+        )
+        subprocess.run(["wsl", "bash", "-lc", command], check=True)
+        return rust_target
     command = "\n".join(
         (
             "set -eu",
             f"cd {shlex.quote(wsl_root)}",
             "export PATH=\"/root/.cargo/bin:$PATH\"",
-            "cargo build --release --locked --manifest-path rust/gallery_accel/Cargo.toml",
+            "cargo build --release --locked -p gallery_server --bin gallery_accel --manifest-path rust/gallery_accel/Cargo.toml",
         )
     )
     subprocess.run(["wsl", "bash", "-lc", command], check=True)
     return "host"
 
 
-def _run_cargo_release_build() -> str:
+def _run_cargo_release_build(arch: str = "x86_64") -> str:
+    cfg = arch_config(arch)
+    normalized = str(cfg["arch"])
+    rust_target = str(cfg["rust_target"])
     force_host = os.environ.get("GALLERY_RUST_BUILD_HOST", "").strip().lower() in (
         "1",
         "true",
@@ -209,7 +306,9 @@ def _run_cargo_release_build() -> str:
         wsl_root = _windows_root_as_wsl_path()
         if force_host:
             # Explicit override only — host WSL may produce high-GLIBC binaries.
-            return _run_via_host_wsl(wsl_root)
+            if normalized == "x86_64":
+                return _run_via_host_wsl(wsl_root)
+            return _run_via_host_wsl(wsl_root, arch=normalized)
         raise RuntimeError(
             "refusing host WSL rust build (high GLIBC risk). "
             "Install podman in WSL, or set GALLERY_RUST_BUILD_HOST=1 to override."
@@ -220,39 +319,61 @@ def _run_cargo_release_build() -> str:
         image = PODMAN_IMAGE
         if subprocess.run(["podman", "image", "exists", image], check=False).returncode != 0:
             subprocess.run(["podman", "pull", image], check=True)
-        subprocess.run(
-            [
-                "podman",
-                "run",
-                "--rm",
-                "-v",
-                f"{src}:/src",
-                "-w",
-                "/src",
-                "-e",
-                CARGO_PATH_ENV,
-                "-e",
-                "RUST_MIN_STACK=67108864",
-                image,
-                "cargo",
-                "build",
-                "--release",
-                "--locked",
-                "--target",
-                "x86_64-unknown-linux-gnu",
-            ],
-            check=True,
-        )
-        return "x86_64-unknown-linux-gnu"
+        podman_cmd = [
+            "podman",
+            "run",
+            "--rm",
+            "-v",
+            f"{src}:/src",
+            "-w",
+            "/src",
+            "-e",
+            CARGO_PATH_ENV,
+            "-e",
+            "RUST_MIN_STACK=67108864",
+        ]
+        if normalized == "arm64":
+            podman_cmd.extend(
+                [
+                    "-e",
+                    "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc",
+                    "-e",
+                    "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc",
+                    image,
+                    "sh",
+                    "-lc",
+                    (
+                        "set -eu; "
+                        "rustup target add aarch64-unknown-linux-gnu; "
+                        "if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then "
+                        "apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross; "
+                        "fi; "
+                        f"cargo build --release --locked --target {rust_target}"
+                    ),
+                ]
+            )
+        else:
+            podman_cmd.extend(
+                [
+                    image,
+                    "cargo",
+                    "build",
+                    "--release",
+                    "--locked",
+                    "--target",
+                    rust_target,
+                ]
+            )
+        subprocess.run(podman_cmd, check=True)
+        return rust_target
 
     if force_host:
         cargo = os.environ.get("CARGO") or shutil.which("cargo") or "cargo"
-        subprocess.run(
-            [cargo, "build", "--release", "--locked", "--manifest-path", MANIFEST_RELATIVE],
-            check=True,
-            cwd=ROOT,
-        )
-        return "host"
+        cmd = [cargo, "build", "--release", "--locked", "-p", "gallery_server", "--bin", "gallery_accel", "--manifest-path", MANIFEST_RELATIVE]
+        if normalized == "arm64":
+            cmd.extend(["--target", rust_target])
+        subprocess.run(cmd, check=True, cwd=ROOT)
+        return rust_target if normalized == "arm64" else "host"
 
     raise RuntimeError(
         "refusing host cargo build for product binary (use bookworm podman). "
@@ -260,12 +381,13 @@ def _run_cargo_release_build() -> str:
     )
 
 
-def _stage_ort_libs(output: Path) -> None:
+def _stage_ort_libs(output: Path, *, arch: str = "x86_64") -> None:
     """Copy Microsoft ORT shared libs next to the staged binary. Fail if missing."""
-    if not ORT_LIBS_DIR.is_dir():
-        raise FileNotFoundError(f"no ORT libs dir at {ORT_LIBS_DIR}")
+    ort_dir = Path(arch_config(arch)["ort_libs_dir"])
+    if not ort_dir.is_dir():
+        raise FileNotFoundError(f"no ORT libs dir at {ort_dir}")
     staged = 0
-    for lib in sorted(ORT_LIBS_DIR.iterdir()):
+    for lib in sorted(ort_dir.iterdir()):
         if not lib.name.startswith("libonnxruntime"):
             continue
         # Copy files and preserve symlink structure when possible.
@@ -284,31 +406,51 @@ def _stage_ort_libs(output: Path) -> None:
         staged += 1
         print(f"staged ORT lib: {dest}")
     if staged == 0:
-        raise FileNotFoundError(f"no libonnxruntime* files found under {ORT_LIBS_DIR}")
+        raise FileNotFoundError(f"no libonnxruntime* files found under {ort_dir}")
 
 
-def build_rust_accel(output: Path = DEFAULT_OUTPUT) -> Path:
+def build_rust_accel(output: Path | None = None, *, arch: str = "x86_64") -> Path:
+    normalized = normalize_arch(arch)
+    cfg = arch_config(normalized)
+    output = output or Path(cfg["default_output"])
     if not MANIFEST.is_file():
         raise FileNotFoundError(f"missing Rust accel manifest: {MANIFEST}")
 
-    _ensure_ort_libs()
+    if normalized == "x86_64":
+        _ensure_ort_libs()
+    else:
+        _ensure_ort_libs(arch=normalized)
     staged_output: Path | None = None
     try:
-        if platform.system().lower() == "windows" and not os.environ.get(
-            "GALLERY_RUST_BUILD_HOST", ""
-        ).strip().lower() in ("1", "true", "yes") and _wsl_has_podman():
+        if (
+            platform.system().lower() == "windows"
+            and os.environ.get("GALLERY_RUST_BUILD_HOST", "").strip().lower()
+            not in ("1", "true", "yes")
+            and _wsl_has_podman()
+        ):
             # Stage to a temporary sibling file so ELF validation runs before
             # replacing any previously verified output artifact.
             staged_output = output.parent / f".{output.name}.staging-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-            binary = _build_clean_via_podman_wsl(_windows_root_as_wsl_path(), staged_output)
-            build_target = "x86_64-unknown-linux-gnu (clean WSL)"
+            if normalized == "x86_64":
+                binary = _build_clean_via_podman_wsl(_windows_root_as_wsl_path(), staged_output)
+            else:
+                binary = _build_clean_via_podman_wsl(
+                    _windows_root_as_wsl_path(), staged_output, arch=normalized
+                )
+            build_target = f"{cfg['rust_target']} (clean WSL)"
         else:
-            used_target = _run_cargo_release_build()
+            if normalized == "x86_64":
+                used_target = _run_cargo_release_build()
+            else:
+                used_target = _run_cargo_release_build(arch=normalized)
             binary = _resolve_binary(used_target=used_target)
             build_target = used_target
         # Fail closed before copying/staging anything that is not the exact, valid
-        # Linux x86_64 ELF we intended to build.
-        _assert_linux_x86_64_elf(binary)
+        # Linux ELF we intended to build for the target architecture.
+        if normalized == "x86_64":
+            _assert_linux_x86_64_elf(binary)
+        else:
+            _assert_linux_elf(binary, arch=normalized)
 
         if binary != output:
             output.parent.mkdir(parents=True, exist_ok=True)
@@ -317,7 +459,10 @@ def build_rust_accel(output: Path = DEFAULT_OUTPUT) -> Path:
             else:
                 shutil.copy2(binary, output)
         output.chmod(output.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        _stage_ort_libs(output)
+        if normalized == "x86_64":
+            _stage_ort_libs(output)
+        else:
+            _stage_ort_libs(output, arch=normalized)
         print(f"built artifact: {binary} (target={build_target}) -> {output}")
         return output
     finally:
@@ -329,11 +474,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Build Linux gallery-accel for fnOS FPK (gnu + Microsoft ORT for CCIP)."
     )
-    parser.add_argument("--output", default=str(DEFAULT_OUTPUT))
+    parser.add_argument(
+        "--arch",
+        default="x86_64",
+        choices=("x86_64", "arm64", "amd64", "aarch64"),
+        help="Target Linux architecture (default: x86_64)",
+    )
+    parser.add_argument("--output", default=None)
     args = parser.parse_args()
 
-    output = build_rust_accel(Path(args.output))
-    print(f"wrote Rust accel binary: {output}")
+    arch = normalize_arch(args.arch)
+    target_output = Path(args.output) if args.output else Path(arch_config(arch)["default_output"])
+    output = build_rust_accel(target_output, arch=arch)
+    print(f"wrote Rust accel binary ({arch}): {output}")
     return 0
 
 

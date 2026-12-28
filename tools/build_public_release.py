@@ -61,6 +61,9 @@ REQUIRED_FILES = frozenset(
         "tools/start_gallery.py",
         "rust/gallery_accel/Cargo.toml",
         "rust/gallery_accel/Cargo.lock",
+        "rust/gallery_accel/crates/gallery-core/Cargo.toml",
+        "rust/gallery_accel/crates/gallery-server/Cargo.toml",
+        "rust/gallery_accel/crates/gallery-server/src/main.rs",
         "app/static/index.html",
         "fnpack/package.json",
         "tools/build_public_release.py",
@@ -80,6 +83,9 @@ def _normalize(path: str | Path) -> str:
 _TEST_MOD_FILES = {
     "rust/gallery_accel/src/lib.rs",
     "rust/gallery_accel/src/main.rs",
+    "rust/gallery_accel/crates/gallery-core/src/lib.rs",
+    "rust/gallery_accel/crates/gallery-server/src/lib.rs",
+    "rust/gallery_accel/crates/gallery-server/src/main.rs",
 }
 
 
@@ -91,7 +97,7 @@ def strip_test_mod_declarations(relative: str, text: str) -> str:
     pending_cfg = False
     for line in text.splitlines(keepends=True):
         stripped = line.strip()
-        if stripped == "#[cfg(test)]":
+        if stripped in {"#[cfg(test)]", '#[cfg(any(test, feature = "test-support"))]'}:
             # Attribute may belong to something else; remember and re-emit
             # unless the next meaningful line declares a test module.
             pending_cfg = True
@@ -101,6 +107,10 @@ def strip_test_mod_declarations(relative: str, text: str) -> str:
             stripped.startswith("mod tests;")
             or stripped.startswith("mod test_support;")
             or stripped.startswith("pub(crate) mod test_support;")
+            or stripped.startswith("pub mod test_support;")
+            or stripped.startswith("mod test_app;")
+            or stripped.startswith("pub(crate) mod test_app;")
+            or stripped.startswith("pub mod test_app;")
         )
         if is_test_mod:
             if pending_cfg:
@@ -366,9 +376,35 @@ def _cfg_item_is_semicolon_terminated(text: str, start: int) -> bool:
 
 
 def _match_cfg_test_attr(text: str, start: int) -> int | None:
-    """Return index just past a `#[cfg(test)]` or `#[cfg(all(..., test, ...))]` attr, else None."""
+    """Return index just past a test/test-support cfg attr, else None."""
     if text.startswith("#[cfg(test)]", start):
         return start + len("#[cfg(test)]")
+    if text.startswith('#[cfg(feature = "test-support")]', start):
+        return start + len('#[cfg(feature = "test-support")]')
+    if text.startswith("#[cfg(any(", start):
+        end = _skip_balanced_brackets(text, start + 1, "[", "]")
+        if end < start + len("#[cfg(any())]"):
+            return None
+        inner = text[start + len("#[cfg(any(") : end - 3]
+        parts: list[str] = []
+        depth = 0
+        part_start = 0
+        for idx, ch in enumerate(inner):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                part = inner[part_start:idx].strip()
+                if part:
+                    parts.append(part)
+                part_start = idx + 1
+        tail = inner[part_start:].strip()
+        if tail:
+            parts.append(tail)
+        if parts and all(p in {"test", 'feature = "test-support"'} for p in parts):
+            return end
+        return None
     if not text.startswith("#[cfg(all(", start):
         return None
     end = _skip_balanced_brackets(text, start + 1, "[", "]")
@@ -661,9 +697,13 @@ def is_public_file(path: str | Path) -> bool:
     path = _normalize(path)
     if path in ROOT_FILES or path in TOOL_FILES or path == "docs/API_USAGE.md":
         return True
-    if path.startswith("app/static/"):
+    if path.startswith("app/static/") or path.startswith("extensions/web-clipper/"):
         return True
-    if path.startswith("fnpack/cmd/") or path.startswith("fnpack/config/"):
+    if (
+        path.startswith("fnpack/cmd/")
+        or path.startswith("fnpack/config/")
+        or path.startswith("fnpack/wizard/")
+    ):
         return True
     if path.startswith("fnpack/app/ui/images/") and path.lower().endswith(".png"):
         return True
@@ -685,6 +725,16 @@ def is_public_file(path: str | Path) -> bool:
         # compile), but the markdown recovery notes parked next to the sources
         # they document stay internal.
         return not relative.endswith(".md")
+    if path.startswith("rust/gallery_accel/crates/"):
+        parts = path.removeprefix("rust/gallery_accel/crates/").split("/")
+        if len(parts) == 2 and parts[1] == "Cargo.toml":
+            return True
+        if len(parts) >= 3 and parts[1] == "src":
+            relative = "/".join(parts[2:])
+            if relative in {"test_support.rs", "test_app.rs", "tests.rs"} or relative.startswith("tests/"):
+                return False
+            return not relative.endswith(".md")
+        return False
     return False
 
 
@@ -831,7 +881,10 @@ def stage_public_release(
             text = source.read_text(encoding="utf-8")
             text = strip_inline_test_modules(strip_test_mod_declarations(relative, text))
             destination.write_text(text, encoding="utf-8", newline="")
-        elif relative.startswith("rust/gallery_accel/src/") and relative.endswith(".rs"):
+        elif (
+            relative.startswith("rust/gallery_accel/src/")
+            or relative.startswith("rust/gallery_accel/crates/")
+        ) and relative.endswith(".rs"):
             text = strip_inline_test_modules(source.read_text(encoding="utf-8"))
             destination.write_text(text, encoding="utf-8", newline="")
         else:

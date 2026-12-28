@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gallery Web Clipper 设置</title>
+  <link rel="stylesheet" href="clipper.css">
+</head>
+<body class="page-options">
+  <div class="card">
+    <h1>Gallery Web Clipper 设置</h1>
+    <p class="hint">
+      在 Gallery 主站开启 Web Clipper 并轮换生成独立 Clipper Token 后，填入下方即可使用。
+      主站管理口令与浏览器剪藏 Token 相互独立，不降低主站 CSRF 防护。
+    </p>
+    <div class="field">
+      <label for="galleryUrl">Gallery 服务地址</label>
+      <input id="galleryUrl" type="url" placeholder="http://192.168.1.5:8899">
+    </div>
+    <div class="field">
+      <label for="clipperToken">Clipper Token（X-Gallery-Clipper-Token）</label>
+      <div class="token-row">
+        <input id="clipperToken" type="password" placeholder="gclip_...">
+        <button id="toggleTokenBtn" type="button">显示</button>
+      </div>
+    </div>
+    <div class="field">
+      <label for="defaultTags">默认附加标签（逗号分隔，可选）</label>
+      <input id="defaultTags" type="text" placeholder="clipped">
+    </div>
+    <div class="actions">
+      <button id="saveBtn" type="button" class="primary">保存设置</button>
+      <button id="testBtn" type="button">测试连接</button>
+    </div>
+    <div id="statusMsg" class="status"></div>
+  </div>
+  <script src="shared.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

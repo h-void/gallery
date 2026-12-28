@@ -6,9 +6,10 @@
 //! whole request without partial writes.
 
 use anyhow::{anyhow, Context, Result};
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rusqlite::{params, params_from_iter, Connection, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 
+use crate::db::{query_vec, sql_placeholders};
 use crate::item_detail::effective_display_date;
 use crate::media_type::parse_manual_date_input;
 
@@ -102,38 +103,33 @@ pub fn update_item_dates_response(
         )
         .context("look up artist root")?;
 
-    // Chunk `IN (...)` lookups well below SQLite's variable limit and perform
-    // validation inside the `BEGIN IMMEDIATE` transaction to prevent TOCTOU.
     const LOOKUP_CHUNK_SIZE: usize = 500;
     let mut rows: Vec<(i64, String, String, String, String, String)> =
         Vec::with_capacity(requested.len());
     for chunk in requested.chunks(LOOKUP_CHUNK_SIZE) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
-            .collect::<Vec<_>>()
-            .join(",");
         let mut lookup_params: Vec<rusqlite::types::Value> = chunk
             .iter()
             .map(|id| rusqlite::types::Value::Integer(*id))
             .collect();
         lookup_params.push(rusqlite::types::Value::Integer(artist_id));
-        let mut stmt = tx.prepare(&format!(
+        let sql = format!(
             "SELECT id, detected_date, date, file_path, folder_name, COALESCE(manual_date, '') \
-             FROM items WHERE id IN ({placeholders}) AND artist_id=? ORDER BY id ASC"
-        ))?;
-        let chunk_rows = stmt
-            .query_map(rusqlite::params_from_iter(lookup_params.iter()), |row| {
+             FROM items WHERE id IN ({}) AND artist_id=? ORDER BY id ASC",
+            sql_placeholders(chunk.len())
+        );
+        rows.extend(
+            query_vec(&tx, &sql, params_from_iter(lookup_params.iter()), |row| {
                 Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
                 ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .context("look up target items")?;
-        rows.extend(chunk_rows);
+            })
+            .context("look up target items")?,
+        );
     }
     if rows.len() != requested.len() {
         return Err(anyhow!(

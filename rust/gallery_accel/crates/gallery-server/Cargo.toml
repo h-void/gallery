@@ -1,0 +1,47 @@
+[package]
+name = "gallery_server"
+version = "1.1.12"
+edition = "2021"
+license = "GPL-3.0-only"
+repository = "https://github.com/h-void/gallery"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "gallery_accel"
+path = "src/main.rs"
+
+[dependencies]
+gallery_core = { path = "../gallery-core" }
+gallery_accel = { path = "../.." }
+anyhow = "1.0"
+axum = { version = "0.8", features = ["ws"] }
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.5", features = ["derive"] }
+futures-util = "0.3"
+http-body-util = "0.1"
+mime_guess = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+rusqlite = { version = "0.37", features = ["bundled", "collation", "backup", "hooks"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "net", "fs", "sync", "time", "process", "io-util", "signal"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "compression-gzip"] }
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
+
+[dev-dependencies]
+gallery_accel = { path = "../..", features = ["test-support"] }
+image = "0.25"
+png = "0.18"
+tempfile = "3.25"
+zip = { version = "8.6.0", default-features = false, features = ["deflate"] }

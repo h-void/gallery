@@ -1,19 +1,37 @@
+[workspace]
+resolver = "2"
+members = [".", "crates/gallery-core", "crates/gallery-server"]
+default-members = [".", "crates/gallery-core", "crates/gallery-server"]
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
 [package]
 name = "gallery_accel"
-version = "1.1.11"
+version = "1.1.12"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/h-void/gallery"
 
-[[bin]]
-name = "gallery_accel"
-path = "src/main.rs"
+[lints]
+workspace = true
+
+[features]
+test-support = []
 
 [dependencies]
+gallery_core = { path = "crates/gallery-core" }
 anyhow = "1.0"
 axum = { version = "0.8", features = ["ws"] }
 blake3 = "1.5"
 image = "0.25"
+fast_image_resize = { version = "6.2", default-features = false, features = ["std"] }
+webp = { version = "0.3", default-features = false }
+png = "0.18"
+zune-core = { version = "0.5", default-features = false }
+zune-jpeg = "0.5"
 clap = { version = "4.5", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 rusqlite = { version = "0.37", features = ["bundled", "collation", "backup", "hooks"] }
@@ -48,7 +66,6 @@ libc = "0.2"
 tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
 
 [dev-dependencies]
-tower = "0.5"
 # `trace` is only used by tests that assert *which* statements a batch runs.
 # Kept out of [dependencies] so release builds do not carry the hook.
 rusqlite = { version = "0.37", features = ["trace"] }

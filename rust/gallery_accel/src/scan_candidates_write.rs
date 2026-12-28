@@ -1,11 +1,12 @@
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::path::{Path, PathBuf};
 
 use crate::content_hash::hash_file;
+use crate::db::{query_opt, query_vec, table_exists};
 use crate::dimensions::media_dimensions;
+use crate::fs_util::file_identity_i64;
 use crate::media_roots::{authorized_media_path, MediaRoots};
 
 #[derive(Clone)]
@@ -59,28 +60,34 @@ struct ItemMissing {
 
 const ALLOWED_MOVE_REASONS: &[&str] = &["inode", "category_rename"];
 
-#[cfg(unix)]
-fn metadata_identity(metadata: &std::fs::Metadata) -> Option<(i64, i64)> {
-    use std::os::unix::fs::MetadataExt;
-    Some((metadata.dev() as i64, metadata.ino() as i64))
+fn resolve_candidate_path(roots: Option<&MediaRoots>, file_path: &str) -> Result<PathBuf> {
+    match roots {
+        Some(roots) => authorized_media_path(roots, file_path),
+        None => Ok(Path::new(file_path).to_path_buf()),
+    }
 }
 
-#[cfg(not(unix))]
-fn metadata_identity(_metadata: &std::fs::Metadata) -> Option<(i64, i64)> {
-    None
+fn metadata_mtime_secs(metadata: &std::fs::Metadata) -> f64 {
+    crate::fs_util::metadata_mtime_secs(metadata)
+}
+
+fn candidate_identity_matches(
+    candidate: &MoveTargetCandidate,
+    identity: Option<(i64, i64)>,
+) -> bool {
+    match ((candidate.st_dev, candidate.st_ino), identity) {
+        ((Some(expected_dev), Some(expected_ino)), Some(actual)) => {
+            (expected_dev, expected_ino) == actual
+        }
+        _ => true,
+    }
 }
 
 /// Snapshot of a file's filesystem identity captured immediately after its
 /// bytes were verified outside any SQLite write lock.
-///
-/// Inside `BEGIN IMMEDIATE`, matching this snapshot (`size`, `mtime_ns`,
-/// `dev`/`ino`, and on Unix `ctime_ns`, which advances on any in-place write
-/// even if `utime` spoofs `mtime`) confirms the file has not been modified
-/// since the pre-transaction hash without holding SQLite's global write lock
-/// across a full-file disk read.
 #[derive(Clone, Debug)]
 pub(crate) struct VerifiedCandidateProof {
-    path: std::path::PathBuf,
+    path: PathBuf,
     file_size: i64,
     mtime_ns: Option<i128>,
     identity: Option<(i64, i64)>,
@@ -89,11 +96,7 @@ pub(crate) struct VerifiedCandidateProof {
 }
 
 fn metadata_mtime_ns(metadata: &std::fs::Metadata) -> Option<i128> {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos() as i128)
+    crate::fs_util::metadata_mtime_ns(metadata)
 }
 
 #[cfg(unix)]
@@ -113,7 +116,7 @@ fn metadata_ctime_ns(_metadata: &std::fs::Metadata) -> Option<i128> {
 
 impl VerifiedCandidateProof {
     pub(crate) fn from_metadata(
-        path: std::path::PathBuf,
+        path: PathBuf,
         metadata: &std::fs::Metadata,
         verified_hash: Option<String>,
     ) -> Self {
@@ -121,7 +124,7 @@ impl VerifiedCandidateProof {
             path,
             file_size: metadata.len() as i64,
             mtime_ns: metadata_mtime_ns(metadata),
-            identity: metadata_identity(metadata),
+            identity: file_identity_i64(metadata),
             ctime_ns: metadata_ctime_ns(metadata),
             verified_hash,
         }
@@ -141,19 +144,10 @@ impl VerifiedCandidateProof {
         let Some(metadata) = std::fs::metadata(&self.path).ok().filter(|m| m.is_file()) else {
             return false;
         };
-        if metadata.len() as i64 != self.file_size {
-            return false;
-        }
-        if metadata_mtime_ns(&metadata) != self.mtime_ns {
-            return false;
-        }
-        if metadata_identity(&metadata) != self.identity {
-            return false;
-        }
-        if self.ctime_ns.is_some() && metadata_ctime_ns(&metadata) != self.ctime_ns {
-            return false;
-        }
-        true
+        metadata.len() as i64 == self.file_size
+            && metadata_mtime_ns(&metadata) == self.mtime_ns
+            && file_identity_i64(&metadata) == self.identity
+            && (self.ctime_ns.is_none() || metadata_ctime_ns(&metadata) == self.ctime_ns)
     }
 }
 
@@ -162,14 +156,8 @@ fn candidate_file_is_current_proof(
     candidate: &MoveTargetCandidate,
     existing_proof: Option<&VerifiedCandidateProof>,
 ) -> Result<Option<VerifiedCandidateProof>> {
-    let path = match roots {
-        // Outside the configured media roots: treat as stale evidence without
-        // touching the filesystem; callers supersede the row conservatively.
-        Some(roots) => match authorized_media_path(roots, &candidate.file_path) {
-            Ok(path) => path,
-            Err(_) => return Ok(None),
-        },
-        None => Path::new(&candidate.file_path).to_path_buf(),
+    let Ok(path) = resolve_candidate_path(roots, &candidate.file_path) else {
+        return Ok(None);
     };
     if let Some(proof) = existing_proof {
         if proof.path == path && proof.covers_candidate(candidate) {
@@ -178,12 +166,7 @@ fn candidate_file_is_current_proof(
                     let secs = (ns as f64) / 1_000_000_000.0;
                     (candidate.file_mtime - secs).abs() < crate::scan::MTIME_REUSE_EPSILON
                 })
-                && match ((candidate.st_dev, candidate.st_ino), proof.identity) {
-                    ((Some(expected_dev), Some(expected_ino)), Some(actual)) => {
-                        (expected_dev, expected_ino) == actual
-                    }
-                    _ => true,
-                };
+                && candidate_identity_matches(candidate, proof.identity);
             if meta_ok {
                 return Ok(Some(proof.clone()));
             }
@@ -196,31 +179,14 @@ fn candidate_file_is_current_path_proof(
     path: &Path,
     candidate: &MoveTargetCandidate,
 ) -> Result<Option<VerifiedCandidateProof>> {
-    let before = match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => metadata,
-        _ => return Ok(None),
+    let Some(before) = std::fs::metadata(path).ok().filter(|m| m.is_file()) else {
+        return Ok(None);
     };
-    let file_size = before.len() as i64;
-    let file_mtime = before
-        .modified()
-        .ok()
-        .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs_f64())
-        .unwrap_or(0.0);
-    // Same epsilon as the scan's hash-reuse decision (`scan::MTIME_REUSE_EPSILON`):
-    // this used a 1.0-second tolerance, which accepted a same-size in-place
-    // rewrite whose mtime moved by less than a second as "still current" and let
-    // the promoted row keep stale size/mtime/dev/ino.
-    let metadata_matches = candidate.file_size == file_size
-        && (candidate.file_mtime - file_mtime).abs() < crate::scan::MTIME_REUSE_EPSILON;
-    let identity = metadata_identity(&before);
-    let identity_matches = match ((candidate.st_dev, candidate.st_ino), identity) {
-        ((Some(expected_dev), Some(expected_ino)), Some(actual)) => {
-            (expected_dev, expected_ino) == actual
-        }
-        _ => true,
-    };
-    if !metadata_matches || !identity_matches {
+    let identity = file_identity_i64(&before);
+    let metadata_matches = candidate.file_size == before.len() as i64
+        && (candidate.file_mtime - metadata_mtime_secs(&before)).abs()
+            < crate::scan::MTIME_REUSE_EPSILON;
+    if !metadata_matches || !candidate_identity_matches(candidate, identity) {
         return Ok(None);
     }
     if candidate.hash_status != "done" {
@@ -239,13 +205,12 @@ fn candidate_file_is_current_path_proof(
     if digest != candidate.content_hash {
         return Ok(None);
     }
-    let after = match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => metadata,
-        _ => return Ok(None),
+    let Some(after) = std::fs::metadata(path).ok().filter(|m| m.is_file()) else {
+        return Ok(None);
     };
     if after.len() != before.len()
         || metadata_mtime_ns(&after) != metadata_mtime_ns(&before)
-        || metadata_identity(&after) != identity
+        || file_identity_i64(&after) != identity
         || metadata_ctime_ns(&after) != metadata_ctime_ns(&before)
     {
         return Ok(None);
@@ -258,59 +223,17 @@ fn candidate_file_is_current_path_proof(
 }
 
 /// Stat-only identity check for use INSIDE a write transaction.
-///
-/// The full content hash runs outside the lock (`candidate_file_is_current_proof`);
-/// inside BEGIN IMMEDIATE we only confirm size/mtime/dev/ino (and Unix ctime)
-/// are unchanged, which shrinks the write-lock hold time from seconds-long
-/// hashes to stat calls.
 fn candidate_stat_is_current(roots: Option<&MediaRoots>, candidate: &MoveTargetCandidate) -> bool {
-    let path = match roots {
-        Some(roots) => authorized_media_path(roots, &candidate.file_path),
-        None => Ok(Path::new(&candidate.file_path).to_path_buf()),
-    };
-    let Ok(path) = path else {
+    let Ok(path) = resolve_candidate_path(roots, &candidate.file_path) else {
         return false;
     };
     let Some(metadata) = std::fs::metadata(path).ok().filter(|m| m.is_file()) else {
         return false;
     };
-    let file_size = metadata.len() as i64;
-    let file_mtime = metadata
-        .modified()
-        .ok()
-        .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs_f64())
-        .unwrap_or(0.0);
-    if candidate.file_size != file_size
-        || (candidate.file_mtime - file_mtime).abs() >= crate::scan::MTIME_REUSE_EPSILON
-    {
-        return false;
-    }
-    let identity = metadata_identity(&metadata);
-    match ((candidate.st_dev, candidate.st_ino), identity) {
-        ((Some(expected_dev), Some(expected_ino)), Some(actual)) => {
-            (expected_dev, expected_ino) == actual
-        }
-        _ => true,
-    }
-}
-
-/// Content verification helper comparing a live file's BLAKE3 digest against
-/// `candidate.content_hash`.
-#[allow(dead_code)]
-fn candidate_content_is_current(
-    roots: Option<&MediaRoots>,
-    candidate: &MoveTargetCandidate,
-) -> bool {
-    let path = match roots {
-        Some(roots) => authorized_media_path(roots, &candidate.file_path),
-        None => Ok(Path::new(&candidate.file_path).to_path_buf()),
-    };
-    let Ok(path) = path else {
-        return false;
-    };
-    !candidate.content_hash.is_empty()
-        && hash_file(&path, 1024 * 1024).is_ok_and(|digest| digest == candidate.content_hash)
+    candidate.file_size == metadata.len() as i64
+        && (candidate.file_mtime - metadata_mtime_secs(&metadata)).abs()
+            < crate::scan::MTIME_REUSE_EPSILON
+        && candidate_identity_matches(candidate, file_identity_i64(&metadata))
 }
 
 fn supersede_candidate(
@@ -321,28 +244,14 @@ fn supersede_candidate(
     conn.execute_batch("BEGIN IMMEDIATE")
         .context("begin scan-candidate supersede")?;
     let result = (|| -> Result<()> {
-        // Guard and UPDATE share one write transaction: a concurrent rescan
-        // rewriting this row must flip the guard before it can be clobbered.
         if !candidate_row_is_unchanged(conn, candidate)? {
             return Ok(());
         }
-        let path = match roots {
-            Some(roots) => authorized_media_path(roots, &candidate.file_path),
-            None => Ok(Path::new(&candidate.file_path).to_path_buf()),
-        };
+        let path = resolve_candidate_path(roots, &candidate.file_path);
         match path.ok().and_then(|path| std::fs::metadata(path).ok()) {
             Some(metadata) if metadata.is_file() => {
-                // The file was replaced: keep the row eligible for a fresh hash of
-                // the new content once a rescan requeues it.
-                let file_size = metadata.len() as i64;
-                let file_mtime = metadata
-                    .modified()
-                    .ok()
-                    .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
-                    .map(|duration| duration.as_secs_f64())
-                    .unwrap_or(0.0);
-                let (st_dev, st_ino) = metadata_identity(&metadata)
-                    .map(|value| (Some(value.0), Some(value.1)))
+                let (st_dev, st_ino) = file_identity_i64(&metadata)
+                    .map(|(d, i)| (Some(d), Some(i)))
                     .unwrap_or((candidate.st_dev, candidate.st_ino));
                 conn.execute(
                     "UPDATE scan_candidates
@@ -350,7 +259,13 @@ fn supersede_candidate(
                          st_dev=?, st_ino=?, status='superseded',
                          resolved_at=strftime('%s','now')
                      WHERE id=? AND status IN ('pending','candidate')",
-                    params![file_size, file_mtime, st_dev, st_ino, candidate.id],
+                    params![
+                        metadata.len() as i64,
+                        metadata_mtime_secs(&metadata),
+                        st_dev,
+                        st_ino,
+                        candidate.id
+                    ],
                 )?;
             }
             _ => {
@@ -449,28 +364,207 @@ fn inferred_media_type(file_name: &str, media_type: &str) -> String {
     .to_string()
 }
 
-/// Probe dimensions before promoting a scan candidate; failures leave zero so
-/// the maintenance backfill can retry without blocking item creation.
 fn candidate_dimensions(
     roots: Option<&MediaRoots>,
     candidate: &MoveTargetCandidate,
     media_type: &str,
 ) -> (i64, i64) {
-    let path = match roots {
-        Some(roots) => authorized_media_path(roots, &candidate.file_path).ok(),
-        None => Some(Path::new(&candidate.file_path).to_path_buf()),
-    };
-    path.and_then(|path| media_dimensions(&path, media_type).ok())
+    resolve_candidate_path(roots, &candidate.file_path)
+        .ok()
+        .and_then(|path| media_dimensions(&path, media_type).ok())
         .filter(|(width, height)| *width > 0 && *height > 0)
         .map(|(width, height)| (i64::from(width), i64::from(height)))
         .unwrap_or_default()
 }
 
+/// Shared transactional wrapper for candidate mutations: acquires `BEGIN IMMEDIATE`,
+/// re-checks candidate row & live file stat + Unix ctime against the pre-tx proof,
+/// commits + invalidates artists cache on `Ok(Some(v))`, rolls back on `Ok(None)`,
+/// or rolls back + supersedes on `candidate_stale`.
+#[allow(clippy::too_many_arguments)]
+fn with_verified_candidate_tx<T, F, G>(
+    conn: &Connection,
+    roots: Option<&MediaRoots>,
+    candidate: &MoveTargetCandidate,
+    proof: &VerifiedCandidateProof,
+    label: &str,
+    include_stale_reason: bool,
+    body: F,
+    on_commit: G,
+) -> Result<Value>
+where
+    F: FnOnce() -> Result<Option<T>>,
+    G: FnOnce(T) -> Value,
+{
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .with_context(|| format!("begin {label}"))?;
+    let result = (|| -> Result<Option<T>> {
+        if !candidate_row_is_unchanged(conn, candidate)?
+            || !candidate_stat_is_current(roots, candidate)
+            || !proof.matches_live_stat()
+        {
+            bail!("candidate_stale");
+        }
+        body()
+    })();
+    match result {
+        Ok(Some(value)) => {
+            conn.execute_batch("COMMIT")
+                .with_context(|| format!("commit {label}"))?;
+            crate::artists::invalidate_artists_cache();
+            Ok(on_commit(value))
+        }
+        Ok(None) => {
+            rollback(conn);
+            Ok(json!({"action": "no_match"}))
+        }
+        Err(error) if error.to_string() == "candidate_stale" => {
+            rollback(conn);
+            supersede_candidate(conn, roots, candidate)?;
+            if include_stale_reason {
+                Ok(json!({
+                    "action": "no_match",
+                    "reason": "candidate_stale",
+                    "scan_candidate_id": candidate.id
+                }))
+            } else {
+                Ok(json!({"action": "no_match"}))
+            }
+        }
+        Err(error) => {
+            rollback(conn);
+            Err(error)
+        }
+    }
+}
+
+fn target_occupied_by_other(
+    conn: &Connection,
+    file_path: &str,
+    exclude_item_id: i64,
+    ctx: &'static str,
+) -> Result<bool> {
+    Ok(query_opt(
+        conn,
+        "SELECT id FROM items WHERE file_path = ?1 AND id != ?2 LIMIT 1",
+        params![file_path, exclude_item_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .context(ctx)?
+    .is_some())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_moved_item_and_history(
+    conn: &Connection,
+    item_id: i64,
+    new_artist_id: Option<i64>,
+    file_path: &str,
+    file_name: &str,
+    file_size: i64,
+    file_mtime: f64,
+    folder_name: &str,
+    detected_raw: &str,
+    date: &str,
+    is_archive: i64,
+    media_type: &str,
+    content_hash: &str,
+    hash_status: &str,
+    st_dev: Option<i64>,
+    st_ino: Option<i64>,
+    history_artist_id: i64,
+    old_path: &str,
+    reason: &str,
+    candidate_id: i64,
+    require_single_update: bool,
+) -> Result<()> {
+    let updated = conn
+        .execute(
+            "UPDATE items
+             SET artist_id = COALESCE(?1, artist_id),
+                 file_path = ?2, file_name = ?3, file_size = ?4, file_mtime = ?5,
+                 folder_name = ?6, detected_date = ?7,
+                 date = CASE WHEN manual_date IS NULL THEN ?8 ELSE date END,
+                 is_archive = ?9, media_type = ?10, content_hash = ?11, hash_status = ?12,
+                 hash_updated_at = CASE WHEN ?12 = 'done' THEN strftime('%s','now') ELSE NULL END,
+                 st_dev = ?13, st_ino = ?14, missing = 0, missing_at = NULL,
+                 scanned_at = strftime('%s','now')
+             WHERE id = ?15",
+            params![
+                new_artist_id,
+                file_path,
+                file_name,
+                file_size,
+                file_mtime,
+                folder_name,
+                detected_raw,
+                date,
+                is_archive,
+                media_type,
+                content_hash,
+                hash_status,
+                st_dev,
+                st_ino,
+                item_id,
+            ],
+        )
+        .context("update moved item")?;
+    if require_single_update && updated != 1 {
+        bail!("target item row did not update exactly once");
+    }
+    conn.execute(
+        "INSERT INTO move_history
+             (item_id, artist_id, old_path, new_path, reason, status, applied_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'applied', strftime('%s','now'))",
+        params![item_id, history_artist_id, old_path, file_path, reason],
+    )
+    .context("insert move history")?;
+    if candidate_id > 0 {
+        conn.execute(
+            "UPDATE scan_candidates SET status = 'resolved', resolved_at = strftime('%s','now') WHERE id = ?1",
+            params![candidate_id],
+        )
+        .context("mark scan candidate resolved")?;
+        conn.execute(
+            "UPDATE move_candidates SET status = 'applied', resolved_at = strftime('%s','now')
+             WHERE scan_candidate_id = ?1 AND status = 'pending'",
+            params![candidate_id],
+        )
+        .context("mark pending move candidates applied")?;
+    }
+    Ok(())
+}
+
+type PendingGroupRow = (i64, i64, i64, String, String, i64, String);
+
+fn load_pending_group_rows(
+    conn: &Connection,
+    scan_candidate_id: i64,
+) -> Result<Vec<PendingGroupRow>> {
+    query_vec(
+        conn,
+        "SELECT mc.item_id, mc.artist_id, i.artist_id, mc.reason, mc.new_path,
+                i.missing, i.content_hash
+         FROM move_candidates mc
+         JOIN items i ON i.id = mc.item_id
+         WHERE mc.status = 'pending' AND mc.scan_candidate_id = ?1
+         ORDER BY mc.id",
+        params![scan_candidate_id],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        },
+    )
+}
+
 /// Return scan candidates that still need a user decision.
-///
-/// This is deliberately read-only; promotion continues through the existing
-/// transactional `create_new_item_response` handler and its write capability
-/// check in the route layer.
 pub fn scan_candidates_response(
     conn: &Connection,
     status: &str,
@@ -478,12 +572,7 @@ pub fn scan_candidates_response(
     offset: Option<i64>,
 ) -> Result<Value> {
     let (limit, offset) = crate::normalize_pagination(limit, offset);
-    let table_exists: i64 = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_candidates')",
-        [],
-        |row| row.get(0),
-    )?;
-    if table_exists == 0 {
+    if !table_exists(conn, "scan_candidates")? {
         return Ok(json!({
             "candidates": [],
             "total": 0,
@@ -498,7 +587,8 @@ pub fn scan_candidates_response(
         params![status],
         |row| row.get(0),
     )?;
-    let mut stmt = conn.prepare(
+    let candidates = query_vec(
+        conn,
         "SELECT sc.id, sc.scan_id, sc.artist_id, a.name, a.path,
                 sc.file_path, sc.file_name, sc.file_size, sc.file_mtime,
                 sc.folder_name, sc.date, sc.is_archive, sc.media_type,
@@ -508,9 +598,8 @@ pub fn scan_candidates_response(
          WHERE sc.status=?1
          ORDER BY sc.id ASC
          LIMIT ?2 OFFSET ?3",
-    )?;
-    let candidates = stmt
-        .query_map(params![status, limit, offset], |row| {
+        params![status, limit, offset],
+        |row| {
             Ok(json!({
                 "id": row.get::<_, i64>(0)?,
                 "scan_id": row.get::<_, String>(1)?,
@@ -530,8 +619,8 @@ pub fn scan_candidates_response(
                 "status": row.get::<_, String>(15)?,
                 "created_at": row.get::<_, f64>(16)?,
             }))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        },
+    )?;
     let next_offset_value = offset.saturating_add(candidates.len() as i64);
     let next_offset = (next_offset_value < total).then_some(next_offset_value);
     Ok(json!({
@@ -541,13 +630,6 @@ pub fn scan_candidates_response(
         "limit": limit,
         "next_offset": next_offset,
     }))
-}
-
-pub fn resolve_existing_scan_candidate_response(
-    conn: &Connection,
-    candidate_id: i64,
-) -> Result<Value> {
-    resolve_existing_scan_candidate_response_inner(conn, None, candidate_id)
 }
 
 pub fn resolve_existing_scan_candidate_response_with_roots(
@@ -579,157 +661,82 @@ fn resolve_existing_scan_candidate_loaded(
         supersede_candidate(conn, roots, candidate)?;
         return Ok(json!({"action": "no_match", "reason": "candidate_stale"}));
     };
-
-    conn.execute_batch("BEGIN IMMEDIATE")
-        .context("begin same-path scan-candidate resolution")?;
-    let result = (|| -> Result<Option<i64>> {
-        // Revalidate inside the write lock like the sibling paths: metadata
-        // collected outside the transaction may already be stale.
-        if !candidate_row_is_unchanged(conn, candidate)?
-            || !candidate_stat_is_current(roots, candidate)
-            || !proof.matches_live_stat()
-        {
-            bail!("candidate_stale");
-        }
-        let item_id = conn
-            .query_row(
+    with_verified_candidate_tx(
+        conn,
+        roots,
+        candidate,
+        &proof,
+        "same-path scan-candidate resolution",
+        true,
+        || {
+            let Some(item_id) = query_opt(
+                conn,
                 "SELECT id FROM items WHERE file_path = ?1 LIMIT 1",
                 params![candidate.file_path],
                 |row| row.get::<_, i64>(0),
             )
-            .optional()
-            .context("fetch same-path item")?;
-        let Some(item_id) = item_id else {
-            return Ok(None);
-        };
-
-        conn.execute(
-            "UPDATE items
-             SET missing=0, missing_at=NULL, file_size=?1, file_mtime=?2, media_type=?3,
-                 st_dev=?4, st_ino=?5, scanned_at=strftime('%s','now'),
-                 content_hash = CASE
-                   WHEN ?7 = 'done' AND ?8 <> '' THEN ?8
-                   WHEN file_size <> ?1 OR abs(file_mtime - ?2) >= ?9 THEN ''
-                   ELSE content_hash
-                 END,
-                 hash_status = CASE
-                   WHEN ?7 = 'done' AND ?8 <> '' THEN 'done'
-                   WHEN file_size <> ?1 OR abs(file_mtime - ?2) >= ?9 THEN 'pending'
-                   ELSE hash_status
-                 END,
-                 hash_updated_at = CASE
-                   WHEN ?7 = 'done' AND ?8 <> '' THEN strftime('%s','now')
-                   WHEN file_size <> ?1 OR abs(file_mtime - ?2) >= ?9 THEN NULL
-                   ELSE hash_updated_at
-                 END
-             WHERE id=?6",
-            params![
-                candidate.file_size,
-                candidate.file_mtime,
-                inferred_media_type(&candidate.file_name, &candidate.media_type),
-                candidate.st_dev,
-                candidate.st_ino,
-                item_id,
-                candidate.hash_status,
-                candidate.content_hash,
-                crate::scan::MTIME_REUSE_EPSILON,
-            ],
-        )
-        .context("update same-path item")?;
-        if conn.execute(
-            "UPDATE scan_candidates SET status='resolved', resolved_at=strftime('%s','now')
-             WHERE id=?1 AND status IN ('pending','candidate')",
-            params![candidate.id],
-        )? != 1
-        {
-            return Ok(None);
-        }
-        // The path is already in the library, so every pending move candidate
-        // hanging off this scan candidate can never execute again: the
-        // executor re-reads the scan candidate with status IN
-        // ('pending','candidate') and would return no_match forever. Close
-        // them in the same transaction instead of leaving dead rows in the
-        // 待判断 list (A2).
-        conn.execute(
-            "UPDATE move_candidates SET status='superseded', resolved_at=strftime('%s','now')
-             WHERE scan_candidate_id=?1 AND status='pending'",
-            params![candidate.id],
-        )
-        .context("close resolved same-path move candidates")?;
-        Ok(Some(item_id))
-    })();
-
-    match result {
-        Ok(Some(item_id)) => {
-            conn.execute_batch("COMMIT")?;
-            crate::artists::invalidate_artists_cache();
-            Ok(json!({"action": "existing", "item_id": item_id}))
-        }
-        Ok(None) => {
-            rollback(conn);
-            Ok(json!({"action": "no_match"}))
-        }
-        Err(error) if error.to_string() == "candidate_stale" => {
-            rollback(conn);
-            supersede_candidate(conn, roots, candidate)?;
-            Ok(json!({
-                "action": "no_match",
-                "reason": "candidate_stale",
-                "scan_candidate_id": candidate.id
-            }))
-        }
-        Err(error) => {
-            rollback(conn);
-            Err(error)
-        }
-    }
-}
-
-fn unique_missing_hash_item_id(
-    conn: &Connection,
-    candidate: &MoveTargetCandidate,
-) -> Result<Option<i64>> {
-    let ids = {
-        let mut stmt = conn
-            .prepare(
-                "
-                SELECT id
-                FROM items
-                WHERE artist_id = ?1
-                  AND missing = 1
-                  AND hash_status = 'done'
-                  AND content_hash = ?2
-                ORDER BY id
-                ",
+            .context("fetch same-path item")?
+            else {
+                return Ok(None);
+            };
+            conn.execute(
+                "UPDATE items
+                 SET missing=0, missing_at=NULL, file_size=?1, file_mtime=?2, media_type=?3,
+                     st_dev=?4, st_ino=?5, scanned_at=strftime('%s','now'),
+                     content_hash = CASE
+                       WHEN ?7 = 'done' AND ?8 <> '' THEN ?8
+                       WHEN file_size <> ?1 OR abs(file_mtime - ?2) >= ?9 THEN ''
+                       ELSE content_hash
+                     END,
+                     hash_status = CASE
+                       WHEN ?7 = 'done' AND ?8 <> '' THEN 'done'
+                       WHEN file_size <> ?1 OR abs(file_mtime - ?2) >= ?9 THEN 'pending'
+                       ELSE hash_status
+                     END,
+                     hash_updated_at = CASE
+                       WHEN ?7 = 'done' AND ?8 <> '' THEN strftime('%s','now')
+                       WHEN file_size <> ?1 OR abs(file_mtime - ?2) >= ?9 THEN NULL
+                       ELSE hash_updated_at
+                     END
+                 WHERE id=?6",
+                params![
+                    candidate.file_size,
+                    candidate.file_mtime,
+                    inferred_media_type(&candidate.file_name, &candidate.media_type),
+                    candidate.st_dev,
+                    candidate.st_ino,
+                    item_id,
+                    candidate.hash_status,
+                    candidate.content_hash,
+                    crate::scan::MTIME_REUSE_EPSILON,
+                ],
             )
-            .context("prepare missing hash item query")?;
-        let rows = stmt
-            .query_map(
-                params![candidate.artist_id, &candidate.content_hash],
-                |row| row.get::<_, i64>(0),
+            .context("update same-path item")?;
+            if conn.execute(
+                "UPDATE scan_candidates SET status='resolved', resolved_at=strftime('%s','now')
+                 WHERE id=?1 AND status IN ('pending','candidate')",
+                params![candidate.id],
+            )? != 1
+            {
+                return Ok(None);
+            }
+            conn.execute(
+                "UPDATE move_candidates SET status='superseded', resolved_at=strftime('%s','now')
+                 WHERE scan_candidate_id=?1 AND status='pending'",
+                params![candidate.id],
             )
-            .context("query missing hash item ids")?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .context("collect missing hash item ids")?
-    };
-    if ids.len() == 1 {
-        Ok(Some(ids[0]))
-    } else {
-        Ok(None)
-    }
+            .context("close resolved same-path move candidates")?;
+            Ok(Some(item_id))
+        },
+        |item_id| json!({"action": "existing", "item_id": item_id}),
+    )
 }
 
 fn active_duplicate_count(conn: &Connection, candidate: &MoveTargetCandidate) -> Result<i64> {
     conn.query_row(
-        "
-        SELECT COUNT(*)
-        FROM items
-        WHERE artist_id = ?1
-          AND file_path != ?2
-          AND hash_status = 'done'
-          AND content_hash = ?3
-          AND missing = 0
-        ",
+        "SELECT COUNT(*) FROM items
+         WHERE artist_id = ?1 AND file_path != ?2 AND hash_status = 'done'
+           AND content_hash = ?3 AND missing = 0",
         params![
             candidate.artist_id,
             &candidate.file_path,
@@ -742,13 +749,6 @@ fn active_duplicate_count(conn: &Connection, candidate: &MoveTargetCandidate) ->
 
 fn rollback(conn: &Connection) {
     let _ = conn.execute_batch("ROLLBACK");
-}
-
-pub fn apply_hash_unique_scan_candidate_response(
-    conn: &Connection,
-    candidate_id: i64,
-) -> Result<Value> {
-    apply_hash_unique_scan_candidate_response_inner(conn, None, candidate_id)
 }
 
 pub fn apply_hash_unique_scan_candidate_response_with_roots(
@@ -783,69 +783,43 @@ fn apply_hash_unique_scan_candidate_loaded(
         supersede_candidate(conn, roots, candidate)?;
         return Ok(json!({"action": "no_match"}));
     };
-    let Some(item_id) = unique_missing_hash_item_id(conn, candidate)? else {
-        return Ok(json!({"action": "no_match"}));
-    };
-    if active_duplicate_count(conn, candidate)? != 0 {
+    let hash_ids = missing_hash_ids(conn, candidate)?;
+    if hash_ids.len() != 1 || active_duplicate_count(conn, candidate)? != 0 {
         return Ok(json!({"action": "no_match"}));
     }
-
-    conn.execute_batch("BEGIN IMMEDIATE")
-        .context("begin hash-unique move")?;
-    let result = (|| -> Result<Option<String>> {
-        if !candidate_row_is_unchanged(conn, candidate)?
-            || !candidate_stat_is_current(roots, candidate)
-            || !proof.matches_live_stat()
-        {
-            bail!("candidate_stale");
-        }
-        let old_path = conn
-            .query_row(
+    let item_id = hash_ids[0];
+    with_verified_candidate_tx(
+        conn,
+        roots,
+        candidate,
+        &proof,
+        "hash-unique move",
+        false,
+        || {
+            let Some(old_path) = query_opt(
+                conn,
                 "SELECT file_path FROM items WHERE id = ?1 AND missing = 1",
                 params![item_id],
                 |row| row.get::<_, String>(0),
             )
-            .optional()
-            .context("refresh missing hash item")?;
-        let Some(old_path) = old_path else {
-            return Ok(None);
-        };
-        let occupied = conn
-            .query_row(
-                "SELECT id FROM items WHERE file_path = ?1 AND id != ?2 LIMIT 1",
-                params![&candidate.file_path, item_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .context("check hash-unique target occupancy")?;
-        if occupied.is_some() {
-            return Ok(None);
-        }
-
-        let detected_raw = candidate_detected_raw(candidate);
-        conn.execute(
-            "
-            UPDATE items
-            SET file_path = ?1,
-                file_name = ?2,
-                file_size = ?3,
-                file_mtime = ?4,
-                folder_name = ?5,
-                detected_date = ?6,
-                date = CASE WHEN manual_date IS NULL THEN ?7 ELSE date END,
-                is_archive = ?8,
-                media_type = ?9,
-                content_hash = ?10,
-                hash_status = ?11,
-                hash_updated_at = strftime('%s','now'),
-                st_dev = ?12,
-                st_ino = ?13,
-                missing = 0,
-                missing_at = NULL,
-                scanned_at = strftime('%s','now')
-            WHERE id = ?14
-            ",
-            params![
+            .context("refresh missing hash item")?
+            else {
+                return Ok(None);
+            };
+            if target_occupied_by_other(
+                conn,
+                &candidate.file_path,
+                item_id,
+                "check hash-unique target occupancy",
+            )? {
+                return Ok(None);
+            }
+            let detected_raw = candidate_detected_raw(candidate);
+            let media = inferred_media_type(&candidate.file_name, &candidate.media_type);
+            apply_moved_item_and_history(
+                conn,
+                item_id,
+                None,
                 &candidate.file_path,
                 &candidate.file_name,
                 candidate.file_size,
@@ -854,84 +828,21 @@ fn apply_hash_unique_scan_candidate_loaded(
                 &detected_raw,
                 &candidate.date,
                 candidate.is_archive,
-                inferred_media_type(&candidate.file_name, &candidate.media_type),
+                &media,
                 &candidate.content_hash,
                 &candidate.hash_status,
                 candidate.st_dev,
                 candidate.st_ino,
-                item_id,
-            ],
-        )
-        .context("update hash-unique moved item")?;
-        conn.execute(
-            "
-            INSERT INTO move_history
-                (item_id, artist_id, old_path, new_path, reason, status, applied_at)
-            VALUES (?1, ?2, ?3, ?4, 'hash_unique', 'applied', strftime('%s','now'))
-            ",
-            params![
-                item_id,
                 candidate.artist_id,
                 &old_path,
-                &candidate.file_path
-            ],
-        )
-        .context("insert hash-unique move history")?;
-        conn.execute(
-            "
-            UPDATE scan_candidates
-            SET status = 'resolved', resolved_at = strftime('%s','now')
-            WHERE id = ?1
-            ",
-            params![candidate.id],
-        )
-        .context("mark hash-unique scan candidate resolved")?;
-        conn.execute(
-            "
-            UPDATE move_candidates
-            SET status = 'applied', resolved_at = strftime('%s','now')
-            WHERE scan_candidate_id = ?1 AND status = 'pending'
-            ",
-            params![candidate.id],
-        )
-        .context("mark pending move candidates applied")?;
-        Ok(Some(old_path))
-    })();
-
-    match result {
-        Ok(Some(_)) => {
-            conn.execute_batch("COMMIT")
-                .context("commit hash-unique move")?;
-            crate::artists::invalidate_artists_cache();
-            Ok(json!({"action": "moved", "item_id": item_id, "reason": "hash_unique"}))
-        }
-        Ok(None) => {
-            rollback(conn);
-            Ok(json!({"action": "no_match"}))
-        }
-        Err(error) if error.to_string() == "candidate_stale" => {
-            rollback(conn);
-            supersede_candidate(conn, roots, candidate)?;
-            Ok(json!({"action": "no_match"}))
-        }
-        Err(error) => {
-            rollback(conn);
-            Err(error)
-        }
-    }
-}
-
-/// Create a brand-new `items` row from a still-pending scan candidate when the
-/// resolver finds no match to an existing item. Mirrors the Python
-/// `_create_new_item` write path: revalidate the candidate is still pending and
-/// that no item already occupies the candidate path, then insert the new item
-/// row, mark the scan candidate `new`, and mark any pending `move_candidates`
-/// for the same candidate `new`. Returns `{"action":"new","item_id":...}` on
-/// success or `{"action":"no_match"}` when a precondition is no longer satisfied
-/// (or a unique-constraint error occurs) so Python can fall back to the more
-/// complex `_mark_existing_item_for_candidate` path.
-pub fn create_new_item_response(conn: &Connection, candidate_id: i64) -> Result<Value> {
-    create_new_item_response_inner(conn, None, candidate_id, &[])
+                "hash_unique",
+                candidate.id,
+                false,
+            )?;
+            Ok(Some(()))
+        },
+        |()| json!({"action": "moved", "item_id": item_id, "reason": "hash_unique"}),
+    )
 }
 
 pub fn create_new_item_response_with_roots(
@@ -942,9 +853,6 @@ pub fn create_new_item_response_with_roots(
     create_new_item_response_inner(conn, Some(roots), candidate_id, &[])
 }
 
-/// Create the new file's own item row and copy the given source items' tags
-/// onto it inside the same transaction, so a tag inheritance can never land
-/// half-applied next to a committed record.
 pub fn create_new_item_response_with_tags(
     conn: &Connection,
     roots: &MediaRoots,
@@ -978,120 +886,77 @@ fn create_new_item_loaded(
         return Ok(json!({"action": "no_match"}));
     };
 
-    // Do media I/O before BEGIN IMMEDIATE; a probe must not hold the SQLite
-    // write lock while reading a JPEG header or invoking ffprobe.
     let media_type = inferred_media_type(&candidate.file_name, &candidate.media_type);
     let (width, height) = candidate_dimensions(roots, candidate, &media_type);
 
-    conn.execute_batch("BEGIN IMMEDIATE")
-        .context("begin scan-candidate create-new-item")?;
-    let result = (|| -> Result<Option<i64>> {
-        if !candidate_row_is_unchanged(conn, candidate)?
-            || !candidate_stat_is_current(roots, candidate)
-            || !proof.matches_live_stat()
-        {
-            bail!("candidate_stale");
-        }
-        let occupied = conn
-            .query_row(
-                "SELECT id FROM items WHERE file_path = ?1 LIMIT 1",
-                params![&candidate.file_path],
-                |row| row.get::<_, i64>(0),
+    with_verified_candidate_tx(
+        conn,
+        roots,
+        candidate,
+        &proof,
+        "scan-candidate create-new-item",
+        false,
+        || {
+            if target_occupied(conn, &candidate.file_path)? {
+                return Ok(None);
+            }
+            let detected_raw = candidate_detected_raw(candidate);
+            let inserted = conn.execute(
+                "INSERT INTO items
+                    (artist_id, file_path, file_name, file_size, file_mtime,
+                     folder_name, date, detected_date, auto_role, tags, is_archive, media_type,
+                     content_hash, hash_status, hash_updated_at, st_dev, st_ino,
+                     missing, missing_at, scanned_at, width, height)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', '[]', ?9, ?10, ?11, ?12,
+                         CASE WHEN ?12 = 'done' THEN strftime('%s','now') ELSE NULL END,
+                         ?13, ?14, 0, NULL, strftime('%s','now'), ?15, ?16)",
+                params![
+                    candidate.artist_id,
+                    &candidate.file_path,
+                    &candidate.file_name,
+                    candidate.file_size,
+                    candidate.file_mtime,
+                    &candidate.folder_name,
+                    &candidate.date,
+                    &detected_raw,
+                    candidate.is_archive,
+                    &media_type,
+                    &candidate.content_hash,
+                    &candidate.hash_status,
+                    candidate.st_dev,
+                    candidate.st_ino,
+                    width,
+                    height,
+                ],
+            );
+            let inserted = match inserted {
+                Ok(count) => count,
+                Err(error) if error.to_string().contains("UNIQUE") => return Ok(None),
+                Err(error) => return Err(error).context("insert new scan-candidate item"),
+            };
+            if inserted == 0 {
+                return Ok(None);
+            }
+            let item_id = conn.last_insert_rowid();
+            if !inherit_tag_item_ids.is_empty() {
+                move_item_tags_to_item(conn, inherit_tag_item_ids, item_id, candidate.artist_id)
+                    .context("inherit source tags into new scan-candidate item")?;
+            }
+            conn.execute(
+                "UPDATE scan_candidates SET status = 'new', resolved_at = strftime('%s','now') WHERE id = ?1",
+                params![candidate.id],
             )
-            .optional()
-            .context("check scan-candidate new-item path occupancy")?;
-        if occupied.is_some() {
-            return Ok(None);
-        }
-
-        let detected_raw = candidate_detected_raw(candidate);
-        let inserted = conn.execute(
-            "
-            INSERT INTO items
-                (artist_id, file_path, file_name, file_size, file_mtime,
-                 folder_name, date, detected_date, auto_role, tags, is_archive, media_type,
-                 content_hash, hash_status, hash_updated_at, st_dev, st_ino,
-                 missing, missing_at, scanned_at, width, height)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', '[]', ?9, ?10, ?11, ?12,
-                    CASE WHEN ?12 = 'done' THEN strftime('%s','now') ELSE NULL END,
-                    ?13, ?14, 0, NULL, strftime('%s','now'), ?15, ?16)
-            ",
-            params![
-                candidate.artist_id,
-                &candidate.file_path,
-                &candidate.file_name,
-                candidate.file_size,
-                candidate.file_mtime,
-                &candidate.folder_name,
-                &candidate.date,
-                &detected_raw,
-                candidate.is_archive,
-                &media_type,
-                &candidate.content_hash,
-                &candidate.hash_status,
-                candidate.st_dev,
-                candidate.st_ino,
-                width,
-                height,
-            ],
-        );
-        let inserted = match inserted {
-            Ok(count) => count,
-            Err(error) if error.to_string().contains("UNIQUE") => return Ok(None),
-            Err(error) => return Err(error).context("insert new scan-candidate item"),
-        };
-        if inserted == 0 {
-            return Ok(None);
-        }
-        let item_id = conn.last_insert_rowid();
-
-        if !inherit_tag_item_ids.is_empty() {
-            move_item_tags_to_item(conn, inherit_tag_item_ids, item_id, candidate.artist_id)
-                .context("inherit source tags into new scan-candidate item")?;
-        }
-
-        conn.execute(
-            "
-            UPDATE scan_candidates
-            SET status = 'new', resolved_at = strftime('%s','now')
-            WHERE id = ?1
-            ",
-            params![candidate.id],
-        )
-        .context("mark new scan candidate")?;
-        conn.execute(
-            "
-            UPDATE move_candidates
-            SET status = 'new', resolved_at = strftime('%s','now')
-            WHERE scan_candidate_id = ?1 AND status = 'pending'
-            ",
-            params![candidate.id],
-        )
-        .context("mark pending move candidates new")?;
-        Ok(Some(item_id))
-    })();
-
-    match result {
-        Ok(Some(item_id)) => {
-            conn.execute_batch("COMMIT")
-                .context("commit scan-candidate create-new-item")?;
-            crate::artists::invalidate_artists_cache();
-            Ok(json!({"action": "new", "item_id": item_id}))
-        }
-        Ok(None) => {
-            rollback(conn);
-            Ok(json!({"action": "no_match"}))
-        }
-        Err(error) if error.to_string() == "candidate_stale" => {
-            rollback(conn);
-            supersede_candidate(conn, roots, candidate)?;
-            Ok(json!({"action": "no_match"}))
-        }
-        Err(error) => {
-            rollback(conn);
-            Err(error)
-        }
-    }
+            .context("mark new scan candidate")?;
+            conn.execute(
+                "UPDATE move_candidates SET status = 'new', resolved_at = strftime('%s','now')
+                 WHERE scan_candidate_id = ?1 AND status = 'pending'",
+                params![candidate.id],
+            )
+            .context("mark pending move candidates new")?;
+            Ok(Some(item_id))
+        },
+        |item_id| json!({"action": "new", "item_id": item_id}),
+    )
 }
 
 fn move_target_candidate(
@@ -1207,85 +1072,49 @@ fn missing_category_ids(conn: &Connection, candidate: &MoveTargetCandidate) -> R
 }
 
 fn missing_hash_ids(conn: &Connection, candidate: &MoveTargetCandidate) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare(
+    query_vec(
+        conn,
         "SELECT id FROM items
          WHERE artist_id=?1 AND missing=1 AND hash_status='done' AND content_hash=?2
          ORDER BY id",
-    )?;
-    let rows = stmt
-        .query_map(
-            params![candidate.artist_id, &candidate.content_hash],
-            |row| row.get(0),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+        params![candidate.artist_id, &candidate.content_hash],
+        |row| row.get(0),
+    )
 }
 
 fn cross_artist_hash_ids(conn: &Connection, candidate: &MoveTargetCandidate) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare(
+    query_vec(
+        conn,
         "SELECT id FROM items
          WHERE artist_id != ?1 AND missing=1 AND hash_status='done' AND content_hash=?2
          ORDER BY id",
-    )?;
-    let rows = stmt
-        .query_map(
-            params![candidate.artist_id, &candidate.content_hash],
-            |row| row.get(0),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+        params![candidate.artist_id, &candidate.content_hash],
+        |row| row.get(0),
+    )
 }
 
 fn has_missing_same_size(conn: &Connection, candidate: &MoveTargetCandidate) -> Result<bool> {
-    Ok(conn
-        .query_row(
-            "SELECT 1 FROM items WHERE artist_id=?1 AND missing=1 AND file_size=?2 LIMIT 1",
-            params![candidate.artist_id, candidate.file_size],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?
-        .is_some()
-        || conn
-            .query_row(
-                "SELECT 1 FROM items WHERE artist_id != ?1 AND missing=1 AND file_size=?2 LIMIT 1",
-                params![candidate.artist_id, candidate.file_size],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .is_some())
+    Ok(query_opt(
+        conn,
+        "SELECT 1 FROM items WHERE missing=1 AND file_size=?1 LIMIT 1",
+        params![candidate.file_size],
+        |row| row.get::<_, i64>(0),
+    )?
+    .is_some())
 }
 
 fn has_unhashed_missing_same_size(
     conn: &Connection,
     candidate: &MoveTargetCandidate,
 ) -> Result<bool> {
-    Ok(conn
-        .query_row(
-            "SELECT 1 FROM items
-             WHERE artist_id=?1 AND missing=1 AND hash_status != 'done' AND file_size=?2 LIMIT 1",
-            params![candidate.artist_id, candidate.file_size],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?
-        .is_some())
-}
-
-fn active_duplicate_count_for_candidate(
-    conn: &Connection,
-    candidate: &MoveTargetCandidate,
-) -> Result<i64> {
-    conn.query_row(
-        "SELECT COUNT(*) FROM items
-         WHERE artist_id=?1 AND file_path != ?2 AND hash_status='done'
-           AND content_hash=?3 AND missing=0",
-        params![
-            candidate.artist_id,
-            &candidate.file_path,
-            &candidate.content_hash
-        ],
-        |row| row.get(0),
-    )
-    .context("count active same-hash duplicates")
+    Ok(query_opt(
+        conn,
+        "SELECT 1 FROM items
+         WHERE artist_id=?1 AND missing=1 AND hash_status != 'done' AND file_size=?2 LIMIT 1",
+        params![candidate.artist_id, candidate.file_size],
+        |row| row.get::<_, i64>(0),
+    )?
+    .is_some())
 }
 
 fn create_scan_move_candidate(
@@ -1375,17 +1204,6 @@ fn waiting_for_hash(conn: &Connection, candidate_id: i64, reason: &str) -> Resul
     Ok(json!({"action": "waiting_hash", "reason": reason}))
 }
 
-/// Resolve a scanned file using the same safety order as the reference matcher.
-/// Only unambiguous same-artist repairs and genuinely new paths are automatic.
-pub fn resolve_scan_candidate_response(conn: &Connection, candidate_id: i64) -> Result<Value> {
-    let roots = MediaRoots {
-        roots: Vec::new(),
-        labels: Vec::new(),
-        real_paths: Vec::new(),
-    };
-    resolve_scan_candidate_response_with_roots(conn, &roots, candidate_id)
-}
-
 pub fn resolve_scan_candidate_response_with_roots(
     conn: &Connection,
     roots: &MediaRoots,
@@ -1470,7 +1288,7 @@ pub(crate) fn resolve_scan_candidate_response_with_proof(
     }
 
     let hash_ids = missing_hash_ids(conn, &candidate)?;
-    let active_duplicates = active_duplicate_count_for_candidate(conn, &candidate)?;
+    let active_duplicates = active_duplicate_count(conn, &candidate)?;
     if hash_ids.len() == 1 && active_duplicates == 0 {
         if target_occupied(conn, &candidate.file_path)? {
             create_scan_move_candidate(conn, &candidate, Some(hash_ids[0]), "target_occupied")?;
@@ -1505,23 +1323,6 @@ pub(crate) fn resolve_scan_candidate_response_with_proof(
         return waiting_for_hash(conn, candidate.id, "missing_hash_not_ready");
     }
     create_new_item_loaded(conn, Some(roots), &candidate, &[], Some(&proof))
-}
-
-/// Apply an inode or category-rename move that Python already resolved to a
-/// single missing item. Mirrors the Python `_apply_move` write path: revalidate
-/// the item is still missing, ensure the target path is not occupied by another
-/// item, overwrite the item row with the candidate metadata, insert a
-/// `move_history` row with the supplied reason, mark the scan candidate
-/// resolved, and mark any pending `move_candidates` for the same candidate
-/// applied. Returns `{"action":"moved",...}` on success or `{"action":"no_match"}`
-/// when a precondition is no longer satisfied so Python can fall back.
-pub fn apply_scan_candidate_move_response(
-    conn: &Connection,
-    candidate_id: i64,
-    item_id: i64,
-    reason: &str,
-) -> Result<Value> {
-    apply_scan_candidate_move_response_inner(conn, None, candidate_id, item_id, reason)
 }
 
 pub fn apply_scan_candidate_move_response_with_roots(
@@ -1566,90 +1367,68 @@ fn apply_scan_candidate_move_loaded(
         return Ok(json!({"action": "no_match"}));
     };
 
-    conn.execute_batch("BEGIN IMMEDIATE")
-        .context("begin scan-candidate move")?;
-    let result = (|| -> Result<Option<String>> {
-        if !candidate_row_is_unchanged(conn, candidate)?
-            || !candidate_stat_is_current(roots, candidate)
-            || !proof.matches_live_stat()
-        {
-            bail!("candidate_stale");
-        }
-        let item = conn
-            .query_row(
+    with_verified_candidate_tx(
+        conn,
+        roots,
+        candidate,
+        &proof,
+        "scan-candidate move",
+        false,
+        || {
+            let Some(item) = query_opt(
+                conn,
                 "SELECT artist_id, file_path, file_name, file_size, st_dev, st_ino, missing, content_hash
                  FROM items WHERE id=?1 AND missing=1",
                 params![item_id],
-                |row| Ok(ItemMissing {
-                    artist_id: row.get(0)?,
-                    file_path: row.get(1)?,
-                    file_name: row.get(2)?,
-                    file_size: row.get(3)?,
-                    st_dev: row.get(4)?,
-                    st_ino: row.get(5)?,
-                    missing: row.get(6)?,
-                    content_hash: row.get(7)?,
-                }),
+                |row| {
+                    Ok(ItemMissing {
+                        artist_id: row.get(0)?,
+                        file_path: row.get(1)?,
+                        file_name: row.get(2)?,
+                        file_size: row.get(3)?,
+                        st_dev: row.get(4)?,
+                        st_ino: row.get(5)?,
+                        missing: row.get(6)?,
+                        content_hash: row.get(7)?,
+                    })
+                },
             )
-            .optional()
-            .context("refresh missing scan-candidate item")?;
-        let Some(item) = item else {
-            return Ok(None);
-        };
-        if item.artist_id != candidate.artist_id
-            || match reason {
-                "inode" => {
-                    (item.st_dev, item.st_ino) != (candidate.st_dev, candidate.st_ino)
-                        || candidate.st_dev.is_none()
-                        || candidate.st_ino.is_none()
+            .context("refresh missing scan-candidate item")?
+            else {
+                return Ok(None);
+            };
+            if item.artist_id != candidate.artist_id
+                || match reason {
+                    "inode" => {
+                        (item.st_dev, item.st_ino) != (candidate.st_dev, candidate.st_ino)
+                            || candidate.st_dev.is_none()
+                            || candidate.st_ino.is_none()
+                    }
+                    "category_rename" => {
+                        item.file_name != candidate.file_name
+                            || item.file_size != candidate.file_size
+                            || category_normalized_path(&item.file_path)
+                                != category_normalized_path(&candidate.file_path)
+                    }
+                    _ => true,
                 }
-                "category_rename" => {
-                    item.file_name != candidate.file_name
-                        || item.file_size != candidate.file_size
-                        || category_normalized_path(&item.file_path)
-                            != category_normalized_path(&candidate.file_path)
-                }
-                _ => true,
+            {
+                return Ok(None);
             }
-        {
-            return Ok(None);
-        }
-        let occupied = conn
-            .query_row(
-                "SELECT id FROM items WHERE file_path = ?1 AND id != ?2 LIMIT 1",
-                params![&candidate.file_path, item_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .context("check scan-candidate move target occupancy")?;
-        if occupied.is_some() {
-            return Ok(None);
-        }
-
-        let detected_raw = candidate_detected_raw(candidate);
-        conn.execute(
-            "
-            UPDATE items
-            SET file_path = ?1,
-                file_name = ?2,
-                file_size = ?3,
-                file_mtime = ?4,
-                folder_name = ?5,
-                detected_date = ?6,
-                date = CASE WHEN manual_date IS NULL THEN ?7 ELSE date END,
-                is_archive = ?8,
-                media_type = ?9,
-                content_hash = ?10,
-                hash_status = ?11,
-                hash_updated_at = CASE WHEN ?11 = 'done' THEN strftime('%s','now') ELSE NULL END,
-                st_dev = ?12,
-                st_ino = ?13,
-                missing = 0,
-                missing_at = NULL,
-                scanned_at = strftime('%s','now')
-            WHERE id = ?14
-            ",
-            params![
+            if target_occupied_by_other(
+                conn,
+                &candidate.file_path,
+                item_id,
+                "check scan-candidate move target occupancy",
+            )? {
+                return Ok(None);
+            }
+            let detected_raw = candidate_detected_raw(candidate);
+            let media = inferred_media_type(&candidate.file_name, &candidate.media_type);
+            apply_moved_item_and_history(
+                conn,
+                item_id,
+                None,
                 &candidate.file_path,
                 &candidate.file_name,
                 candidate.file_size,
@@ -1658,72 +1437,21 @@ fn apply_scan_candidate_move_loaded(
                 &detected_raw,
                 &candidate.date,
                 candidate.is_archive,
-                inferred_media_type(&candidate.file_name, &candidate.media_type),
+                &media,
                 &candidate.content_hash,
                 &candidate.hash_status,
                 candidate.st_dev,
                 candidate.st_ino,
-                item_id,
-            ],
-        )
-        .context("update moved scan-candidate item")?;
-        conn.execute(
-            "
-            INSERT INTO move_history
-                (item_id, artist_id, old_path, new_path, reason, status, applied_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, 'applied', strftime('%s','now'))
-            ",
-            params![
-                item_id,
                 candidate.artist_id,
                 &item.file_path,
-                &candidate.file_path,
                 reason,
-            ],
-        )
-        .context("insert scan-candidate move history")?;
-        conn.execute(
-            "
-            UPDATE scan_candidates
-            SET status = 'resolved', resolved_at = strftime('%s','now')
-            WHERE id = ?1
-            ",
-            params![candidate.id],
-        )
-        .context("mark scan-candidate move resolved")?;
-        conn.execute(
-            "
-            UPDATE move_candidates
-            SET status = 'applied', resolved_at = strftime('%s','now')
-            WHERE scan_candidate_id = ?1 AND status = 'pending'
-            ",
-            params![candidate.id],
-        )
-        .context("mark pending move candidates applied")?;
-        Ok(Some(item.file_path))
-    })();
-
-    match result {
-        Ok(Some(_)) => {
-            conn.execute_batch("COMMIT")
-                .context("commit scan-candidate move")?;
-            crate::artists::invalidate_artists_cache();
-            Ok(json!({"action": "moved", "item_id": item_id, "reason": reason}))
-        }
-        Ok(None) => {
-            rollback(conn);
-            Ok(json!({"action": "no_match"}))
-        }
-        Err(error) if error.to_string() == "candidate_stale" => {
-            rollback(conn);
-            supersede_candidate(conn, roots, candidate)?;
-            Ok(json!({"action": "no_match"}))
-        }
-        Err(error) => {
-            rollback(conn);
-            Err(error)
-        }
-    }
+                candidate.id,
+                false,
+            )?;
+            Ok(Some(()))
+        },
+        |()| json!({"action": "moved", "item_id": item_id, "reason": reason}),
+    )
 }
 
 struct MoveCandidateRow {
@@ -1739,25 +1467,6 @@ fn path_file_name(path: &str) -> &str {
     path.rsplit(['/', '\\'])
         .find(|part| !part.is_empty())
         .unwrap_or(path)
-}
-
-/// Apply a manually-confirmed `move_candidate` (the "confirm move" button) via
-/// the Rust sidecar. Mirrors the Python `confirm_move_candidate` -> `_apply_move`
-/// write path for the same-artist, non-duplicate case: revalidate the
-/// move_candidate is still pending, the target item is still missing and belongs
-/// to the same artist, and the new path is unoccupied; then overwrite the item
-/// row (using the linked `scan_candidate` metadata when present, otherwise the
-/// synthetic empty-metadata defaults), record `move_history`, resolve the linked
-/// scan candidate, and mark this and any sibling pending `move_candidates`
-/// applied. Cross-artist moves are declined (`no_match`) so Python can run the
-/// tag-migration path. Returns `{"action":"moved",...}` on success or
-/// `{"action":"no_match"}` for Python fallback.
-///
-/// Successful apply outcome: (item_id, reason, old_path, new_path, tag_count).
-type AppliedMoveOutcome = (i64, String, String, String, i64);
-
-pub fn apply_move_candidate_response(conn: &Connection, move_candidate_id: i64) -> Result<Value> {
-    apply_move_candidate_response_inner(conn, move_candidate_id, None)
 }
 
 pub fn apply_move_candidate_response_with_roots(
@@ -1785,73 +1494,56 @@ pub(crate) fn apply_move_candidate_group_item_response_with_roots(
     )
 }
 
-fn apply_move_candidate_response_inner(
-    conn: &Connection,
-    move_candidate_id: i64,
-    group_artists: Option<(i64, i64)>,
-) -> Result<Value> {
-    apply_move_candidate_response_inner_with_roots(conn, None, move_candidate_id, group_artists)
-}
-
 fn apply_move_candidate_response_inner_with_roots(
     conn: &Connection,
     roots: Option<&MediaRoots>,
     move_candidate_id: i64,
     group_artists: Option<(i64, i64)>,
 ) -> Result<Value> {
-    let move_row = conn
-        .query_row(
-            "
-            SELECT id, item_id, scan_candidate_id, new_path, artist_id, reason
-            FROM move_candidates
-            WHERE id = ?1 AND status = 'pending'
-            ",
-            params![move_candidate_id],
-            |row| {
-                Ok(MoveCandidateRow {
-                    id: row.get(0)?,
-                    item_id: row.get(1)?,
-                    scan_candidate_id: row.get(2)?,
-                    new_path: row.get(3)?,
-                    artist_id: row.get(4)?,
-                    reason: row.get(5)?,
-                })
-            },
-        )
-        .optional()
-        .context("fetch move candidate")?;
-    let Some(move_row) = move_row else {
+    let Some(move_row) = query_opt(
+        conn,
+        "SELECT id, item_id, scan_candidate_id, new_path, artist_id, reason
+         FROM move_candidates WHERE id = ?1 AND status = 'pending'",
+        params![move_candidate_id],
+        |row| {
+            Ok(MoveCandidateRow {
+                id: row.get(0)?,
+                item_id: row.get(1)?,
+                scan_candidate_id: row.get(2)?,
+                new_path: row.get(3)?,
+                artist_id: row.get(4)?,
+                reason: row.get(5)?,
+            })
+        },
+    )
+    .context("fetch move candidate")?
+    else {
         return Ok(json!({"action": "no_match"}));
     };
-    let (candidate, proof) = if let Some(candidate_id) =
-        move_row.scan_candidate_id.filter(|id| *id > 0)
-    {
-        let Some(candidate) = move_target_candidate(conn, candidate_id)? else {
-            return Ok(json!({"action": "no_match"}));
-        };
-        if candidate.artist_id != move_row.artist_id || candidate.file_path != move_row.new_path {
-            return Ok(json!({"action": "no_match"}));
-        }
-        let Some(proof) = candidate_file_is_current_proof(roots, &candidate, None)? else {
-            supersede_candidate(conn, roots, &candidate)?;
-            return Ok(json!({"action": "no_match", "reason": "candidate_stale"}));
-        };
-        (candidate, proof)
-    } else {
+    let Some(candidate_id) = move_row.scan_candidate_id.filter(|id| *id > 0) else {
         return Ok(json!({"action": "no_match"}));
+    };
+    let Some(candidate) = move_target_candidate(conn, candidate_id)? else {
+        return Ok(json!({"action": "no_match"}));
+    };
+    if candidate.artist_id != move_row.artist_id || candidate.file_path != move_row.new_path {
+        return Ok(json!({"action": "no_match"}));
+    }
+    let Some(proof) = candidate_file_is_current_proof(roots, &candidate, None)? else {
+        supersede_candidate(conn, roots, &candidate)?;
+        return Ok(json!({"action": "no_match", "reason": "candidate_stale"}));
     };
 
-    conn.execute_batch("BEGIN IMMEDIATE")
-        .context("begin move-candidate apply")?;
-    let result = (|| -> Result<Option<AppliedMoveOutcome>> {
-        if !candidate_row_is_unchanged(conn, &candidate)?
-            || !candidate_stat_is_current(roots, &candidate)
-            || !proof.matches_live_stat()
-        {
-            bail!("candidate_stale");
-        }
-        let item = conn
-            .query_row(
+    with_verified_candidate_tx(
+        conn,
+        roots,
+        &candidate,
+        &proof,
+        "move-candidate apply",
+        true,
+        || {
+            let Some(item) = query_opt(
+                conn,
                 "SELECT artist_id, file_path, file_name, file_size, st_dev, st_ino, missing, content_hash
                  FROM items WHERE id=?1",
                 params![move_row.item_id],
@@ -1868,31 +1560,35 @@ fn apply_move_candidate_response_inner_with_roots(
                     })
                 },
             )
-            .optional()
-            .context("refresh move-candidate item")?;
-        let Some(item) = item else {
-            return Ok(None);
-        };
-        if item.missing != 1 {
-            return Ok(None);
-        }
-        let mut group_tag_item_ids = Vec::new();
-        match group_artists {
-            Some((old_artist_id, new_artist_id)) => {
-                if item.artist_id != old_artist_id
-                    || move_row.artist_id != new_artist_id
-                    || move_row.reason != "manual_needed"
-                {
-                    return Ok(None);
-                }
-                let Some(scan_candidate_id) = move_row.scan_candidate_id.filter(|id| *id > 0)
-                else {
-                    return Ok(None);
-                };
-                let candidate = conn
-                    .query_row(
+            .context("refresh move-candidate item")?
+            else {
+                return Ok(None);
+            };
+            if item.missing != 1 {
+                return Ok(None);
+            }
+            let mut group_tag_item_ids = Vec::new();
+            match group_artists {
+                Some((old_artist_id, new_artist_id)) => {
+                    if item.artist_id != old_artist_id
+                        || move_row.artist_id != new_artist_id
+                        || move_row.reason != "manual_needed"
+                    {
+                        return Ok(None);
+                    }
+                    let Some(scan_candidate_id) = move_row.scan_candidate_id.filter(|id| *id > 0)
+                    else {
+                        return Ok(None);
+                    };
+                    let Some((
+                        candidate_artist_id,
+                        candidate_path,
+                        candidate_status,
+                        candidate_hash,
+                    )) = query_opt(
+                        conn,
                         "SELECT artist_id, file_path, status, content_hash
-                         FROM scan_candidates WHERE id=?1",
+                             FROM scan_candidates WHERE id=?1",
                         params![scan_candidate_id],
                         |row| {
                             Ok((
@@ -1903,32 +1599,125 @@ fn apply_move_candidate_response_inner_with_roots(
                             ))
                         },
                     )
-                    .optional()
-                    .context("fetch group scan candidate")?;
-                let Some((candidate_artist_id, candidate_path, candidate_status, candidate_hash)) =
-                    candidate
-                else {
-                    return Ok(None);
-                };
-                if candidate_artist_id != new_artist_id
-                    || !matches!(candidate_status.as_str(), "pending" | "candidate")
-                    || candidate_path != move_row.new_path
-                    || candidate_hash.is_empty()
-                    || item.content_hash.is_empty()
-                    || candidate_hash != item.content_hash
-                {
+                    .context("fetch group scan candidate")?
+                    else {
+                        return Ok(None);
+                    };
+                    if candidate_artist_id != new_artist_id
+                        || !matches!(candidate_status.as_str(), "pending" | "candidate")
+                        || candidate_path != move_row.new_path
+                        || candidate_hash.is_empty()
+                        || item.content_hash.is_empty()
+                        || candidate_hash != item.content_hash
+                    {
+                        return Ok(None);
+                    }
+                    let group_rows = load_pending_group_rows(conn, scan_candidate_id)?;
+                    let group_total: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM move_candidates
+                         WHERE status='pending' AND scan_candidate_id=?1",
+                        params![scan_candidate_id],
+                        |row| row.get(0),
+                    )?;
+                    let target_total: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM move_candidates
+                         WHERE status='pending' AND (new_path=?1 OR scan_candidate_id=?2)",
+                        params![&move_row.new_path, scan_candidate_id],
+                        |row| row.get(0),
+                    )?;
+                    if group_rows.is_empty()
+                        || group_rows.len() as i64 != group_total
+                        || target_total != group_total
+                        || group_rows.iter().any(
+                            |(
+                                item_id,
+                                row_candidate_artist,
+                                row_item_artist,
+                                row_reason,
+                                row_path,
+                                missing,
+                                hash,
+                            )| {
+                                *item_id <= 0
+                                    || *row_candidate_artist != new_artist_id
+                                    || *row_item_artist != old_artist_id
+                                    || row_reason != "manual_needed"
+                                    || row_path != &move_row.new_path
+                                    || *missing != 1
+                                    || hash.is_empty()
+                                    || hash != &candidate_hash
+                            },
+                        )
+                    {
+                        return Ok(None);
+                    }
+                    let mut distinct_sources: Vec<i64> =
+                        group_rows.iter().map(|row| row.0).collect();
+                    distinct_sources.sort_unstable();
+                    distinct_sources.dedup();
+                    if distinct_sources.len() != 1 || distinct_sources[0] != move_row.item_id {
+                        return Ok(None);
+                    }
+                    let other_targets: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM move_candidates
+                             WHERE status='pending' AND item_id=?1
+                               AND COALESCE(scan_candidate_id,0) <> COALESCE(?2,0)",
+                            params![move_row.item_id, scan_candidate_id],
+                            |row| row.get(0),
+                        )
+                        .context("count competing targets for move source")?;
+                    let active_copies: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM items
+                             WHERE missing=0 AND id<>?1 AND content_hash<>'' AND content_hash=?2",
+                            params![move_row.item_id, &item.content_hash],
+                            |row| row.get(0),
+                        )
+                        .context("count active copies of move source")?;
+                    if other_targets > 0 || active_copies > 0 {
+                        return Ok(None);
+                    }
+                    group_tag_item_ids = vec![move_row.item_id];
+                }
+                None if item.artist_id != move_row.artist_id => {
                     return Ok(None);
                 }
-                let group_rows: Vec<(i64, i64, i64, String, String, i64, String)> = conn
-                    .prepare(
-                        "SELECT mc.item_id, mc.artist_id, i.artist_id, mc.reason, mc.new_path,
-                                i.missing, i.content_hash
-                         FROM move_candidates mc
-                         JOIN items i ON i.id=mc.item_id
-                         WHERE mc.status='pending' AND mc.scan_candidate_id=?1
-                         ORDER BY mc.id",
-                    )?
-                    .query_map(params![scan_candidate_id], |row| {
+                None => {}
+            }
+            if target_occupied_by_other(
+                conn,
+                &move_row.new_path,
+                move_row.item_id,
+                "check move-candidate target occupancy",
+            )? {
+                return Ok(None);
+            }
+            if let Some((_, target_artist_id)) = group_artists {
+                move_item_tags_to_item(
+                    conn,
+                    &group_tag_item_ids,
+                    move_row.item_id,
+                    target_artist_id,
+                )?;
+            }
+
+            let (
+                file_size,
+                file_mtime,
+                folder_name,
+                date,
+                is_archive,
+                media_type,
+                content_hash,
+                _sc_hash_status,
+            ): (i64, f64, String, String, i64, String, String, String) = conn
+                .query_row(
+                    "SELECT file_size, file_mtime, folder_name, date, is_archive,
+                            media_type, content_hash, hash_status
+                     FROM scan_candidates WHERE id = ?1",
+                    params![candidate.id],
+                    |row| {
                         Ok((
                             row.get(0)?,
                             row.get(1)?,
@@ -1937,281 +1726,51 @@ fn apply_move_candidate_response_inner_with_roots(
                             row.get(4)?,
                             row.get(5)?,
                             row.get(6)?,
+                            row.get(7)?,
                         ))
-                    })?
-                    .collect::<rusqlite::Result<_>>()?;
-                let group_total: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM move_candidates
-                     WHERE status='pending' AND scan_candidate_id=?1",
-                    params![scan_candidate_id],
-                    |row| row.get(0),
-                )?;
-                let target_total: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM move_candidates
-                     WHERE status='pending' AND (new_path=?1 OR scan_candidate_id=?2)",
-                    params![&move_row.new_path, scan_candidate_id],
-                    |row| row.get(0),
-                )?;
-                if group_rows.is_empty()
-                    || group_rows.len() as i64 != group_total
-                    || target_total != group_total
-                    || group_rows.iter().any(
-                        |(
-                            item_id,
-                            row_candidate_artist,
-                            row_item_artist,
-                            row_reason,
-                            row_path,
-                            missing,
-                            hash,
-                        )| {
-                            *item_id <= 0
-                                || *row_candidate_artist != new_artist_id
-                                || *row_item_artist != old_artist_id
-                                || row_reason != "manual_needed"
-                                || row_path != &move_row.new_path
-                                || *missing != 1
-                                || hash.is_empty()
-                                || hash != &candidate_hash
-                        },
-                    )
-                {
-                    return Ok(None);
-                }
-                // Identity gate. Several pending rows for the same
-                // (old record, target) pair are repeated evidence for one
-                // identity; several *distinct* old records are competing
-                // identities. Taking the lowest id would silently adopt one
-                // record's path, tags and history on the user's behalf, so the
-                // whole cluster stays pending until a human or stronger
-                // evidence picks one.
-                let mut distinct_sources: Vec<i64> = group_rows.iter().map(|row| row.0).collect();
-                distinct_sources.sort_unstable();
-                distinct_sources.dedup();
-                if distinct_sources.len() != 1 || distinct_sources[0] != move_row.item_id {
-                    return Ok(None);
-                }
-                // Reverse competition: the selected old record must not also
-                // be waiting on a different target, and no live copy may
-                // already hold this content at another path.
-                let other_targets: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM move_candidates
-                         WHERE status='pending' AND item_id=?1
-                           AND COALESCE(scan_candidate_id,0) <> COALESCE(?2,0)",
-                        params![move_row.item_id, scan_candidate_id],
-                        |row| row.get(0),
-                    )
-                    .context("count competing targets for move source")?;
-                let active_copies: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM items
-                         WHERE missing=0 AND id<>?1 AND content_hash<>'' AND content_hash=?2",
-                        params![move_row.item_id, &item.content_hash],
-                        |row| row.get(0),
-                    )
-                    .context("count active copies of move source")?;
-                if other_targets > 0 || active_copies > 0 {
-                    return Ok(None);
-                }
-                // Only the selected record's own tags migrate. Competing
-                // candidates are unverified hypotheses, not proven copies, so
-                // their tags, paths and dates are left exactly as they are.
-                group_tag_item_ids = vec![move_row.item_id];
-            }
-            None if item.artist_id != move_row.artist_id => {
-                // Cross-artist changes are deliberately group-only.
-                return Ok(None);
-            }
-            None => {}
-        }
-        let occupied = conn
-            .query_row(
-                "SELECT id FROM items WHERE file_path = ?1 AND id != ?2 LIMIT 1",
-                params![&move_row.new_path, move_row.item_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .context("check move-candidate target occupancy")?;
-        if occupied.is_some() {
-            return Ok(None);
-        }
-
-        if let Some((_, target_artist_id)) = group_artists {
-            move_item_tags_to_item(
+                    },
+                )
+                .context("fetch linked scan candidate")?;
+            let file_name = path_file_name(&move_row.new_path).to_string();
+            let media = inferred_media_type(&file_name, &media_type);
+            let hash_status = if content_hash.is_empty() {
+                "pending"
+            } else {
+                "done"
+            };
+            let detected_raw = candidate_detected_raw(&candidate);
+            apply_moved_item_and_history(
                 conn,
-                &group_tag_item_ids,
                 move_row.item_id,
-                target_artist_id,
-            )?;
-        }
-
-        let (
-            file_size,
-            file_mtime,
-            folder_name,
-            date,
-            is_archive,
-            media_type,
-            content_hash,
-            _sc_hash_status,
-        ): (i64, f64, String, String, i64, String, String, String) = conn
-            .query_row(
-                "
-                SELECT file_size, file_mtime, folder_name, date, is_archive,
-                       media_type, content_hash, hash_status
-                FROM scan_candidates WHERE id = ?1
-                ",
-                params![candidate.id],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, f64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, String>(7)?,
-                    ))
-                },
-            )
-            .context("fetch linked scan candidate")?;
-        // SQLite now prevents candidate-row changes; repeat the stat + Unix
-        // ctime check against the pre-transaction verified snapshot instead of
-        // re-hashing under the SQLite write lock.
-        if !candidate_row_is_unchanged(conn, &candidate)?
-            || !candidate_stat_is_current(roots, &candidate)
-            || !proof.matches_live_stat()
-        {
-            bail!("candidate_stale");
-        }
-        let file_name = path_file_name(&move_row.new_path).to_string();
-        let media = inferred_media_type(&file_name, &media_type);
-        let hash_status = if content_hash.is_empty() {
-            "pending"
-        } else {
-            "done"
-        };
-        let detected_raw = candidate_detected_raw(&candidate);
-
-        let updated = conn
-            .execute(
-                "
-            UPDATE items
-            SET artist_id = COALESCE(?1, artist_id),
-                file_path = ?2,
-                file_name = ?3,
-                file_size = ?4,
-                file_mtime = ?5,
-                folder_name = ?6,
-                detected_date = ?7,
-                date = CASE WHEN manual_date IS NULL THEN ?8 ELSE date END,
-                is_archive = ?9,
-                media_type = ?10,
-                content_hash = ?11,
-                hash_status = ?12,
-                hash_updated_at = CASE WHEN ?12 = 'done' THEN strftime('%s','now') ELSE NULL END,
-                st_dev = ?13,
-                st_ino = ?14,
-                missing = 0,
-                missing_at = NULL,
-                scanned_at = strftime('%s','now')
-            WHERE id = ?15
-            ",
-                params![
-                    group_artists.map(|(_, target_artist_id)| target_artist_id),
-                    &move_row.new_path,
-                    &file_name,
-                    file_size,
-                    file_mtime,
-                    &folder_name,
-                    &detected_raw,
-                    &date,
-                    is_archive,
-                    &media,
-                    &content_hash,
-                    hash_status,
-                    candidate.st_dev,
-                    candidate.st_ino,
-                    move_row.item_id,
-                ],
-            )
-            .context("update confirmed move item")?;
-        if updated != 1 {
-            // The disk-side target was validated, but the durable item row did
-            // not update exactly once. Roll the whole apply back instead of
-            // reporting success with zero rows written.
-            anyhow::bail!("target item row did not update exactly once");
-        }
-        conn.execute(
-            "
-            INSERT INTO move_history
-                (item_id, artist_id, old_path, new_path, reason, status, applied_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, 'applied', strftime('%s','now'))
-            ",
-            params![
-                move_row.item_id,
+                group_artists.map(|(_, target_artist_id)| target_artist_id),
+                &move_row.new_path,
+                &file_name,
+                file_size,
+                file_mtime,
+                &folder_name,
+                &detected_raw,
+                &date,
+                is_archive,
+                &media,
+                &content_hash,
+                hash_status,
+                candidate.st_dev,
+                candidate.st_ino,
                 item.artist_id,
                 &item.file_path,
-                &move_row.new_path,
                 &move_row.reason,
-            ],
-        )
-        .context("insert confirmed move history")?;
-        if let Some(sc_id) = move_row.scan_candidate_id {
-            if sc_id > 0 {
-                conn.execute(
-                    "UPDATE scan_candidates SET status='resolved', resolved_at=strftime('%s','now') WHERE id=?1",
-                    params![sc_id],
-                )
-                .context("mark linked scan candidate resolved")?;
-                conn.execute(
-                    "UPDATE move_candidates SET status='applied', resolved_at=strftime('%s','now') WHERE scan_candidate_id=?1 AND status='pending'",
-                    params![sc_id],
-                )
-                .context("mark sibling move candidates applied")?;
-            }
-        }
-        conn.execute(
-            "UPDATE move_candidates SET status='applied', resolved_at=strftime('%s','now') WHERE id=?1",
-            params![move_row.id],
-        )
-        .context("mark move candidate applied")?;
-        Ok(Some((
-            move_row.item_id,
-            move_row.reason.clone(),
-            item.file_path.clone(),
-            move_row.new_path.clone(),
-            move_row.artist_id,
-        )))
-    })();
-
-    match result {
-        Ok(Some((item_id, reason, _old, _new, _artist))) => {
-            conn.execute_batch("COMMIT")
-                .context("commit move-candidate apply")?;
-            crate::artists::invalidate_artists_cache();
-            Ok(json!({"action": "moved", "item_id": item_id, "reason": reason}))
-        }
-        Ok(None) => {
-            rollback(conn);
-            Ok(json!({"action": "no_match"}))
-        }
-        Err(error) if error.to_string() == "candidate_stale" => {
-            rollback(conn);
-            supersede_candidate(conn, roots, &candidate)?;
-            Ok(json!({
-                "action": "no_match",
-                "reason": "candidate_stale",
-                "scan_candidate_id": candidate.id
-            }))
-        }
-        Err(error) => {
-            rollback(conn);
-            Err(error)
-        }
-    }
+                move_row.scan_candidate_id.filter(|&id| id > 0).unwrap_or(0),
+                true,
+            )?;
+            conn.execute(
+                "UPDATE move_candidates SET status='applied', resolved_at=strftime('%s','now') WHERE id=?1",
+                params![move_row.id],
+            )
+            .context("mark move candidate applied")?;
+            Ok(Some((move_row.item_id, move_row.reason.clone())))
+        },
+        |(item_id, reason)| json!({"action": "moved", "item_id": item_id, "reason": reason}),
+    )
 }
 
 /// Move the selected source item's tags onto the target item (reused by
@@ -2311,23 +1870,6 @@ pub fn ignore_move_candidate_response(conn: &Connection, move_candidate_id: i64)
     Ok(json!({"action": "ignored", "updated": updated as i64}))
 }
 
-/// Mark a single `move_candidate` as a new item (the "treat as new" button) via
-/// the Rust sidecar. Mirrors the Python `mark_move_candidate_new` write: fetch
-/// the linked `scan_candidate_id`, delegate the new-item creation to
-/// [`create_new_item_response`], and on success flip this `move_candidate` to
-/// `new`. A missing or unlinked `scan_candidate` returns `missing` so Python
-/// can fall back; a `no_match` from the new-item step (occupied target) does
-/// the same, letting Python run the `_mark_existing_item_for_candidate` path.
-pub fn mark_move_candidate_new_response(
-    conn: &Connection,
-    move_candidate_id: i64,
-) -> Result<Value> {
-    mark_move_candidate_new_response_inner(conn, None, move_candidate_id)
-}
-
-/// Root-aware variant of [`mark_move_candidate_new_response`] that maps virtual
-/// roots and enforces configured media-root containment before promoting the
-/// linked scan candidate to a new item.
 pub fn mark_move_candidate_new_response_with_roots(
     conn: &Connection,
     roots: &MediaRoots,
@@ -2341,33 +1883,21 @@ fn mark_move_candidate_new_response_inner(
     roots: Option<&MediaRoots>,
     move_candidate_id: i64,
 ) -> Result<Value> {
-    let scan_candidate_id: Option<Option<i64>> = conn
-        .query_row(
-            "
-            SELECT scan_candidate_id
-            FROM move_candidates
-            WHERE id = ?1 AND status = 'pending'
-            ",
-            params![move_candidate_id],
-            |row| row.get::<_, Option<i64>>(0),
-        )
-        .optional()
-        .context("fetch move candidate for mark-new")?;
+    let scan_candidate_id = query_opt(
+        conn,
+        "SELECT scan_candidate_id FROM move_candidates WHERE id = ?1 AND status = 'pending'",
+        params![move_candidate_id],
+        |row| row.get::<_, Option<i64>>(0),
+    )
+    .context("fetch move candidate for mark-new")?;
     let Some(scan_candidate_id) = scan_candidate_id.flatten().filter(|id| *id > 0) else {
         return Ok(json!({"action": "missing", "reason": "scan_candidate_missing"}));
     };
 
-    let created = match roots {
-        Some(r) => create_new_item_response_with_roots(conn, r, scan_candidate_id)?,
-        None => create_new_item_response(conn, scan_candidate_id)?,
-    };
+    let created = create_new_item_response_inner(conn, roots, scan_candidate_id, &[])?;
     if created.get("action").and_then(|a| a.as_str()) == Some("new") {
         conn.execute(
-            "
-            UPDATE move_candidates
-            SET status = 'new', resolved_at = strftime('%s','now')
-            WHERE id = ?1
-            ",
+            "UPDATE move_candidates SET status = 'new', resolved_at = strftime('%s','now') WHERE id = ?1",
             params![move_candidate_id],
         )
         .context("mark move candidate new")?;
@@ -2424,27 +1954,7 @@ pub fn resolve_ambiguous_cluster_as_new_response(
     if !matches!(candidate_status.as_str(), "pending" | "candidate") || candidate_hash.is_empty() {
         return Ok(json!({"action": "no_match"}));
     }
-    let rows: Vec<(i64, i64, i64, String, String, i64, String)> = conn
-        .prepare(
-            "SELECT mc.item_id, mc.artist_id, i.artist_id, mc.reason, mc.new_path,
-                    i.missing, i.content_hash
-             FROM move_candidates mc
-             JOIN items i ON i.id = mc.item_id
-             WHERE mc.status = 'pending' AND mc.scan_candidate_id = ?1
-             ORDER BY mc.id",
-        )?
-        .query_map(params![scan_candidate_id], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    let rows = load_pending_group_rows(conn, scan_candidate_id)?;
     if rows.len() < 2 {
         return Ok(json!({"action": "no_match"}));
     }

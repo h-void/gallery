@@ -19,6 +19,13 @@ PACKAGE_METADATA_FILE = SKELETON / "package.json"
 RUST_ACCEL_BINARY = ROOT / "output" / "rust" / "gallery-accel"
 SEVEN_Z_BINARY = ROOT / "output" / "rust" / "7zz"
 ORT_LIBS_DIR = ROOT / "output" / "rust" / "ort-libs"
+RUST_ACCEL_BINARY_ARM64 = ROOT / "output" / "rust" / "arm64" / "gallery-accel"
+SEVEN_Z_BINARY_ARM64 = ROOT / "output" / "rust" / "arm64" / "7zz"
+ORT_LIBS_DIR_ARM64 = ROOT / "output" / "rust" / "arm64" / "ort-libs"
+SUPPORTED_ARCHES = ("x86_64", "arm64")
+VALID_WIZARD_ITEM_TYPES = frozenset(
+    ("text", "password", "radio", "checkbox", "select", "switch", "tips")
+)
 ORT_SHIP_AS = {
     # real source name in ort-libs -> dest name(s) in package bin/
     # One copy under SONAME; cmd/main sets ORT_DYLIB_PATH to this file.
@@ -33,6 +40,11 @@ ORT_SHIP_AS = {
     "libopenvino_hetero_plugin.so": ("libopenvino_hetero_plugin.so",),
     "libtbb.so.12": ("libtbb.so.12",),
     "libtbbmalloc.so": ("libtbbmalloc.so",),
+}
+ORT_SHIP_AS_ARM64 = {
+    # Official Microsoft ONNX Runtime linux-aarch64 CPU shared libraries.
+    "libonnxruntime.so.1.24.1": ("libonnxruntime.so.1",),
+    "libonnxruntime_providers_shared.so": ("libonnxruntime_providers_shared.so",),
 }
 PACKAGE_ROOT_FILES = (
     "package.json",
@@ -133,46 +145,82 @@ def _copy_tree(source: Path, target: Path) -> None:
     shutil.copytree(source, target, ignore=ignore, dirs_exist_ok=True)
 
 
-def _copy_rust_accel(staging_dir: Path) -> None:
-    if not RUST_ACCEL_BINARY.is_file():
+def normalize_arch(arch: str) -> str:
+    cleaned = (arch or "").strip().lower()
+    if cleaned in ("x86_64", "amd64", "x64"):
+        return "x86_64"
+    if cleaned in ("arm64", "aarch64"):
+        return "arm64"
+    raise ValueError(f"unsupported FPK architecture: {arch!r} (expected x86_64 or arm64)")
+
+
+def ort_ship_map_for_arch(arch: str = "x86_64") -> dict[str, tuple[str, ...]]:
+    normalized = normalize_arch(arch)
+    if normalized == "arm64":
+        return ORT_SHIP_AS_ARM64
+    return ORT_SHIP_AS
+
+
+def required_app_files_for_arch(arch: str = "x86_64") -> frozenset[str]:
+    normalized = normalize_arch(arch)
+    if normalized == "x86_64":
+        return REQUIRED_APP_FILES
+    ort_files = frozenset(
+        f"bin/{dest_name}"
+        for dest_names in ort_ship_map_for_arch(normalized).values()
+        for dest_name in dest_names
+    )
+    return frozenset(("bin/gallery-accel", "bin/7zz", "ui/config")) | ort_files
+
+
+def artifact_inputs_for_arch(arch: str = "x86_64") -> tuple[Path, Path, Path]:
+    normalized = normalize_arch(arch)
+    if normalized == "arm64":
+        return RUST_ACCEL_BINARY_ARM64, SEVEN_Z_BINARY_ARM64, ORT_LIBS_DIR_ARM64
+    return RUST_ACCEL_BINARY, SEVEN_Z_BINARY, ORT_LIBS_DIR
+
+
+def _copy_rust_accel(staging_dir: Path, *, arch: str = "x86_64") -> None:
+    normalized = normalize_arch(arch)
+    rust_binary, seven_z, ort_dir = artifact_inputs_for_arch(normalized)
+    if not rust_binary.is_file():
+        arch_hint = "" if normalized == "x86_64" else f" --arch {normalized}"
         raise FileNotFoundError(
-            f"missing Rust accel binary: {RUST_ACCEL_BINARY}. "
-            "Run `python tools/build_rust_accel.py` before building the FPK."
+            f"missing Rust accel binary ({normalized}): {rust_binary}. "
+            f"Run `python tools/build_rust_accel.py{arch_hint}` before building the FPK."
         )
 
     bin_dir = staging_dir / "app" / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     target = bin_dir / "gallery-accel"
-    shutil.copy2(RUST_ACCEL_BINARY, target)
+    shutil.copy2(rust_binary, target)
     target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     # Stage 7zz standalone binary
-    seven_z = SEVEN_Z_BINARY
     if not seven_z.is_file():
         try:
             try:
                 from tools._fetch_7z_binary import fetch_linux_7zz
             except ImportError:
                 from _fetch_7z_binary import fetch_linux_7zz
-            seven_z = fetch_linux_7zz(seven_z.parent)
+            seven_z = fetch_linux_7zz(seven_z.parent, arch=normalized)
         except Exception as e:
-            print(f"fnpack notice: failed to auto-fetch 7zz ({e})")
+            print(f"fnpack notice: failed to auto-fetch 7zz ({normalized}) ({e})")
     if seven_z.is_file():
         target_7z = bin_dir / "7zz"
         shutil.copy2(seven_z, target_7z)
         target_7z.chmod(target_7z.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        print(f"fnpack staged 7-Zip: {target_7z.name} ({target_7z.stat().st_size} bytes)")
+        print(f"fnpack staged 7-Zip ({normalized}): {target_7z.name} ({target_7z.stat().st_size} bytes)")
 
-    # OpenVINO-enabled ORT + GPU plugin (prefer ort-libs with SONAME symlinks).
-    ort_dir = ORT_LIBS_DIR
+    # Architecture-appropriate ORT libs (x86_64: OpenVINO GPU + ORT; arm64: official aarch64 CPU ORT).
     if not ort_dir.is_dir():
-        ort_dir = RUST_ACCEL_BINARY.parent
+        ort_dir = rust_binary.parent
     if not ort_dir.is_dir():
-        raise FileNotFoundError(f"missing ORT libs directory for FPK: {ort_dir}")
+        raise FileNotFoundError(f"missing ORT libs directory for FPK ({normalized}): {ort_dir}")
     # Windows fnpack.exe cannot open Linux symlinks on DrvFS. Ship one real
     # file per unique payload under the loader SONAME (+ one ORT_DYLIB name).
     # Prefer SONAME names so the dynamic linker resolves plugins correctly.
-    ship_as = ORT_SHIP_AS
+    ship_as = ort_ship_map_for_arch(normalized)
     missing = []
     for src_name, dest_names in ship_as.items():
         src = ort_dir / src_name
@@ -194,13 +242,13 @@ def _copy_rust_accel(staging_dir: Path) -> None:
                 except OSError:
                     pass
             shutil.copy2(src, dest)
-            print(f"fnpack staged ORT lib: {dest.name} ({dest.stat().st_size})")
+            print(f"fnpack staged ORT lib ({normalized}): {dest.name} ({dest.stat().st_size})")
     # Required core libs: fail closed if any listed provider/runtime lib is absent.
     required = set(ship_as.keys())
     hard_missing = sorted(required.intersection(missing))
     if hard_missing:
         raise FileNotFoundError(
-            "FPK missing required ORT/OpenVINO libs: " + ", ".join(hard_missing)
+            f"FPK ({normalized}) missing required ORT libs: " + ", ".join(hard_missing)
         )
 
 
@@ -241,7 +289,11 @@ def _normalize_ui_icon(metadata: dict) -> None:
     metadata["ui"]["icon"] = icon.replace("_{0}", f"-{token}_{{0}}")
 
 
-def load_package_metadata(path: Path = PACKAGE_METADATA_FILE) -> dict:
+def load_package_metadata(
+    path: Path = PACKAGE_METADATA_FILE,
+    *,
+    arch: str | None = None,
+) -> dict:
     metadata = json.loads(path.read_text(encoding="utf-8"))
     required = {
         "appname",
@@ -268,6 +320,10 @@ def load_package_metadata(path: Path = PACKAGE_METADATA_FILE) -> dict:
     metadata["service_port"] = int(metadata["service_port"])
     for key in ("checkport", "disable_authorization_path", "ctl_stop"):
         metadata[key] = bool(metadata[key])
+    if arch is not None:
+        metadata["arch"] = normalize_arch(arch)
+    else:
+        metadata["arch"] = normalize_arch(str(metadata["arch"]))
     _normalize_ui_icon(metadata)
     return metadata
 
@@ -386,8 +442,105 @@ def stage_versioned_ui_icons(staging_dir: Path, metadata: dict) -> None:
         shutil.copy2(source, target)
 
 
-def stage_package(staging_dir: Path, metadata: dict | None = None) -> Path:
-    metadata = metadata or load_package_metadata()
+def validate_wizard_payload(data: object, source_name: str = "wizard") -> None:
+    """Validate fnOS wizard JSON conforms to the official step/item schema."""
+    if not isinstance(data, list) or not data:
+        raise ValueError(f"{source_name}: wizard JSON must be a non-empty list of steps")
+    seen_fields: set[str] = set()
+    for step_idx, step in enumerate(data):
+        if not isinstance(step, dict):
+            raise ValueError(f"{source_name}: step[{step_idx}] must be an object")
+        title = step.get("stepTitle")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError(f"{source_name}: step[{step_idx}] missing non-empty stepTitle")
+        items = step.get("items")
+        if not isinstance(items, list) or not items:
+            raise ValueError(f"{source_name}: step[{step_idx}] missing non-empty items list")
+        for item_idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise ValueError(f"{source_name}: step[{step_idx}].items[{item_idx}] must be an object")
+            item_type = item.get("type")
+            if item_type not in VALID_WIZARD_ITEM_TYPES:
+                raise ValueError(
+                    f"{source_name}: step[{step_idx}].items[{item_idx}] unsupported type {item_type!r}"
+                )
+            if item_type == "tips":
+                help_text = item.get("helpText")
+                if not isinstance(help_text, str) or not help_text.strip():
+                    raise ValueError(
+                        f"{source_name}: step[{step_idx}].items[{item_idx}] tips item missing helpText"
+                    )
+                continue
+            field = item.get("field")
+            if not isinstance(field, str) or not field.strip():
+                raise ValueError(
+                    f"{source_name}: step[{step_idx}].items[{item_idx}] missing field name"
+                )
+            if field.startswith("TRIM_"):
+                raise ValueError(
+                    f"{source_name}: field {field!r} must not use reserved TRIM_ prefix"
+                )
+            if field in seen_fields:
+                raise ValueError(f"{source_name}: duplicate wizard field {field!r}")
+            seen_fields.add(field)
+            label = item.get("label")
+            if not isinstance(label, str) or not label.strip():
+                raise ValueError(f"{source_name}: field {field!r} missing non-empty label")
+            if "initValue" in item:
+                init_val = item["initValue"]
+                if not isinstance(init_val, str):
+                    raise ValueError(
+                        f"{source_name}: field {field!r} initValue must be a string (fnpack rejects non-string initValue)"
+                    )
+                if item_type == "switch" and init_val not in ("true", "false"):
+                    raise ValueError(
+                        f"{source_name}: switch field {field!r} initValue must be 'true' or 'false'"
+                    )
+            if item_type in ("select", "radio"):
+                options = item.get("options")
+                if not isinstance(options, list) or not options:
+                    raise ValueError(f"{source_name}: field {field!r} missing options list")
+                for opt in options:
+                    if not isinstance(opt, dict) or not isinstance(opt.get("label"), str) or "value" not in opt:
+                        raise ValueError(f"{source_name}: field {field!r} has invalid option entry")
+
+
+def stage_wizards(staging_dir: Path, skeleton_dir: Path | None = None) -> list[Path]:
+    """Stage and JSON-validate fnpack/wizard/* into staging_dir/wizard/."""
+    wizard_dest = staging_dir / "wizard"
+    wizard_dest.mkdir(parents=True, exist_ok=True)
+    wizard_src = (skeleton_dir or SKELETON) / "wizard"
+    staged: list[Path] = []
+    if not wizard_src.is_dir():
+        return staged
+    for src_file in sorted(wizard_src.iterdir()):
+        if not src_file.is_file():
+            continue
+        if _is_forbidden_packaged_entry(f"wizard/{src_file.name}"):
+            continue
+        raw_text = src_file.read_text(encoding="utf-8")
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid wizard JSON in {src_file.name}: {exc}") from exc
+        validate_wizard_payload(parsed, source_name=f"wizard/{src_file.name}")
+        dest_file = wizard_dest / src_file.name
+        dest_file.write_text(raw_text.replace("\r\n", "\n"), encoding="utf-8", newline="\n")
+        staged.append(dest_file)
+    return staged
+
+
+def stage_package(
+    staging_dir: Path,
+    metadata: dict | None = None,
+    *,
+    arch: str | None = None,
+) -> Path:
+    if metadata is None:
+        metadata = load_package_metadata(arch=arch)
+    elif arch is not None:
+        metadata = {**metadata, "arch": normalize_arch(arch)}
+    effective_arch = normalize_arch(str(metadata.get("arch", "x86_64")))
     validate_skeleton()
     verify_index_cache_busting(metadata)
     if staging_dir.exists():
@@ -396,12 +549,12 @@ def stage_package(staging_dir: Path, metadata: dict | None = None) -> Path:
     _copy_tree(SKELETON, staging_dir)
     render_generated_files(staging_dir, metadata)
     stage_versioned_ui_icons(staging_dir, metadata)
-    (staging_dir / "wizard").mkdir(parents=True, exist_ok=True)
+    stage_wizards(staging_dir, SKELETON)
     # Pure-Rust FPK: stage only the static UI assets, not the whole Python
     # `app/` tree, its requirements, or the legacy runtime tools.
     _copy_tree(ROOT / "app" / "static", staging_dir / "app" / "app" / "static")
     shutil.copy2(ROOT / "LICENSE", staging_dir / "app" / "licenses" / "GPL-3.0.txt")
-    _copy_rust_accel(staging_dir)
+    _copy_rust_accel(staging_dir, arch=effective_arch)
     return staging_dir
 
 
@@ -498,15 +651,16 @@ def validate_fnpack_artifact(artifact: Path, metadata: dict) -> None:
     except (OSError, tarfile.TarError) as exc:
         raise ValueError(f"{artifact.name} has an invalid app.tgz payload: {exc}") from exc
 
-    missing = sorted(REQUIRED_APP_FILES.difference(inner_files))
+    required_app_files = required_app_files_for_arch(str(metadata.get("arch", "x86_64")))
+    missing = sorted(required_app_files.difference(inner_files))
     if missing:
         raise ValueError(f"{artifact.name} app.tgz is missing required files: {', '.join(missing)}")
-    non_files = sorted(name for name in REQUIRED_APP_FILES if not inner_files[name].isfile())
+    non_files = sorted(name for name in required_app_files if not inner_files[name].isfile())
     if non_files:
         raise ValueError(
             f"{artifact.name} app.tgz has non-file required entries: {', '.join(non_files)}"
         )
-    empty_files = sorted(name for name in REQUIRED_APP_FILES if inner_files[name].size <= 0)
+    empty_files = sorted(name for name in required_app_files if inner_files[name].size <= 0)
     if empty_files:
         raise ValueError(
             f"{artifact.name} app.tgz has empty required files: {', '.join(empty_files)}"
@@ -581,12 +735,27 @@ def build_with_fnpack(staging_dir: Path, output_dir: Path, fnpack_binary: str, m
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build the native fnOS FPK package.")
     parser.add_argument("--output-dir", default=str(DEFAULT_OUTPUT))
-    parser.add_argument("--staging-dir", default=str(DEFAULT_OUTPUT / "stage"))
+    parser.add_argument("--staging-dir", default=None)
+    parser.add_argument(
+        "--arch",
+        default=None,
+        choices=("x86_64", "arm64", "amd64", "aarch64"),
+        help="Target FPK architecture (default: package.json arch / x86_64).",
+    )
     parser.add_argument("--fnpack", default=None, help="Path to the official fnpack CLI.")
     args = parser.parse_args()
 
-    metadata = load_package_metadata()
-    staging_dir = stage_package(Path(args.staging_dir), metadata)
+    metadata = load_package_metadata(arch=args.arch)
+    effective_arch = metadata["arch"]
+    default_staging = (
+        DEFAULT_OUTPUT / "stage"
+        if effective_arch == "x86_64"
+        else DEFAULT_OUTPUT / f"stage-{effective_arch}"
+    )
+    staging_dir = stage_package(
+        Path(args.staging_dir) if args.staging_dir else default_staging,
+        metadata,
+    )
     fnpack_binary = find_fnpack(args.fnpack)
     artifact = build_with_fnpack(staging_dir, Path(args.output_dir), fnpack_binary, metadata)
     print(f"wrote fnpack .fpk: {artifact}")

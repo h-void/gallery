@@ -1,6 +1,6 @@
 // Shared IME-safe ARIA combobox keyboard & active-option controller.
 
-import { $, escHtml, prepareSearchQuery, preparedSearchMatches } from './utils.js';
+import { $, html, prepareSearchQuery, preparedSearchMatches } from './utils.js';
 import { t } from './i18n.js';
 
 export function isImeComposingKey(e) {
@@ -262,19 +262,19 @@ export function createArtistSelectCombobox({
     const items = [];
     if (emptyLabel) {
       const selectedCls = !picked ? ' active' : '';
-      items.push(`<li role="option" data-artist-combo-value="" class="${selectedCls}">${escHtml(t(emptyLabel))}</li>`);
+      items.push(html`<li role="option" data-artist-combo-value="" class="${selectedCls}">${t(emptyLabel)}</li>`);
     }
     for (const artist of matches) {
       const idStr = String(artist.id);
       const label = String(artist.name || artist.path || t('画师 #{id}', {id: artist.id}));
       const title = String(artist.path || label);
       const selectedCls = picked === idStr ? ' active' : '';
-      items.push(`<li role="option" data-i18n-skip data-i18n-skip-subtree data-artist-combo-value="${escHtml(idStr)}" class="${selectedCls}" title="${escHtml(title)}">${escHtml(label)}</li>`);
+      items.push(html`<li role="option" data-i18n-skip data-i18n-skip-subtree data-artist-combo-value="${idStr}" class="${selectedCls}" title="${title}">${label}</li>`);
     }
     if (!items.length) {
-      items.push(`<li class="artist-combo-empty" role="presentation">${escHtml(t('没有匹配的画师'))}</li>`);
+      items.push(html`<li class="artist-combo-empty" role="presentation">${t('没有匹配的画师')}</li>`);
     }
-    listbox.innerHTML = items.join('');
+    listbox.innerHTML = String(html`${items}`);
     controller.reset();
   }
 

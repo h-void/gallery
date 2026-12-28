@@ -1,8 +1,14 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
+use serde_json::{json, Value};
 
+use crate::db::query_vec_cached;
 use crate::natural_sort::natural_compare;
 use crate::pinyin_search::cached_pinyin_search_text;
 
@@ -82,6 +88,33 @@ impl FolderTreeAccumulator {
         self.last_dir.push_str(file_dir);
         self.last_folder = relative_folder_from_normalized(&self.artist, file_dir);
         self.last_count = 1;
+    }
+
+    pub(crate) fn push_dir_count(&mut self, file_dir: &str, count: i64) {
+        if count <= 0 {
+            return;
+        }
+        self.total_files += count;
+        let folder = relative_folder_from_normalized(&self.artist, file_dir);
+        if !folder.is_empty() {
+            *self.direct_counts.entry(folder).or_insert(0) += count;
+        }
+    }
+
+    pub(crate) fn push_path_count(&mut self, file_path: &str, count: i64) {
+        if count <= 0 {
+            return;
+        }
+        let normalized_file: Cow<'_, str> = if file_path.contains('\\') {
+            Cow::Owned(file_path.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(file_path)
+        };
+        let file_dir = match normalized_file.rfind('/') {
+            Some(index) => normalized_file[..index].trim_end_matches('/'),
+            None => "",
+        };
+        self.push_dir_count(file_dir, count);
     }
 
     pub(crate) fn finish(mut self) -> FolderNode {
@@ -191,4 +224,111 @@ fn relative_folder_from_normalized(artist: &str, file_dir: &str) -> String {
         return normalize_folder(rest);
     }
     normalize_folder(file_dir.rsplit('/').next().unwrap_or(file_dir))
+}
+
+pub fn folder_paths_response(conn: &Connection, artist_id: i64) -> Result<Value> {
+    let artist_path = get_artist_path(conn, artist_id)?;
+    let file_paths = if artist_path.is_some() {
+        query_vec_cached(
+            conn,
+            "SELECT file_path FROM items
+             WHERE artist_id=? AND missing=0
+               AND (media_type IN ('image', 'video', 'source', 'archive', 'text') OR is_archive=1)
+             ORDER BY file_path",
+            [artist_id],
+            |row| row.get::<_, String>(0),
+        )?
+    } else {
+        Vec::new()
+    };
+    Ok(json!({
+        "artist_path": artist_path,
+        "file_paths": file_paths,
+    }))
+}
+
+pub(crate) fn get_artist_path(conn: &Connection, artist_id: i64) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached("SELECT path FROM artists WHERE id=?")?
+        .query_row([artist_id], |row| row.get::<_, String>(0))
+        .optional()?)
+}
+
+struct CachedArtistFolders {
+    response: Value,
+    cached_at: Instant,
+    epoch: u64,
+}
+
+static ARTIST_FOLDERS_CACHE: OnceLock<Mutex<HashMap<i64, CachedArtistFolders>>> = OnceLock::new();
+const ARTIST_FOLDERS_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_ARTIST_FOLDERS_CACHE: usize = 256;
+
+pub fn folders_response(conn: &Connection, artist_id: i64) -> Result<Value> {
+    let epoch = crate::db::db_write_generation();
+    if let Ok(guard) = ARTIST_FOLDERS_CACHE
+        .get_or_init(|| Mutex::new(HashMap::with_capacity(64)))
+        .lock()
+    {
+        if let Some(entry) = guard.get(&artist_id) {
+            if entry.epoch == epoch && entry.cached_at.elapsed() < ARTIST_FOLDERS_CACHE_TTL {
+                return Ok(entry.response.clone());
+            }
+        }
+    }
+
+    let Some(artist_path) = get_artist_path(conn, artist_id)? else {
+        return Ok(json!(new_folder_node("", "全部文件夹", 0)));
+    };
+    let mut acc = FolderTreeAccumulator::new(&artist_path);
+    match conn.prepare_cached(
+        "SELECT dir_path, item_count FROM artist_folder_counts WHERE artist_id = ? AND item_count > 0",
+    ) {
+        Ok(mut stmt) => {
+            let mut rows = stmt.query([artist_id])?;
+            while let Some(row) = rows.next()? {
+                let dir_path = row.get_ref(0)?.as_str()?;
+                let count: i64 = row.get(1)?;
+                if let Some(raw_path) = dir_path.strip_prefix('\x01') {
+                    acc.push_path_count(raw_path, count);
+                } else {
+                    acc.push_dir_count(dir_path, count);
+                }
+            }
+        }
+        Err(err) if crate::db::is_missing_aux_table_error(&err, "artist_folder_counts") => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT file_path FROM items
+                 WHERE artist_id=? AND missing=0
+                   AND (media_type IN ('image', 'video', 'source', 'archive', 'text') OR is_archive=1)
+                 ORDER BY file_path",
+            )?;
+            let mut rows = stmt.query([artist_id])?;
+            while let Some(row) = rows.next()? {
+                acc.push_path(row.get_ref(0)?.as_str()?);
+            }
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let response = json!(acc.finish());
+
+    if let Ok(mut guard) = ARTIST_FOLDERS_CACHE
+        .get_or_init(|| Mutex::new(HashMap::with_capacity(64)))
+        .lock()
+    {
+        if crate::db::db_write_generation() == epoch {
+            if guard.len() >= MAX_ARTIST_FOLDERS_CACHE {
+                guard.clear();
+            }
+            guard.insert(
+                artist_id,
+                CachedArtistFolders {
+                    response: response.clone(),
+                    cached_at: Instant::now(),
+                    epoch,
+                },
+            );
+        }
+    }
+    Ok(response)
 }

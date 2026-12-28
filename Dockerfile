@@ -1,21 +1,38 @@
 # syntax=docker/dockerfile:1
 
+ARG TARGETARCH=amd64
+
 FROM python:3.12-slim-bookworm AS ort
+ARG TARGETARCH=amd64
 
 WORKDIR /src
 COPY tools/_fetch_ort_openvino_libs.py ./fetch_ort.py
-RUN python ./fetch_ort.py --dest /opt/ort --cache /tmp/ort-wheel \
-    && rm -rf /tmp/ort-wheel /opt/ort/VERSION.txt \
-    && test -f /opt/ort/libonnxruntime.so.1.24.1 \
-    && test -L /opt/ort/libonnxruntime.so.1 \
-    && test -f /opt/ort/libonnxruntime_providers_openvino.so \
-    && test -f /opt/ort/libopenvino_intel_gpu_plugin.so
+RUN case "${TARGETARCH}" in \
+        arm64|aarch64) \
+            python ./fetch_ort.py --arch arm64 --dest /opt/ort --cache /tmp/ort-wheel \
+            && rm -rf /tmp/ort-wheel /opt/ort/VERSION.txt \
+            && test -f /opt/ort/libonnxruntime.so.1.24.1 \
+            && test -L /opt/ort/libonnxruntime.so.1 \
+            && test -f /opt/ort/libonnxruntime_providers_shared.so ;; \
+        *) \
+            python ./fetch_ort.py --arch x86_64 --dest /opt/ort --cache /tmp/ort-wheel \
+            && rm -rf /tmp/ort-wheel /opt/ort/VERSION.txt \
+            && test -f /opt/ort/libonnxruntime.so.1.24.1 \
+            && test -L /opt/ort/libonnxruntime.so.1 \
+            && test -f /opt/ort/libonnxruntime_providers_openvino.so \
+            && test -f /opt/ort/libopenvino_intel_gpu_plugin.so ;; \
+    esac
 
 FROM python:3.12-slim-bookworm AS sevenzip
+ARG TARGETARCH=amd64
 
 WORKDIR /src
 COPY tools/_fetch_7z_binary.py ./fetch_7z.py
-RUN python ./fetch_7z.py --linux --dest /opt/7z \
+RUN case "${TARGETARCH}" in \
+        arm64|aarch64) SEVENZ_ARCH=arm64 ;; \
+        *) SEVENZ_ARCH=x86_64 ;; \
+    esac \
+    && python ./fetch_7z.py --linux --arch "${SEVENZ_ARCH}" --dest /opt/7z \
     && test -x /opt/7z/7zz
 
 FROM rust:1-bookworm AS builder
@@ -24,6 +41,7 @@ WORKDIR /src
 ENV RUST_MIN_STACK=67108864
 COPY rust/gallery_accel/Cargo.toml rust/gallery_accel/Cargo.lock ./
 COPY rust/gallery_accel/src/ ./src/
+COPY rust/gallery_accel/crates/ ./crates/
 RUN cargo build --release --locked
 
 # CUDA 12.x / cuDNN 9.x user-mode runtime libraries for the optional
@@ -46,19 +64,31 @@ RUN pip install --no-cache-dir --no-deps --target /wheels \
     && cp -a /wheels/nvidia/*/lib/. /opt/nvidia-libs/
 
 FROM debian:bookworm-slim AS runtime-base
+ARG TARGETARCH=amd64
 
-# Intel iGPU support: OpenVINO GPU plugin needs the Intel OpenCL ICD (non-free).
+# Intel iGPU support on amd64:
+# - intel-media-va-driver + vainfo (Debian Bookworm main) enable VAAPI hardware
+#   video transcoding without requiring non-free sources.
+# - intel-opencl-icd (optional non-free) enables OpenVINO GPU acceleration;
+#   skipped on arm64 where x86_64 Intel OpenCL/OpenVINO drivers are unavailable.
 # Default auto provider selects NVIDIA CUDA when an NVIDIA GPU is present,
 # OpenVINO GPU otherwise, and CPU as a last resort. CPU fallback is enabled
-# in Docker because hosts may lack /dev/dri (e.g. CPU-only or AMD machines).
-RUN echo "deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://deb.debian.org/debian bookworm non-free" \
-        > /etc/apt/sources.list.d/non-free.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates curl ffmpeg libgomp1 tini intel-opencl-icd \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 10001 gallery \
-    && useradd --uid 10001 --gid gallery --create-home gallery
+# in Docker because hosts may lack /dev/dri (e.g. CPU-only, ARM64, or AMD machines).
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        ca-certificates curl ffmpeg libgomp1 tini; \
+    if [ "${TARGETARCH}" = "amd64" ] || [ "${TARGETARCH}" = "x86_64" ]; then \
+        apt-get install -y --no-install-recommends \
+            intel-media-va-driver vainfo; \
+        echo "deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://deb.debian.org/debian bookworm non-free" \
+            > /etc/apt/sources.list.d/non-free.list; \
+        apt-get update && apt-get install -y --no-install-recommends intel-opencl-icd \
+            || rm -f /etc/apt/sources.list.d/non-free.list; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd --gid 10001 gallery; \
+    useradd --uid 10001 --gid gallery --create-home gallery
 
 WORKDIR /opt/gallery
 COPY --from=builder /src/target/release/gallery_accel /usr/local/bin/gallery-accel

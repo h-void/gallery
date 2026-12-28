@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gallery Web Clipper</title>
+  <link rel="stylesheet" href="clipper.css">
+</head>
+<body class="page-popup">
+  <header>
+    <h1>Gallery Web Clipper</h1>
+    <button id="openOptionsBtn" type="button" class="link-btn">设置</button>
+  </header>
+  <main>
+    <div id="statusBanner" class="status-banner">正在检测当前页面…</div>
+
+    <div class="field-grid">
+      <label>
+        目标画师（留空自动匹配 / _Inbox）
+        <input id="artistInput" type="text" placeholder="自动识别画师">
+      </label>
+      <label>
+        作品日期（可选）
+        <input id="dateInput" type="text" placeholder="YYYY-MM-DD">
+      </label>
+      <label class="full">
+        标签（逗号分隔）
+        <input id="tagsInput" type="text" placeholder="blue_hair, portrait">
+      </label>
+    </div>
+
+    <div class="toolbar">
+      <span id="imageCountLabel">检测到 0 张图片</span>
+      <div class="toolbar-actions">
+        <button id="selectAllBtn" type="button" class="link-btn">全选</button>
+        <button id="clearAllBtn" type="button" class="link-btn">清空</button>
+      </div>
+    </div>
+
+    <div id="imageList" class="image-list"></div>
+
+    <button id="clipSelectedBtn" type="button" class="primary-btn" disabled>入库选中图片</button>
+    <div id="resultLog" class="result-log"></div>
+  </main>
+  <script src="shared.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

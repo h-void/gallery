@@ -1,79 +1,107 @@
-// Global event wiring and mode switching. All dynamic-list interactions go
-// through container-level delegation (grid cards, tag picker, move lists);
-// static controls keep direct listeners. Domain bindings live in
+// Global event wiring and mode switching. Dynamic-list interactions go
+// through container-level delegation; domain bindings live in
 // events_editbar.js and events_maintenance.js.
 
-import { API } from './api.js';
-import { state, nextRequestSeq, isCurrentRequestSeq } from './store.js';
-import { $, $$, debounce } from './utils.js';
+import { API, isEndpointUnavailableError } from './api.js';
+import { state, nextRequestSeq, isCurrentRequestSeq, notifyActivityStateChange } from './store.js';
+import { $, $$, debounce, isAbortError } from './utils.js';
 import { toast, logUiAction, collectUiLogContext } from './logging.js';
 import { t } from './i18n.js';
-import { bindModalDialog, closeTopmostOverlay, globalDeleteShortcutBlocked, hasOpenModalDialog, registerOverlayActions } from './overlays.js';
+import { undoLastAction, getUndoStack } from './undo.js';
+import {
+  closeTopmostOverlay, globalDeleteShortcutBlocked, hasOpenModalDialog, registerOverlayActions,
+} from './overlays.js';
 import { handleComboboxKeydown } from './combobox.js';
 import {
   restoreBrowseUrl, syncBrowseUrl, saveItemSort, saveItemDates, getSavedTagSort, saveTagSort,
-  loadArtists, closeArtistDropdown, setArtistSearchLabel, updateBrowseReturnButton, selectGlobalBrowse, BROWSE_KINDS,
+  loadArtists, closeArtistDropdown, setArtistSearchLabel, updateBrowseReturnButton,
+  selectGlobalBrowse, selectPool, applyAdvancedFilters, getCurrentAdvancedFilters,
+  generateRandomSeed, BROWSE_KINDS, selectArtist, focusArtistPicker, renderArtistDropdown,
+  moveArtistDropdownActive, moveArtistDropdownToEdge, selectFirstArtistResult,
 } from './router.js';
 import {
-  openFilterDrawer, closeFilterDrawer, closeMobileHeaderTools, closeMobileHeaderToolsIfMobile, toggleMobileHeaderTools, syncMobileHeaderTools,
-  syncSearchOptionsControl, closeSearchOptions, toggleSearchOptions, setSearchScope, setSearchTarget, bindSidebarResize,
-  bindSidebarTagResize, bindSidebarSectionToggles, bindMobileColumnToggle, setSidebarWidth, setCardRatio, syncItemFilterControls,
-  selectBrowseRole, selectMediaFilter, toggleUndatedFilter, renderSidebar, renderFolderTree, bindSidebarSearchInputs,
-  renderToolbar, loadItems, loadItemsPreservingDepth, abortItemsLoad, updateDuplicateFilesButton, isDuplicateFilesScopeActive,
-  scrollToItemsTop, onViewportLayoutChange, renderLibraryEmptyState, syncClearSearch, syncArchiveTriageToggle, isGlobalSearchActive,
+  openFilterDrawer, closeFilterDrawer, closeMobileHeaderTools, closeMobileHeaderToolsIfMobile,
+  toggleMobileHeaderTools, syncMobileHeaderTools, syncSearchOptionsControl, closeSearchOptions,
+  toggleSearchOptions, setSearchScope, setSearchTarget, bindSidebarResize, bindSidebarTagResize,
+  bindSidebarSectionToggles, bindMobileColumnToggle, setSidebarWidth, setCardRatio,
+  syncItemFilterControls, selectBrowseRole, selectMediaFilter, toggleUndatedFilter, renderSidebar,
+  renderFolderTree, bindSidebarSearchInputs, renderToolbar, loadItems, loadItemsPreservingDepth,
+  abortItemsLoad, updateDuplicateFilesButton, isDuplicateFilesScopeActive, scrollToItemsTop,
+  onViewportLayoutChange, renderLibraryEmptyState, syncClearSearch, syncArchiveTriageToggle,
+  isGlobalSearchActive, toggleSidebarRailCollapsed, syncSidebarRailCollapsed, clearUI,
+  maybeLoadMoreOnScroll as runMaybeLoadMoreOnScroll, isCurrentScanScopeActive,
 } from './views/sidebar.js';
-import { renderGrid, captureGridScrollAnchor, restoreGridScrollAnchor, scheduleJustifiedRelayout, itemsByIdMap } from './views/grid.js';
 import {
-  closeLightbox, closeLightboxInlineEditors, moveLightbox, onLightboxWheel, startLightboxPan, moveLightboxPan,
-  consumeLightboxJustPanned, stopLightboxPan, onLightboxDelete, bindLightboxVideoDiagnostics, setLightboxZoom, toggleLightboxCaption,
-  handleLightboxEscape, LIGHTBOX_DOUBLE_CLICK_ZOOM,
-} from './views/lightbox.js';
+  renderGrid, captureGridScrollAnchor, restoreGridScrollAnchor, scheduleJustifiedRelayout,
+  itemsByIdMap, toggleItemFavorite,
+} from './views/grid.js';
 import {
-  updateEditBar, deleteSelectedMediaItems, closeEditTagPicker, renderEditTagPicker, setEditMode, syncEditModeButton,
-  openItemMoveFolderDialog, closeItemMoveFolderDialog, repeatLastBundleSelectedItems,
+  closeLightbox, closeLightboxInlineEditors, moveLightbox, onLightboxWheel, startLightboxPan,
+  moveLightboxPan, consumeLightboxJustPanned, stopLightboxPan, onLightboxDelete,
+  bindLightboxVideoDiagnostics, setLightboxZoom, toggleLightboxCaption, handleLightboxEscape,
+  LIGHTBOX_DOUBLE_CLICK_ZOOM,
+} from './views/lightbox_lazy.js';
+import {
+  updateEditBar, deleteSelectedMediaItems, closeEditTagPicker, renderEditTagPicker, setEditMode,
+  syncEditModeButton, openItemMoveFolderDialog, closeItemMoveFolderDialog,
+  repeatLastBundleSelectedItems, openCompareForSelectedItems, openPoolsForSelectedItems,
+  openReaderForEditContext,
 } from './views/editbar.js';
-import { bindArtistLinks, bindArtistProfileLinks, renderArtistLinks, renderArtistProfileLinks, closeArtistLinksDialog } from './views/links.js';
 import {
-  bindArchiveModal, closeArchiveModal, bindBatchArchiveModal, closeBatchArchiveModal, isBatchArchiveExtracting, stopBatchArchiveExtraction,
-} from './views/archive_modal.js';
+  bindArtistLinks, bindArtistProfileLinks, renderArtistLinks, renderArtistProfileLinks,
+  closeArtistLinksDialog,
+} from './views/links_lazy.js';
 import {
-  loadMoveWorkbench, refreshActiveMaintenanceView, startMaintenanceAutoRefresh, stopMaintenanceAutoRefresh, setMaintenanceView, syncMaintenanceTabsEdge,
-  startFullScan, closeErrorArtistsDialog, closeNamingMigration, closeDirectoryPicker,
+  bindArchiveModal, closeArchiveModal, bindBatchArchiveModal, closeBatchArchiveModal,
+  isBatchArchiveExtracting, stopBatchArchiveExtraction,
+} from './views/archive_modal_lazy.js';
+import {
+  ensureMaintenanceStyles, ensureMaintenanceMarkup, openMaintenanceGuideDialog,
+  bindMaintenanceGuideDialogIfPresent, loadMoveWorkbench, refreshActiveMaintenanceView,
+  startMaintenanceAutoRefresh, stopMaintenanceAutoRefresh, setMaintenanceView,
+  syncMaintenanceTabsEdge, startFullScan, closeErrorArtistsDialog, closeNamingMigration,
+  closeDirectoryPicker,
 } from './views/maintenance/lazy.js';
+import {
+  bindOn, bindClicks, bindDelegated, runBusyAction, setPressed, errMsg,
+} from './views/maintenance/shared.js';
 import { toggleTheme, setThemeMode } from './views/theme.js';
 import { bindEditbarEvents } from './events_editbar.js';
+
 export { closeTopmostOverlay, globalDeleteShortcutBlocked } from './overlays.js';
+
+const DUPLICATES_VIEW_ACTIVE_REFRESH_MS = 10000;
+const DUPLICATES_VIEW_IDLE_REFRESH_MS = 60000;
+const FOCUSABLE_SEL = 'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),'
+  + 'textarea:not([disabled]),video[controls],[tabindex]:not([tabindex="-1"])';
 
 let maintenanceEventsLoad = null;
 let maintenanceEventsBoundDoc = null;
+let cancelPendingBrowseSearch = null;
+let scrollLoadMoreRaf = 0;
+let duplicatesViewRefreshTimer = null;
 
 function ensureMaintenanceEventsBound() {
-  const currentDoc = typeof document !== 'undefined' ? document : null;
-  if (!maintenanceEventsLoad || maintenanceEventsBoundDoc !== currentDoc) {
-    maintenanceEventsBoundDoc = currentDoc;
-    maintenanceEventsLoad = import('./events_maintenance.js')
-      .then(mod => {
-        mod.bindMaintenanceEvents();
-        return mod;
-      })
-      .catch(err => {
-        if (maintenanceEventsBoundDoc === currentDoc) {
-          maintenanceEventsLoad = null;
-          maintenanceEventsBoundDoc = null;
-        }
-        throw err;
-      });
+  const doc = typeof document !== 'undefined' ? document : null;
+  if (!maintenanceEventsLoad || maintenanceEventsBoundDoc !== doc) {
+    maintenanceEventsBoundDoc = doc;
+    maintenanceEventsLoad = Promise.all([
+      ensureMaintenanceMarkup(),
+      import('./events_maintenance.js'),
+    ]).then(([, mod]) => {
+      mod.bindMaintenanceEvents();
+      return mod;
+    }).catch(err => {
+      if (maintenanceEventsBoundDoc === doc) {
+        maintenanceEventsLoad = null;
+        maintenanceEventsBoundDoc = null;
+      }
+      throw err;
+    });
   }
   return maintenanceEventsLoad;
 }
 
-const DUPLICATES_VIEW_ACTIVE_REFRESH_MS = 10000;
-const DUPLICATES_VIEW_IDLE_REFRESH_MS = 60000;
-
-let cancelPendingBrowseSearch = null;
-let scrollLoadMoreRaf = 0;
-
-// Coalesce high-frequency scroll events to at most one check per animation frame.
 const maybeLoadMoreOnScroll = () => {
   if (scrollLoadMoreRaf) return;
   scrollLoadMoreRaf = requestAnimationFrame(() => {
@@ -82,15 +110,97 @@ const maybeLoadMoreOnScroll = () => {
   });
 };
 
+function reloadBrowseItems() {
+  state.selectedIds.clear();
+  updateEditBar();
+  scrollToItemsTop();
+  syncBrowseUrl('push');
+  loadItems();
+}
+
+function isTextInputFocused() {
+  const el = document.activeElement;
+  const tag = el ? el.tagName : '';
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el?.isContentEditable);
+}
+
+function isLightboxOpen() {
+  const el = $('#lightbox');
+  return Boolean(el && el.style?.display === 'flex' && !el.classList?.contains('is-closing'));
+}
+
+function toastMaintenanceRefreshError(err) {
+  if (!isAbortError(err)) toast('维护页面刷新失败：' + errMsg(err), 'error');
+}
+
+export function syncSfwToggleButton() {
+  const btn = $('#sfwToggleBtn');
+  const enabled = Boolean(state.sfwEnabled);
+  document.body?.classList?.toggle('sfw-mode-on', enabled);
+  if (!btn) return;
+  setPressed(btn, enabled);
+  btn.classList.toggle('is-sfw-on', enabled);
+  btn.classList.toggle('is-unavailable', Boolean(state.sfwUnavailable));
+  const titleText = enabled ? t('安全模式已开启（点击关闭）') : t('安全模式（SFW）');
+  btn.title = titleText;
+  btn.setAttribute('aria-label', titleText);
+  const labelEl = $('#sfwPillLabel') || btn.querySelector?.('.sfw-pill-label');
+  if (labelEl) labelEl.textContent = enabled ? t('SFW 开') : 'SFW';
+}
+
+export async function loadSfwStatus() {
+  try {
+    const data = await API.get(API.sfwSettingsUrl(), { priority: 'low', skipInitializingRetry: true });
+    state.sfwUnavailable = false;
+    state.sfwSettings = data && typeof data === 'object' ? data : { enabled: false };
+    state.sfwEnabled = Boolean(data?.enabled);
+    syncSfwToggleButton();
+    return state.sfwSettings;
+  } catch (err) {
+    if (isEndpointUnavailableError(err)) {
+      state.sfwUnavailable = true;
+      state.sfwEnabled = false;
+      syncSfwToggleButton();
+    }
+    return null;
+  }
+}
+
+export async function toggleSfwMode() {
+  return runBusyAction('sfw-toggle', async () => {
+    const nextEnabled = !Boolean(state.sfwEnabled);
+    const base = state.sfwSettings && typeof state.sfwSettings === 'object' ? state.sfwSettings : {};
+    const payload = { ...base, enabled: nextEnabled };
+    const res = await API.putJson(API.sfwSettingsUrl(), payload);
+    state.sfwUnavailable = false;
+    state.sfwSettings = res && typeof res === 'object' ? res : payload;
+    state.sfwEnabled = typeof res?.enabled === 'boolean' ? res.enabled : nextEnabled;
+    syncSfwToggleButton();
+    logUiAction('sfw_toggle', { enabled: state.sfwEnabled });
+    toast(state.sfwEnabled ? t('安全模式已开启') : t('安全模式已关闭'), 'success');
+    await refreshCurrentView({ reason: 'sfw_toggle' }).catch(() => {});
+    return true;
+  }, {
+    readOnly: true,
+    button: '#sfwToggleBtn',
+    silentAbort: false,
+    fallback: false,
+    unavailable: {
+      onHit: () => { state.sfwUnavailable = true; syncSfwToggleButton(); },
+      msg: t('当前后端暂未启用安全模式'),
+    },
+    errorToast: err => t('切换安全模式失败：{detail}', { detail: errMsg(err) }),
+  });
+}
+
 export function applyMode(mode, options = {}) {
   const fromMode = state.mode;
   const isMoves = mode === 'moves';
-  const maintenanceBtn = $('#maintenanceBtn');
-  if (maintenanceBtn) {
-    maintenanceBtn.classList.toggle('active', isMoves);
-    maintenanceBtn.setAttribute('aria-pressed', String(isMoves));
-    maintenanceBtn.textContent = isMoves ? '浏览' : '维护';
-    maintenanceBtn.title = isMoves ? '浏览' : '维护';
+  const maintBtn = $('#maintenanceBtn');
+  if (maintBtn) {
+    setPressed(maintBtn, isMoves);
+    maintBtn.textContent = isMoves ? '浏览' : '维护';
+    maintBtn.title = isMoves ? '浏览' : '维护';
   }
   state.mode = mode;
   state.selectedIds.clear();
@@ -105,10 +215,10 @@ export function applyMode(mode, options = {}) {
   $('.toolbar').style.display = isMoves ? 'none' : '';
   const scrollTopBtn = $('#scrollTopBtn');
   if (scrollTopBtn) {
-    const activeScroller = isMoves ? $('#movePanel') : $('#gridContainer');
-    const showScrollTop = Boolean(activeScroller && activeScroller.scrollTop > 360);
-    scrollTopBtn.hidden = !showScrollTop;
-    scrollTopBtn.classList.toggle('visible', showScrollTop);
+    const scroller = isMoves ? $('#movePanel') : $('#gridContainer');
+    const show = Boolean(scroller && scroller.scrollTop > 360);
+    scrollTopBtn.hidden = !show;
+    scrollTopBtn.classList.toggle('visible', show);
   }
   $('#searchInput').disabled = isMoves;
   $('#searchOptionsBtn').disabled = isMoves;
@@ -119,130 +229,100 @@ export function applyMode(mode, options = {}) {
   renderArtistProfileLinks();
   renderLibraryEmptyState();
   if (isMoves) {
-    ensureMaintenanceEventsBound().catch(e => {
-      if (!isAbortError(e)) toast('维护页面刷新失败：' + (e.message || e), 'error');
-    });
+    ensureMaintenanceStyles()
+      .then(loaded => { if (loaded && state.mode === 'moves') requestAnimationFrame(syncMaintenanceTabsEdge); })
+      .catch(toastMaintenanceRefreshError);
+    ensureMaintenanceEventsBound().catch(toastMaintenanceRefreshError);
     abortItemsLoad();
     setMaintenanceView(state.maintenanceView || 'overview');
-    if (!options?.skipLoad) {
-      loadMoveWorkbench().catch(e => {
-        if (!isAbortError(e)) toast('维护页面刷新失败：' + (e.message || e), 'error');
-      });
-    }
+    if (!options?.skipLoad) loadMoveWorkbench().catch(toastMaintenanceRefreshError);
     startMaintenanceAutoRefresh();
-  } else {
-    stopMaintenanceAutoRefresh();
-    renderSidebar();
-    if (!options?.skipLoad) {
-      loadItemsPreservingDepth().then(() => {
-        logModeChangeLayout({from_mode: fromMode, to_mode: mode});
-      }).catch(e => {
+    return;
+  }
+  stopMaintenanceAutoRefresh();
+  renderSidebar();
+  if (!options?.skipLoad) {
+    loadItemsPreservingDepth()
+      .then(() => logModeChangeLayout({ from_mode: fromMode, to_mode: mode }))
+      .catch(err => {
         toast('加载媒体失败', 'error');
         logUiAction('mode_change', collectUiLogContext({
-          from_mode: fromMode,
-          to_mode: mode,
-          error: e.message || String(e),
+          from_mode: fromMode, to_mode: mode, error: errMsg(err),
         }));
       });
-    }
   }
 }
 
-// One clear path for the typed query: Escape, the clear button, and any
-// future caller share the same reset so scope, selection and URL state stay
-// consistent. It only clears the search — filters, dates, tags and sort stay.
 function clearBrowseSearch(input) {
-  if (cancelPendingBrowseSearch) cancelPendingBrowseSearch();
+  cancelPendingBrowseSearch?.();
   if (input) input.value = '';
   state.search = '';
-  logUiAction('search_change', {search: '', scope: state.searchScope, target: state.searchTarget});
-  state.selectedIds.clear();
-  updateEditBar();
-  scrollToItemsTop();
-  syncBrowseUrl('push');
-  loadItems();
-}
-
-function isAbortError(error) {
-  return Boolean(error && (error.name === 'AbortError' || error.code === 20));
+  logUiAction('search_change', { search: '', scope: state.searchScope, target: state.searchTarget });
+  reloadBrowseItems();
 }
 
 function applyItemFilterControls() {
   const dateFrom = $('#itemDateFrom');
   const dateTo = $('#itemDateTo');
-  const invalid = dateFrom && dateTo && dateFrom.value && dateTo.value && dateFrom.value > dateTo.value;
-  if (dateFrom) dateFrom.setCustomValidity(invalid ? t('开始日期不能晚于结束日期') : '');
-  if (dateTo) dateTo.setCustomValidity(invalid ? t('结束日期不能早于开始日期') : '');
-  if (invalid) {
-    if (dateFrom) dateFrom.reportValidity();
-    return;
-  }
+  const invalid = Boolean(dateFrom?.value && dateTo?.value && dateFrom.value > dateTo.value);
+  dateFrom?.setCustomValidity(invalid ? t('开始日期不能晚于结束日期') : '');
+  dateTo?.setCustomValidity(invalid ? t('结束日期不能早于开始日期') : '');
+  if (invalid) { dateFrom?.reportValidity(); return; }
   const sortEl = $('#itemSort');
   if (sortEl) state.itemSort = sortEl.value;
+  state.randomSeed = state.itemSort === 'random' ? generateRandomSeed() : '';
   state.itemDateFrom = dateFrom ? dateFrom.value : '';
   state.itemDateTo = dateTo ? dateTo.value : '';
-  if (state.itemDateFrom || state.itemDateTo) {
-    state.itemUndatedOnly = false;
-  }
+  if (state.itemDateFrom || state.itemDateTo) state.itemUndatedOnly = false;
   saveItemSort(state.itemSort);
   saveItemDates(state.itemDateFrom, state.itemDateTo);
   syncItemFilterControls();
   renderFolderTree();
-  state.selectedIds.clear();
-  updateEditBar();
-  scrollToItemsTop();
-  syncBrowseUrl('push');
-  loadItems();
+  reloadBrowseItems();
 }
 
 function logModeChangeLayout(data = {}) {
-  const restore = data.restore || {};
+  const r = data.restore || {};
+  const round = v => (v == null ? null : Math.round(v));
   logUiAction('mode_change', collectUiLogContext({
     from_mode: data.from_mode || '',
     to_mode: data.to_mode || state.mode,
     seq: data.seq ?? null,
-    first_visible_id: restore.first_visible_id ?? null,
-    before_top: restore.before_top == null ? null : Math.round(restore.before_top),
-    after_top: restore.after_top == null ? null : Math.round(restore.after_top),
-    top_delta: restore.top_delta == null ? null : Math.round(restore.top_delta),
-    grid_scroll_top: restore.grid_scroll_top ?? ($('#gridContainer') ? Math.round($('#gridContainer').scrollTop) : 0),
-    edit_bar_height: restore.edit_bar_height ?? ($('#editBar') ? Math.round($('#editBar').getBoundingClientRect().height) : 0),
-    restored: Boolean(restore.restored),
-    stale: Boolean(restore.stale),
-    scroll_source: restore.scroll_source || '',
+    first_visible_id: r.first_visible_id ?? null,
+    before_top: round(r.before_top),
+    after_top: round(r.after_top),
+    top_delta: round(r.top_delta),
+    grid_scroll_top: r.grid_scroll_top
+      ?? ($('#gridContainer') ? Math.round($('#gridContainer').scrollTop) : 0),
+    edit_bar_height: r.edit_bar_height
+      ?? ($('#editBar') ? Math.round($('#editBar').getBoundingClientRect().height) : 0),
+    restored: Boolean(r.restored),
+    stale: Boolean(r.stale),
+    scroll_source: r.scroll_source || '',
   }));
 }
 
-export async function refreshCurrentView({reason = 'manual'} = {}) {
+export async function refreshCurrentView({ reason = 'manual' } = {}) {
   const currentArtistId = state.currentArtist ? state.currentArtist.id : null;
-  // selectArtist bumps artistLoadSeq but not scanRefreshSeq: watch both so a
-  // user switching artists mid-refresh can never be overwritten back to the
-  // previous artist's state or URL.
-  const artistLoadSeqAtStart = Number(state.artistLoadSeq || 0);
-  const artistChanged = () => Number(state.artistLoadSeq || 0) !== artistLoadSeqAtStart;
-  const hadNoArtistsBeforeRefresh = state.artists.length === 0;
+  const artistSeqStart = Number(state.artistLoadSeq || 0);
+  const artistChanged = () => Number(state.artistLoadSeq || 0) !== artistSeqStart;
+  const hadNoArtists = state.artists.length === 0;
   const activeFolder = state.activeFolder;
-  const currentMode = state.mode;
   const maintenanceView = state.maintenanceView;
-  const gridScrollAnchor = captureGridScrollAnchor();
+  const gridAnchor = captureGridScrollAnchor();
   const seq = nextRequestSeq('scanRefreshSeq');
   await loadArtists();
   if (!isCurrentRequestSeq('scanRefreshSeq', seq) || artistChanged()) return seq;
   if (state.mode === 'moves') {
     setMaintenanceView(state.maintenanceView || maintenanceView || 'overview');
-    await loadMoveWorkbench({preserveScroll: true});
-    logUiAction('refresh_current_view', {reason, mode: 'moves'});
+    await loadMoveWorkbench({ preserveScroll: true });
+    logUiAction('refresh_current_view', { reason, mode: 'moves' });
     return seq;
   }
-  const shouldAutoSelectFirstScannedArtist =
-    reason === 'scan_complete' &&
-    state.browseUrlRestored &&
-    !currentArtistId &&
-    hadNoArtistsBeforeRefresh &&
-    state.artists.length > 0;
-  if (shouldAutoSelectFirstScannedArtist) {
-    await selectArtist(state.artists[0].id, {history: 'replace'});
-    logUiAction('refresh_current_view', {reason, auto_selected_artist: true});
+  if (reason === 'scan_complete' && state.browseUrlRestored && !currentArtistId
+      && hadNoArtists && state.artists.length > 0) {
+    await selectArtist(state.artists[0].id, { history: 'replace' });
+    logUiAction('refresh_current_view', { reason, auto_selected_artist: true });
     return seq;
   }
   if (currentArtistId) {
@@ -250,7 +330,7 @@ export async function refreshCurrentView({reason = 'manual'} = {}) {
     if (!state.currentArtist) {
       clearUI();
       syncBrowseUrl('replace');
-      logUiAction('refresh_current_view', {reason, artist_missing: true});
+      logUiAction('refresh_current_view', { reason, artist_missing: true });
       return seq;
     }
     state.activeFolder = activeFolder;
@@ -260,84 +340,59 @@ export async function refreshCurrentView({reason = 'manual'} = {}) {
       API.get(`/api/folders?artist_id=${currentArtistId}`),
     ]);
     if (!isCurrentRequestSeq('scanRefreshSeq', seq) || artistChanged() || state.mode === 'moves') return seq;
-    state.stats = stats;
-    state.tags = tags;
-    state.folders = folders;
+    Object.assign(state, { stats, tags, folders });
     renderSidebar();
     renderFolderTree();
     renderEditTagPicker();
     renderToolbar();
-    // After a finished scan, make newly scanned files visible on the first
-    // implicit browse page: without an explicit sort or date range, switch the
-    // implicit date_desc order to scanned_desc and mark it explicit so the
-    // 全部 badge reflects the actual order. Explicit sorts and any scoped
-    // browse state (folder, tag/role, search, duplicates) remain untouched.
-    if (reason === 'scan_complete' && !state.itemSortExplicit && state.itemSort === 'date_desc' &&
-        !state.itemDateFrom && !state.itemDateTo && !state.itemUndatedOnly &&
-        !state.activeFolder && !state.activeRole && !state.activeMedia && !state.search && !state.duplicatesOnly) {
+    if (reason === 'scan_complete' && !state.itemSortExplicit && state.itemSort === 'date_desc'
+        && !state.itemDateFrom && !state.itemDateTo && !state.itemUndatedOnly && !state.activeFolder
+        && !state.activeRole && !(state.selectedTags?.length) && !state.activeMedia
+        && !state.search && !state.duplicatesOnly) {
       state.itemSort = 'scanned_desc';
       state.itemSortExplicit = true;
       syncItemFilterControls();
     }
     await loadItemsPreservingDepth();
     if (artistChanged()) return seq;
-    restoreGridScrollAnchor(gridScrollAnchor);
+    restoreGridScrollAnchor(gridAnchor);
   } else if (isGlobalSearchActive()) {
-    // A global search renders a grid with no artist selected, so a finished
-    // scan has to reload it too. Without this the 扫描完成 toast fired and the
-    // new or renamed files never appeared until the search changed or the page
-    // was reloaded.
     await loadItemsPreservingDepth();
     if (artistChanged()) return seq;
-    restoreGridScrollAnchor(gridScrollAnchor);
+    restoreGridScrollAnchor(gridAnchor);
   }
   if (artistChanged()) return seq;
   syncBrowseUrl('replace');
-  logUiAction('refresh_current_view', {reason});
+  logUiAction('refresh_current_view', { reason });
   return seq;
 }
 
-// Late imports closing the events <-> router cycle.
-import { selectArtist } from './router.js';
-import { clearUI } from './views/sidebar.js';
-
-// The all/duplicates views change as scan candidates finish hashing. Poll
-// /api/hash/status while the user is looking at either view and silently
-// reload it when progress moves; refreshCurrentView keeps scroll anchored.
-let duplicatesViewRefreshTimer = null;
-
 export function duplicatesViewRefreshEligible() {
-  if (state.mode !== 'browse') return false;
-  if (document.hidden) return false;
+  if (state.mode !== 'browse' || document.hidden) return false;
   const lightbox = $('#lightbox');
-  if (lightbox && lightbox.style && lightbox.style.display && lightbox.style.display !== 'none') return false;
+  if (lightbox?.style?.display && lightbox.style.display !== 'none') return false;
   return isDuplicateFilesScopeActive();
 }
 
 export function hashProgressFingerprint(status) {
-  const items = status.items || {};
-  const candidates = status.scan_candidates || {};
-  return [
-    items.pending, items.processing, items.done, items.error,
-    candidates.pending, candidates.processing, candidates.done, candidates.error,
-  ].join('/');
+  const i = status.items || {};
+  const c = status.scan_candidates || {};
+  return [i.pending, i.processing, i.done, i.error, c.pending, c.processing, c.done, c.error].join('/');
 }
 
-function hashCheckHasWork(status) {
-  const items = status.items || {};
-  const candidates = status.scan_candidates || {};
-  return Boolean(
-    Number(items.remaining || 0) + Number(candidates.remaining || 0) > 0
-    || (status.worker && status.worker.thread_alive)
-  );
-}
+const hashCheckHasWork = status => Boolean(
+  Number(status.items?.remaining || 0) + Number(status.scan_candidates?.remaining || 0) > 0
+  || status.worker?.thread_alive,
+);
 
 export function scheduleDuplicatesViewRefresh(delay) {
   if (duplicatesViewRefreshTimer) clearTimeout(duplicatesViewRefreshTimer);
   const fallback = duplicatesViewRefreshEligible()
-    ? DUPLICATES_VIEW_ACTIVE_REFRESH_MS
-    : DUPLICATES_VIEW_IDLE_REFRESH_MS;
-  duplicatesViewRefreshTimer = setTimeout(refreshDuplicatesViewAutomatically, delay != null ? delay : fallback);
+    ? DUPLICATES_VIEW_ACTIVE_REFRESH_MS : DUPLICATES_VIEW_IDLE_REFRESH_MS;
+  duplicatesViewRefreshTimer = setTimeout(refreshDuplicatesViewAutomatically, delay ?? fallback);
+  if (duplicatesViewRefreshTimer && typeof duplicatesViewRefreshTimer.unref === 'function') {
+    duplicatesViewRefreshTimer.unref();
+  }
 }
 
 export async function refreshDuplicatesViewAutomatically() {
@@ -349,147 +404,351 @@ export async function refreshDuplicatesViewAutomatically() {
   state.duplicatesRefreshInFlight = true;
   let delay = DUPLICATES_VIEW_IDLE_REFRESH_MS;
   try {
-    const status = await API.get('/api/hash/status', {priority: 'low'});
+    const status = await API.get('/api/hash/status', { priority: 'low' });
     if (!duplicatesViewRefreshEligible()) return;
     delay = hashCheckHasWork(status) ? DUPLICATES_VIEW_ACTIVE_REFRESH_MS : DUPLICATES_VIEW_IDLE_REFRESH_MS;
-    const fingerprint = hashProgressFingerprint(status);
-    if (state.duplicatesRefreshFingerprint !== null && fingerprint !== state.duplicatesRefreshFingerprint) {
-      await refreshCurrentView({reason: 'duplicates_hash_progress'});
+    const fp = hashProgressFingerprint(status);
+    if (state.duplicatesRefreshFingerprint !== null && fp !== state.duplicatesRefreshFingerprint) {
+      await refreshCurrentView({ reason: 'duplicates_hash_progress' });
     }
-    state.duplicatesRefreshFingerprint = fingerprint;
+    state.duplicatesRefreshFingerprint = fp;
     state.duplicatesRefreshFailures = 0;
-  } catch (e) {
+  } catch (err) {
     state.duplicatesRefreshFailures += 1;
-    if (state.duplicatesRefreshFailures === 3) {
-      toast('重复文件自动刷新失败，稍后会继续尝试', 'error');
-    }
-    logUiAction('duplicates_refresh_failed', collectUiLogContext({error: e.message || String(e)}));
+    if (state.duplicatesRefreshFailures === 3) toast('重复文件自动刷新失败，稍后会继续尝试', 'error');
+    logUiAction('duplicates_refresh_failed', collectUiLogContext({ error: errMsg(err) }));
   } finally {
     state.duplicatesRefreshInFlight = false;
     scheduleDuplicatesViewRefresh(delay);
   }
 }
 
-
-
-export function bindEvents() {
-  $('#mobileHeaderToggle').addEventListener('click', toggleMobileHeaderTools);
-  syncMobileHeaderTools();
-  syncSearchOptionsControl();
-  $('#editModeBtn').addEventListener('click', () => {
-    if (state.editMode || state.selectedIds.size > 0) {
-      setEditMode(false);
-    } else {
-      setEditMode(true);
+function bindLazyModalBtn(sel, loader, fnName, { getArgs, unavailableMsg, errorMsg }) {
+  bindOn(sel, 'click', async () => {
+    try {
+      const mod = await loader();
+      if (typeof mod?.[fnName] === 'function') await mod[fnName](getArgs ? getArgs() : undefined);
+      else if (unavailableMsg) toast(unavailableMsg, 'info');
+    } catch {
+      toast(errorMsg, 'error');
     }
   });
+}
+
+function bindSearchTargetToggle(sel, targetMode) {
+  bindOn(sel, 'change', e => {
+    const prev = state.searchTarget;
+    setSearchTarget(e.target.checked ? targetMode : 'all');
+    if (state.searchTarget === prev) return;
+    logUiAction('search_change', { search: state.search, scope: state.searchScope, target: state.searchTarget });
+    if (!state.search.trim()) { syncBrowseUrl('replace'); return; }
+    reloadBrowseItems();
+  });
+}
+
+function bindOnceChange(sel, handler) {
+  const el = $(sel);
+  if (!el || el.dataset?.bound === '1') return;
+  if (el.dataset) el.dataset.bound = '1';
+  el.addEventListener('change', () => handler(el));
+}
+
+async function openHelpOrGuide() {
+  try {
+    const mod = await import('./views/shortcuts.js');
+    if (typeof mod?.openShortcutsDialog === 'function') { await mod.openShortcutsDialog(); return; }
+  } catch {}
+  const dlg = $('#maintenanceGuideDialog');
+  if (typeof dlg?.showModal === 'function') { if (!dlg.open) dlg.showModal(); }
+  else openMaintenanceGuideDialog().catch(() => {});
+}
+
+function trapModalTab(e) {
+  const root = state.filterDrawerOpen ? $('#filterSidebar') : (isLightboxOpen() ? $('#lightbox') : null);
+  if (!root) return;
+  const focusables = [...root.querySelectorAll(FOCUSABLE_SEL)]
+    .filter(el => !el.hasAttribute('inert') && el.offsetParent !== null);
+  if (!focusables.length) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if ((!e.shiftKey && document.activeElement === last) || !root.contains(document.activeElement)) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
+function bindGlobalShortcuts() {
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Control' || e.key === 'Meta') state.selectionModifierDown = true;
+    if (e.key === 'Escape' && closeTopmostOverlay()) {
+      e.preventDefault();
+      e.stopImmediatePropagation?.();
+    }
+    const noMod = !e.ctrlKey && !e.metaKey && !e.altKey;
+    const ctrlOrMeta = (e.ctrlKey || e.metaKey) && !e.altKey;
+    const canGlobal = !isTextInputFocused() && !globalDeleteShortcutBlocked();
+    const canBrowse = state.mode !== 'moves' && canGlobal;
+    const hasSelected = state.selectedIds.size > 0;
+    const focusSearch = () => {
+      const input = $('#searchInput');
+      if (input && !input.disabled) { e.preventDefault(); input.focus(); input.select?.(); }
+    };
+
+    if ((e.key === 't' || e.key === 'T') && noMod && canGlobal) { e.preventDefault(); toggleTheme(); }
+    if ((e.key === 'k' || e.key === 'K') && ctrlOrMeta && !isLightboxOpen() && canGlobal) focusSearch();
+    if (e.key === '/' && noMod && !e.shiftKey && canBrowse) focusSearch();
+    if ((e.key === 'e' || e.key === 'E') && noMod && !e.shiftKey && canBrowse) {
+      e.preventDefault();
+      setEditMode(!(state.editMode || hasSelected));
+    }
+    if ((e.key === 'a' || e.key === 'A') && ctrlOrMeta && canBrowse) {
+      const btn = $('#editSelectAllBtn');
+      if (typeof btn?.click === 'function' && (state.editMode || hasSelected || state.allItems?.length > 0)) {
+        e.preventDefault();
+        btn.click();
+      }
+    }
+    if ((e.key === 'Delete' || e.key === 'Backspace') && noMod && canBrowse && hasSelected && !state.readOnlyMode) {
+      e.preventDefault();
+      deleteSelectedMediaItems();
+    }
+    if ((e.key === 'f' || e.key === 'F') && noMod && !e.shiftKey && canBrowse
+        && hasSelected && state.currentArtist && !state.readOnlyMode) {
+      e.preventDefault();
+      openItemMoveFolderDialog();
+    }
+    if ((e.key === 'd' || e.key === 'D') && e.shiftKey && noMod && canBrowse
+        && hasSelected && state.currentArtist && !state.readOnlyMode) {
+      e.preventDefault();
+      repeatLastBundleSelectedItems();
+    }
+    if ((e.key === 'z' || e.key === 'Z') && ctrlOrMeta && !e.shiftKey && canGlobal && getUndoStack().length > 0) {
+      e.preventDefault();
+      undoLastAction();
+    }
+    if (e.key === '?' && noMod && canGlobal) { e.preventDefault(); openHelpOrGuide(); }
+    if (e.key === 'Tab' && !hasOpenModalDialog()) trapModalTab(e);
+  });
+  document.addEventListener('keyup', e => {
+    if (e.key === 'Control' || e.key === 'Meta') state.selectionModifierDown = e.ctrlKey || e.metaKey;
+  });
+  window.addEventListener('blur', () => { state.selectionModifierDown = false; });
+}
+
+function bindLightboxControls() {
+  bindOn('#lightbox', 'click', e => {
+    if (consumeLightboxJustPanned()) return;
+    const closeBtn = e.target instanceof Element ? e.target.closest('.close') : null;
+    if (e.target === $('#lightbox') || e.target === $('#lightboxStage')
+        || (closeBtn && $('#lightbox').contains(closeBtn))) {
+      if (!closeBtn && closeLightboxInlineEditors()) return;
+      closeLightbox();
+    }
+  });
+  bindOn('#lightbox', 'wheel', onLightboxWheel, { passive: false });
+  const lightboxImg = $('#lightboxImg');
+  lightboxImg.addEventListener('dragstart', e => e.preventDefault());
+  for (const target of [lightboxImg, $('#lightboxStage')]) {
+    if (!target) continue;
+    target.addEventListener('pointerdown', startLightboxPan);
+    target.addEventListener('pointermove', moveLightboxPan);
+    target.addEventListener('pointerup', stopLightboxPan);
+    target.addEventListener('pointercancel', stopLightboxPan);
+  }
+  lightboxImg.addEventListener('dblclick', e => {
+    e.stopPropagation();
+    setLightboxZoom(state.lightboxZoom > 1 ? 1 : LIGHTBOX_DOUBLE_CLICK_ZOOM);
+  });
+  bindClicks({
+    '#lightboxDownloadBtn': e => e.stopPropagation(),
+    '#lightboxFavoriteBtn': e => {
+      e.stopPropagation();
+      const favId = parseInt(e.currentTarget.dataset.favorite, 10);
+      toggleItemFavorite(itemsByIdMap().get(favId) || (state.allItems || []).find(r => r.id === favId));
+    },
+    '#lightboxDeleteBtn': e => { e.stopPropagation(); onLightboxDelete($('#lightboxDeleteBtn')); },
+    '#lightboxInfoToggleBtn': e => { e.stopPropagation(); toggleLightboxCaption(); },
+    '#lightbox .prev': e => { e.stopPropagation(); moveLightbox(-1); },
+    '#lightbox .next': e => { e.stopPropagation(); moveLightbox(1); },
+  });
+}
+
+function bindBrowseSearchAndPicker() {
+  let artistComposing = false;
+  bindOn('#artistSearch', 'focus', e => { e.target.select(); renderArtistDropdown(''); });
+  bindOn('#artistSearch', 'compositionstart', () => { artistComposing = true; });
+  bindOn('#artistSearch', 'compositionend', e => {
+    artistComposing = false;
+    renderArtistDropdown(e.target.value);
+  });
+  bindOn('#artistSearch', 'input', e => {
+    if (!artistComposing && !e.isComposing) renderArtistDropdown(e.target.value);
+  });
+  bindOn('#artistSearch', 'keydown', e => handleComboboxKeydown(e, {
+    isOpen: () => $('#artistDropdown')?.classList.contains('open'),
+    onMove: step => moveArtistDropdownActive(step),
+    onMoveEdge: toEnd => moveArtistDropdownToEdge(toEnd),
+    onSelect: () => { selectFirstArtistResult(); return true; },
+    onClose: closeArtistDropdown,
+  }, { selectOnlyWhenOpen: true }));
+  const artistPicker = $('#artistPicker');
+  if (artistPicker) {
+    let pointerIn = false;
+    artistPicker.addEventListener('pointerdown', () => { pointerIn = true; });
+    window.addEventListener('pointerup', () => { if (pointerIn) setTimeout(() => { pointerIn = false; }, 0); });
+    window.addEventListener('pointercancel', () => { pointerIn = false; });
+    artistPicker.addEventListener('focusout', e => {
+      const next = e.relatedTarget;
+      if ((next instanceof Element && artistPicker.contains(next)) || (next == null && pointerIn)) return;
+      closeArtistDropdown();
+    });
+  }
+
+  let searchComposing = false;
+  const applySearch = debounce(e => {
+    if (e?.isComposing || searchComposing) return;
+    const input = e?.target || $('#searchInput');
+    if (!input || input.value === state.search) return;
+    state.search = input.value;
+    logUiAction('search_change', { search: state.search, scope: state.searchScope, target: state.searchTarget });
+    reloadBrowseItems();
+  }, 300);
+  cancelPendingBrowseSearch = () => applySearch.cancel();
+  $('#searchInput').addEventListener('input', syncClearSearch);
+  $('#searchInput').addEventListener('compositionstart', () => { searchComposing = true; applySearch.cancel(); });
+  $('#searchInput').addEventListener('input', e => { if (!e.isComposing && !searchComposing) applySearch(e); });
+  $('#searchInput').addEventListener('compositionend', e => {
+    searchComposing = false;
+    syncClearSearch();
+    applySearch(e);
+  });
+  $('#searchInput').addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229 || e.key !== 'Escape') return;
+    e.stopPropagation();
+    if (e.target.value) { e.preventDefault(); clearBrowseSearch(e.target); }
+    else e.target.blur();
+  });
+}
+
+export function bindEvents() {
+  syncMobileHeaderTools();
+  if ($('#sidebarRailToggleBtn')) syncSidebarRailCollapsed();
+  syncSearchOptionsControl();
   syncEditModeButton();
-  $('#mobileFilterBtn').addEventListener('click', openFilterDrawer);
-  $('#filterBackdrop').addEventListener('click', closeFilterDrawer);
-  $('#filterDrawerClose').addEventListener('click', closeFilterDrawer);
   bindSidebarResize();
   bindSidebarTagResize();
   bindSidebarSectionToggles();
   bindMobileColumnToggle();
-  const cardRatioEl = $('#cardRatioSelect');
-  if (cardRatioEl) {
-    cardRatioEl.addEventListener('change', () => {
-      setCardRatio(cardRatioEl.value, true);
-    });
-  }
-  const themeToggleEl = $('#themeToggleBtn');
-  if (themeToggleEl) {
-    themeToggleEl.addEventListener('click', () => {
-      toggleTheme();
-    });
-  }
-  const themeModeEl = $('#themeModeSelect');
-  if (themeModeEl) {
-    themeModeEl.addEventListener('change', () => {
-      setThemeMode(themeModeEl.value, true);
-    });
-  }
+  bindOnceChange('#cardRatioSelect', el => setCardRatio(el.value, true));
+  bindOnceChange('#themeModeSelect', el => setThemeMode(el.value, true));
   syncItemFilterControls();
-  $('#mediaFilter').addEventListener('change', e => selectMediaFilter(e.target.value));
+
   const tagSortEl = $('#tagSort');
   if (tagSortEl) {
     tagSortEl.value = getSavedTagSort();
-    tagSortEl.addEventListener('change', () => {
-      saveTagSort(tagSortEl.value);
-      renderSidebar();
-    });
+    tagSortEl.addEventListener('change', () => { saveTagSort(tagSortEl.value); renderSidebar(); });
   }
-  $('#tagFilterReset').addEventListener('click', () => selectBrowseRole(null));
+  bindOn('#mediaFilter', 'change', e => selectMediaFilter(e.target.value));
+  bindOn('#itemSort', 'change', () => { state.itemSortExplicit = true; applyItemFilterControls(); });
+  bindOn('#itemDateFrom', 'change', applyItemFilterControls);
+  bindOn('#itemDateTo', 'change', applyItemFilterControls);
   bindSidebarSearchInputs();
-  const tagCrossArtistBtn = $('#tagCrossArtistBtn');
-  if (tagCrossArtistBtn) {
-    tagCrossArtistBtn.addEventListener('click', () => {
-      if (tagCrossArtistBtn.dataset.tagName) {
-        selectGlobalBrowse({tagName: tagCrossArtistBtn.dataset.tagName});
-      }
-    });
-  }
-  const emptyGlobalFavoritesBtn = $('#emptyGlobalFavoritesBtn');
-  if (emptyGlobalFavoritesBtn) {
-    emptyGlobalFavoritesBtn.addEventListener('click', () => {
-      selectGlobalBrowse({role: BROWSE_KINDS.favorites});
-    });
-  }
-  const itemSortEl = $('#itemSort');
-  if (itemSortEl) {
-    itemSortEl.addEventListener('change', () => {
-      state.itemSortExplicit = true;
-      applyItemFilterControls();
-    });
-  }
-  const itemDateFromEl = $('#itemDateFrom');
-  if (itemDateFromEl) itemDateFromEl.addEventListener('change', applyItemFilterControls);
-  const itemDateToEl = $('#itemDateTo');
-  if (itemDateToEl) itemDateToEl.addEventListener('change', applyItemFilterControls);
-  const itemUndatedBtn = $('#itemUndatedBtn');
-  if (itemUndatedBtn) itemUndatedBtn.addEventListener('click', toggleUndatedFilter);
-  const itemDateResetEl = $('#itemDateReset');
-  if (itemDateResetEl) {
-    itemDateResetEl.addEventListener('click', () => {
-      state.itemDateFrom = '';
-      state.itemDateTo = '';
-      state.itemUndatedOnly = false;
+
+  bindClicks({
+    '#mobileHeaderToggle': toggleMobileHeaderTools,
+    '#sidebarRailToggleBtn': toggleSidebarRailCollapsed,
+    '#editModeBtn': () => setEditMode(!(state.editMode || state.selectedIds.size > 0)),
+    '#mobileFilterBtn': openFilterDrawer,
+    '#filterBackdrop': closeFilterDrawer,
+    '#filterDrawerClose': closeFilterDrawer,
+    '#themeToggleBtn': () => toggleTheme(),
+    '#tagFilterReset': () => selectBrowseRole(null),
+    '#tagCrossArtistBtn': () => {
+      const tagName = $('#tagCrossArtistBtn')?.dataset?.tagName;
+      if (tagName) selectGlobalBrowse({ tagName });
+    },
+    '#emptyGlobalFavoritesBtn': () => selectGlobalBrowse({ role: BROWSE_KINDS.favorites }),
+    '#itemUndatedBtn': toggleUndatedFilter,
+    '#itemDateReset': () => {
+      Object.assign(state, { itemDateFrom: '', itemDateTo: '', itemUndatedOnly: false });
       saveItemDates('', '');
-      // A range error reported earlier otherwise stays on the inputs: the
-      // fields are cleared here rather than through `applyItemFilterControls`,
-      // so its `setCustomValidity('')` never runs and both stay `:invalid`.
-      for (const id of ['#itemDateFrom', '#itemDateTo']) {
-        const el = $(id);
-        if (el) el.setCustomValidity('');
-      }
+      for (const id of ['#itemDateFrom', '#itemDateTo']) $(id)?.setCustomValidity('');
       syncItemFilterControls();
-      state.selectedIds.clear();
-      updateEditBar();
-      scrollToItemsTop();
+      reloadBrowseItems();
+    },
+    '#clearSearchBtn': () => { const input = $('#searchInput'); clearBrowseSearch(input); input?.focus?.(); },
+    '#searchOptionsBtn': e => { e.stopPropagation(); toggleSearchOptions(); },
+    '#sfwToggleBtn': () => toggleSfwMode(),
+    '#editCompareBtn': () => openCompareForSelectedItems(),
+    '#editAddToPoolBtn': () => openPoolsForSelectedItems(),
+    '#editOpenReaderBtn': () => openReaderForEditContext(),
+    '#maintenanceBtn': () => {
+      const next = state.mode === 'moves' ? 'browse' : 'moves';
+      if (next === 'moves') setEditMode(false);
+      applyMode(next);
       syncBrowseUrl('push');
-      loadItems();
-    });
-  }
+    },
+    '#browseReturnBtn': () => {
+      const target = state.returnToView || 'downloads';
+      state.returnToView = null;
+      state.maintenanceView = target;
+      updateBrowseReturnButton();
+      applyMode('moves');
+      setMaintenanceView(target);
+      syncBrowseUrl('push');
+    },
+    '#emptySelectArtistBtn': e => { e.preventDefault(); e.stopPropagation(); focusArtistPicker(); },
+    '#scanBtn': startFullScan,
+    '#emptyScanBtn': startFullScan,
+  });
+
+  const loadPoolsMod = () => import('./views/pools.js');
+  bindLazyModalBtn('#activityCenterBtn', () => import('./views/activity_drawer.js'), 'toggleActivityDrawer', {
+    errorMsg: t('打开后台任务中心失败'),
+  });
+  bindLazyModalBtn('#coverWallBtn', () => import('./views/cover_wall.js'), 'openCoverWallModal', {
+    getArgs: () => ({
+      onSelectArtist: a => {
+        const id = a && typeof a === 'object' ? (a.id ?? a.artist_id) : a;
+        if (id != null) selectArtist(id);
+      },
+    }),
+    unavailableMsg: t('画师封面墙模块暂不可用'),
+    errorMsg: t('画师封面墙加载失败'),
+  });
+  bindLazyModalBtn('#poolsModalBtn', loadPoolsMod, 'openPoolsModal', {
+    getArgs: () => ({
+      onSelectPool: selectPool,
+      selectedItemIds: Array.from(state.selectedIds || []).map(Number).filter(Number.isFinite),
+    }),
+    unavailableMsg: t('虚拟画集模块暂不可用'),
+    errorMsg: t('虚拟画集模块加载失败'),
+  });
+  bindLazyModalBtn('#advancedFilterBtn', loadPoolsMod, 'openAdvancedFilterModal', {
+    getArgs: () => ({ currentFilters: getCurrentAdvancedFilters(), onApply: f => applyAdvancedFilters(f || {}) }),
+    unavailableMsg: t('高级筛选模块暂不可用'),
+    errorMsg: t('高级筛选加载失败'),
+  });
+  bindLazyModalBtn('#tagTaxonomyBtn', loadPoolsMod, 'openTagTaxonomyModal', {
+    getArgs: () => ({ onChanged: () => { refreshCurrentView({ reason: 'taxonomy_changed' }).catch(() => {}); } }),
+    unavailableMsg: t('标签本体管理模块暂不可用'),
+    errorMsg: t('标签本体管理加载失败'),
+  });
+
   window.addEventListener('popstate', restoreBrowseUrl);
   bindLightboxVideoDiagnostics();
-  // Seed the viewport layout tracker once at boot: a resize that crosses the
-  // 768px breakpoint must re-render the browse grid into the other engine,
-  // which requires knowing the viewport the page was rendered in.
   onViewportLayoutChange();
-  let windowResizeRaf = 0;
+  let resizeRaf = 0;
   window.addEventListener('resize', () => {
-    if (windowResizeRaf) return;
-    windowResizeRaf = requestAnimationFrame(() => {
-      windowResizeRaf = 0;
+    if (resizeRaf) return;
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = 0;
       setSidebarWidth(state.sidebarWidth, false);
       scheduleJustifiedRelayout();
       onViewportLayoutChange();
     });
   });
-  // Language switches re-render only the stateful widgets whose text is
-  // generated from state (counts, empty states, filter labels). Card tooltips
-  // and static shell text are patched in place by i18n itself, so the grid is
-  // deliberately not rebuilt — loaded thumbnails must survive a switch.
   window.addEventListener('gallery:lang', () => {
     updateEditBar();
     renderSidebar();
@@ -498,297 +757,94 @@ export function bindEvents() {
     renderArtistLinks();
     renderArtistProfileLinks();
     renderLibraryEmptyState();
+    syncSfwToggleButton();
+    syncSidebarRailCollapsed();
+    notifyActivityStateChange();
     if (!$('#artistDropdown')?.classList.contains('open') && document.activeElement !== $('#artistSearch')) {
       setArtistSearchLabel();
     }
     if (state.mode === 'moves') {
-      refreshActiveMaintenanceView({preserveScroll: true, reason: 'lang'}).catch(() => {});
+      refreshActiveMaintenanceView({ preserveScroll: true, reason: 'lang' }).catch(() => {});
     }
   });
-  let artistSearchComposing = false;
-  $('#artistSearch').addEventListener('focus', e => {
-    e.target.select();
-    renderArtistDropdown('');
-  });
-  $('#artistSearch').addEventListener('compositionstart', () => {
-    artistSearchComposing = true;
-  });
-  $('#artistSearch').addEventListener('compositionend', e => {
-    artistSearchComposing = false;
-    renderArtistDropdown(e.target.value);
-  });
-  $('#artistSearch').addEventListener('input', e => {
-    if (artistSearchComposing || e.isComposing) return;
-    renderArtistDropdown(e.target.value);
-  });
-  $('#artistSearch').addEventListener('keydown', e => {
-    handleComboboxKeydown(e, {
-      isOpen: () => $('#artistDropdown')?.classList.contains('open'),
-      onMove: step => moveArtistDropdownActive(step),
-      onMoveEdge: toEnd => moveArtistDropdownToEdge(toEnd),
-      onSelect: () => {
-        selectFirstArtistResult();
-        return true;
-      },
-      onClose: closeArtistDropdown,
-    }, { selectOnlyWhenOpen: true });
-  });
-  const artistPicker = $('#artistPicker');
-  if (artistPicker) {
-    let pointerInsideArtistPicker = false;
-    artistPicker.addEventListener('pointerdown', () => {
-      pointerInsideArtistPicker = true;
-    });
-    window.addEventListener('pointerup', () => {
-      if (!pointerInsideArtistPicker) return;
-      setTimeout(() => { pointerInsideArtistPicker = false; }, 0);
-    });
-    window.addEventListener('pointercancel', () => {
-      pointerInsideArtistPicker = false;
-    });
-    artistPicker.addEventListener('focusout', e => {
-      const next = e.relatedTarget;
-      if (next instanceof Element && artistPicker.contains(next)) return;
-      if (next == null && pointerInsideArtistPicker) return;
-      closeArtistDropdown();
-    });
-  }
-  $('#searchInput').addEventListener('input', syncClearSearch);
-  let searchComposing = false;
-  const applyDebouncedBrowseSearch = debounce(e => {
-    if ((e && e.isComposing) || searchComposing) return;
-    const input = (e && e.target) || $('#searchInput');
-    if (!input) return;
-    // A clear that landed while this debounce was pending (Escape, the clear
-    // button) already loaded the empty query; a same-value run is a duplicate.
-    if (input.value === state.search) return;
-    state.search = input.value;
-    logUiAction('search_change', {search: state.search, scope: state.searchScope, target: state.searchTarget});
-    state.selectedIds.clear();
-    updateEditBar();
-    scrollToItemsTop();
-    syncBrowseUrl('push');
-    loadItems();
-  }, 300);
-  cancelPendingBrowseSearch = () => applyDebouncedBrowseSearch.cancel();
-  $('#searchInput').addEventListener('compositionstart', () => {
-    searchComposing = true;
-    applyDebouncedBrowseSearch.cancel();
-  });
-  $('#searchInput').addEventListener('input', e => {
-    if (e.isComposing || searchComposing) return;
-    applyDebouncedBrowseSearch(e);
-  });
-  $('#searchInput').addEventListener('compositionend', e => {
-    searchComposing = false;
-    syncClearSearch();
-    applyDebouncedBrowseSearch(e);
-  });
-  $('#searchInput').addEventListener('keydown', e => {
-    if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Escape') {
-      // The input owns this Escape; bubbling would reach the document-level
-      // overlay handler and silently clear the current selection.
-      e.stopPropagation();
-      if (e.target.value) {
-        e.preventDefault();
-        clearBrowseSearch(e.target);
-      } else {
-        e.target.blur();
-      }
-    }
-  });
-  const clearSearchBtn = $('#clearSearchBtn');
-  if (clearSearchBtn) {
-    clearSearchBtn.addEventListener('click', () => {
-      const input = $('#searchInput');
-      clearBrowseSearch(input);
-      if (input && typeof input.focus === 'function') input.focus();
-    });
-  }
-  $('#searchOptionsBtn').addEventListener('click', e => {
+
+  bindBrowseSearchAndPicker();
+
+  bindDelegated('#searchOptionsMenu', 'click', [['[data-search-scope]', (btn, e) => {
     e.stopPropagation();
-    toggleSearchOptions();
-  });
-  const searchOptionsMenu = $('#searchOptionsMenu');
-  if (searchOptionsMenu) {
-    searchOptionsMenu.addEventListener('click', e => {
-      const btn = e.target instanceof Element ? e.target.closest('[data-search-scope]') : null;
-      if (!btn || !searchOptionsMenu.contains(btn)) return;
-      e.stopPropagation();
-      const prevScope = state.searchScope;
-      setSearchScope(btn.dataset.searchScope);
-      if (state.searchScope === prevScope) return;
-      logUiAction('search_change', {search: state.search, scope: state.searchScope, target: state.searchTarget});
-      if (!state.search.trim()) {
-        syncBrowseUrl('replace');
-        return;
-      }
-      state.selectedIds.clear();
-      updateEditBar();
-      scrollToItemsTop();
-      syncBrowseUrl('push');
-      loadItems();
-    });
-  }
-  $('#tagsOnlyToggle').addEventListener('change', e => {
-    const prevTarget = state.searchTarget;
-    setSearchTarget(e.target.checked ? 'tags' : 'all');
-    if (state.searchTarget === prevTarget) return;
-    logUiAction('search_change', {search: state.search, scope: state.searchScope, target: state.searchTarget});
-    if (!state.search.trim()) {
-      syncBrowseUrl('replace');
-      return;
-    }
-    state.selectedIds.clear();
-    updateEditBar();
-    scrollToItemsTop();
+    const prev = state.searchScope;
+    setSearchScope(btn.dataset.searchScope);
+    if (state.searchScope === prev) return;
+    logUiAction('search_change', { search: state.search, scope: state.searchScope, target: state.searchTarget });
+    if (!state.search.trim()) { syncBrowseUrl('replace'); return; }
+    reloadBrowseItems();
+  }]]);
+  bindSearchTargetToggle('#tagsOnlyToggle', 'tags');
+  bindSearchTargetToggle('#metadataSearchToggle', 'metadata');
+  bindDelegated('#duplicateFilesToggle', 'click', [['[data-duplicates]', btn => {
+    const dup = btn.dataset.duplicates === 'duplicates';
+    if (state.duplicatesOnly === dup) return;
+    state.duplicatesOnly = dup;
+    updateDuplicateFilesButton();
+    reloadBrowseItems();
+  }]]);
+  bindDelegated('#archiveTriageToggle', 'click', [['[data-triage]', btn => {
+    const triage = btn.dataset.triage || 'all';
+    if (state.activeTriage === triage) return;
+    state.activeTriage = triage;
+    syncArchiveTriageToggle();
+    reloadBrowseItems();
+  }]]);
+  bindDelegated('#desktopViewToggle', 'click', [['button[data-view]', btn => {
+    $$('#desktopViewToggle button').forEach(b => setPressed(b, b === btn));
+    state.view = btn.dataset.view;
     syncBrowseUrl('push');
-    loadItems();
-  });
-  const duplicateFilesToggle = $('#duplicateFilesToggle');
-  if (duplicateFilesToggle) {
-    duplicateFilesToggle.addEventListener('click', e => {
-      const btn = e.target instanceof Element ? e.target.closest('[data-duplicates]') : null;
-      if (!btn || !duplicateFilesToggle.contains(btn)) return;
-      const duplicatesOnly = btn.dataset.duplicates === 'duplicates';
-      if (state.duplicatesOnly === duplicatesOnly) return;
-      state.duplicatesOnly = duplicatesOnly;
-      updateDuplicateFilesButton();
-      state.selectedIds.clear();
-      updateEditBar();
-      scrollToItemsTop();
-      syncBrowseUrl('push');
-      loadItems();
-    });
-  }
-  const archiveTriageToggle = $('#archiveTriageToggle');
-  if (archiveTriageToggle) {
-    archiveTriageToggle.addEventListener('click', e => {
-      const btn = e.target instanceof Element ? e.target.closest('[data-triage]') : null;
-      if (!btn || !archiveTriageToggle.contains(btn)) return;
-      const triage = btn.dataset.triage || 'all';
-      if (state.activeTriage === triage) return;
-      state.activeTriage = triage;
-      syncArchiveTriageToggle();
-      state.selectedIds.clear();
-      updateEditBar();
-      scrollToItemsTop();
-      syncBrowseUrl('push');
-      loadItems();
-    });
-  }
+    renderGrid();
+  }]]);
+  bindDelegated('#desktopRatioToggle', 'click', [
+    ['button[data-card-ratio]', btn => setCardRatio(btn.dataset.cardRatio, true)],
+  ]);
+
   const gridContainer = $('#gridContainer');
   const scrollTopBtn = $('#scrollTopBtn');
   if (gridContainer) {
-    gridContainer.addEventListener('scroll', maybeLoadMoreOnScroll, {passive: true});
+    gridContainer.addEventListener('scroll', maybeLoadMoreOnScroll, { passive: true });
     if (scrollTopBtn) {
       const activeScrollTarget = () => state.mode === 'moves' ? $('#movePanel') : gridContainer;
-      let lastScrollTopShow = null;
-      const syncScrollTopVisibility = () => {
+      let lastShow = null;
+      const syncScrollTop = () => {
         const scroller = activeScrollTarget();
         const show = Boolean(scroller && scroller.scrollTop > 360);
-        if (lastScrollTopShow === show && scrollTopBtn.hidden === !show && scrollTopBtn.classList.contains('visible') === show) return;
-        lastScrollTopShow = show;
+        if (lastShow === show && scrollTopBtn.hidden === !show
+            && scrollTopBtn.classList.contains('visible') === show) return;
+        lastShow = show;
         scrollTopBtn.hidden = !show;
         scrollTopBtn.classList.toggle('visible', show);
       };
-      gridContainer.addEventListener('scroll', syncScrollTopVisibility, {passive: true});
-      const movePanel = $('#movePanel');
-      if (movePanel) {
-        movePanel.addEventListener('scroll', syncScrollTopVisibility, {passive: true});
-      }
-      scrollTopBtn.addEventListener('click', () => {
-        const scroller = activeScrollTarget();
-        if (scroller) scroller.scrollTo({top: 0, behavior: 'smooth'});
-      });
+      gridContainer.addEventListener('scroll', syncScrollTop, { passive: true });
+      bindOn('#movePanel', 'scroll', syncScrollTop, { passive: true });
+      scrollTopBtn.addEventListener('click', () => activeScrollTarget()?.scrollTo({ top: 0, behavior: 'smooth' }));
     }
   }
-  window.addEventListener('scroll', maybeLoadMoreOnScroll, {passive: true});
+  window.addEventListener('scroll', maybeLoadMoreOnScroll, { passive: true });
+
   $('#scanFolderBtn').addEventListener('click', async () => {
-    if (!state.currentArtist || !isCurrentScanScopeActive() || isActionBusy('scan-context')) return;
-    setActionBusy('scan-context', '', true);
-    const isFolderScan = Boolean(state.activeFolder);
-    const params = new URLSearchParams();
-    params.set('artist_id', state.currentArtist.id);
+    if (!state.currentArtist || !isCurrentScanScopeActive()) return;
+    const isFolder = Boolean(state.activeFolder);
+    const params = new URLSearchParams({ artist_id: state.currentArtist.id });
     if (state.activeFolder) params.set('folder', state.activeFolder);
-    try {
+    await runBusyAction('scan-context', async () => {
       const r = await API.post('/api/scan/folder?' + params.toString());
-      if (r.ok) toast(isFolderScan ? '文件夹扫描已启动' : '画师扫描已启动', 'success');
+      if (r.ok) toast(isFolder ? '文件夹扫描已启动' : '画师扫描已启动', 'success');
       else toast(r.message || '扫描已在运行', 'error');
-    } catch (e) {
-      // 409: another scan or file operation owns the slot.
-      if (e && e.status === 409) {
-        toast('扫描已在运行', 'error');
-      } else {
-        toast(isFolderScan ? '启动文件夹扫描失败' : '启动画师扫描失败', 'error');
-      }
-    } finally {
-      setActionBusy('scan-context', '', false);
-    }
+    }, {
+      silentAbort: false,
+      onError: e => toast(
+        e?.status === 409 ? '扫描已在运行' : (isFolder ? '启动文件夹扫描失败' : '启动画师扫描失败'),
+        'error',
+      ),
+    });
   });
-
-  const maintenanceBtn = $('#maintenanceBtn');
-  if (maintenanceBtn) {
-    maintenanceBtn.addEventListener('click', () => {
-      const nextMode = state.mode === 'moves' ? 'browse' : 'moves';
-      // Edit mode belongs to the browse grid; the maintenance panel has
-      // nothing to select, so leaving for it ends the session instead of
-      // stranding the check marks behind it.
-      if (nextMode === 'moves') setEditMode(false);
-      applyMode(nextMode);
-      syncBrowseUrl('push');
-    });
-  }
-
-  const browseReturnBtn = $('#browseReturnBtn');
-  if (browseReturnBtn) {
-    browseReturnBtn.addEventListener('click', () => {
-      const returnTarget = state.returnToView || 'downloads';
-      state.returnToView = null;
-      state.maintenanceView = returnTarget;
-      updateBrowseReturnButton();
-      applyMode('moves');
-      setMaintenanceView(returnTarget);
-      syncBrowseUrl('push');
-    });
-  }
-
-  const desktopViewToggle = $('#desktopViewToggle');
-  if (desktopViewToggle) {
-    desktopViewToggle.addEventListener('click', e => {
-      const btn = e.target instanceof Element ? e.target.closest('button[data-view]') : null;
-      if (!btn || !desktopViewToggle.contains(btn)) return;
-      $$('#desktopViewToggle button').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      $$('#desktopViewToggle button').forEach(b => b.setAttribute('aria-pressed', b === btn ? 'true' : 'false'));
-      state.view = btn.dataset.view;
-      syncBrowseUrl('push');
-      renderGrid();
-    });
-  }
-
-  const desktopRatioToggle = $('#desktopRatioToggle');
-  if (desktopRatioToggle) {
-    desktopRatioToggle.addEventListener('click', e => {
-      const btn = e.target instanceof Element ? e.target.closest('button[data-card-ratio]') : null;
-      if (!btn || !desktopRatioToggle.contains(btn)) return;
-      setCardRatio(btn.dataset.cardRatio, true);
-    });
-  }
-
-  $('#scanBtn').addEventListener('click', startFullScan);
-  $('#emptyScanBtn').addEventListener('click', startFullScan);
-  const emptySelectArtistBtn = $('#emptySelectArtistBtn');
-  if (emptySelectArtistBtn) {
-    emptySelectArtistBtn.addEventListener('click', e => {
-      // Keep the open dropdown from the same click; document click would
-      // otherwise see a target outside #artistPicker and close it immediately.
-      e.preventDefault();
-      e.stopPropagation();
-      focusArtistPicker();
-    });
-  }
 
   $('#stopScanBtn').addEventListener('click', async () => {
     if (isBatchArchiveExtracting()) {
@@ -796,254 +852,32 @@ export function bindEvents() {
       toast(t('正在停止批量解压，当前压缩包完成后将中断队列'), 'info');
       return;
     }
-    if (isActionBusy('scan-stop')) return;
-    setActionBusy('scan-stop', '', true);
-    try {
+    await runBusyAction('scan-stop', async () => {
       const r = await API.post('/api/scan/stop');
-      if (r.ok) toast('正在停止扫描', 'success');
-      else toast(r.message || '停止失败', 'error');
-    } catch (e) {
-      toast('停止失败', 'error');
-    } finally {
-      setActionBusy('scan-stop', '', false);
-    }
+      toast(r.ok ? '正在停止扫描' : (r.message || '停止失败'), r.ok ? 'success' : 'error');
+    }, { silentAbort: false, errorToast: '停止失败' });
   });
-
 
   bindEditbarEvents();
-  const maintenanceGuideDialogEl = $('#maintenanceGuideDialog');
-  if (maintenanceGuideDialogEl) {
-    $('#maintenanceGuideOpenBtn')?.addEventListener('click', () => {
-      if (typeof maintenanceGuideDialogEl.showModal === 'function') maintenanceGuideDialogEl.showModal();
-    });
-    $('#maintenanceGuideCloseBtn')?.addEventListener('click', () => {
-      if (maintenanceGuideDialogEl.open) maintenanceGuideDialogEl.close();
-    });
-    bindModalDialog(maintenanceGuideDialogEl);
-  }
-  if (state.mode === 'moves') {
-    ensureMaintenanceEventsBound().catch(e => {
-      if (!isAbortError(e)) toast('维护页面刷新失败：' + (e.message || e), 'error');
-    });
-  }
+  bindMaintenanceGuideDialogIfPresent(document);
+  if (state.mode === 'moves') ensureMaintenanceEventsBound().catch(toastMaintenanceRefreshError);
 
-  // The tag picker's panel handler rewrites its innerHTML while handling a
-  // selection, which detaches the clicked option before this bubble-phase
-  // check runs — contains(detachedNode) is false, so every selection used to
-  // read as an outside click and slammed the picker shut. Capture the
-  // containment verdict first: capture runs before the panel handler.
-  let clickInsideEditTagPicker = false;
-  // `Node.contains` throws for a non-node target (a synthetic event, or a
-  // detached text node), and this runs in a capture listener ahead of every
-  // other handler. Compare defensively so one odd event cannot break the whole
-  // click pipeline.
-  const clickWithin = (el, target) => Boolean(el && target && typeof el.contains === 'function' && el.contains(target));
+  let inEditTagPicker = false;
+  const within = (el, target) => Boolean(el && target && el.contains?.(target));
   document.addEventListener('click', e => {
-    clickInsideEditTagPicker = clickWithin($('#editTagPicker'), e.target) || clickWithin($('#editTagPickerSummary'), e.target);
+    inEditTagPicker = within($('#editTagPicker'), e.target) || within($('#editTagPickerSummary'), e.target);
   }, true);
   document.addEventListener('click', e => {
-    if (!clickInsideEditTagPicker && !clickWithin($('#editTagPicker'), e.target) && !clickWithin($('#editTagPickerSummary'), e.target)) {
-      closeEditTagPicker();
-    }
-    const artistPicker = $('#artistPicker');
-    const emptySelectArtist = $('#emptySelectArtistBtn');
-    const clickedArtistChrome = Boolean(
-      (artistPicker && artistPicker.contains(e.target))
-      || (emptySelectArtist && emptySelectArtist.contains(e.target))
-    );
-    if (!clickedArtistChrome) {
+    if (!inEditTagPicker && !within($('#editTagPicker'), e.target)
+        && !within($('#editTagPickerSummary'), e.target)) closeEditTagPicker();
+    if (!within($('#artistPicker'), e.target) && !within($('#emptySelectArtistBtn'), e.target)) {
       closeArtistDropdown();
     }
-    if (!$('#searchControl').contains(e.target)) {
-      closeSearchOptions();
-    }
-  });
-  document.addEventListener('keydown', e => {
-    if (e.key === 'Control' || e.key === 'Meta') state.selectionModifierDown = true;
-    if (e.key === 'Escape' && closeTopmostOverlay()) {
-      e.preventDefault();
-      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
-    }
-    if ((e.key === 't' || e.key === 'T') && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      const activeEl = document.activeElement;
-      const tag = activeEl ? activeEl.tagName : '';
-      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !activeEl?.isContentEditable && !globalDeleteShortcutBlocked()) {
-        e.preventDefault();
-        toggleTheme();
-      }
-    }
-    if ((e.key === 'k' || e.key === 'K') && (e.ctrlKey || e.metaKey) && !e.altKey) {
-      const activeEl = document.activeElement;
-      const tag = activeEl ? activeEl.tagName : '';
-      const lightboxEl = $('#lightbox');
-      const lightboxOpen = Boolean(lightboxEl && lightboxEl.style?.display === 'flex' && !lightboxEl.classList?.contains('is-closing'));
-      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !activeEl?.isContentEditable && !lightboxOpen && !globalDeleteShortcutBlocked()) {
-        const searchInput = $('#searchInput');
-        if (searchInput && !searchInput.disabled) {
-          e.preventDefault();
-          searchInput.focus();
-          searchInput.select?.();
-        }
-      }
-    }
-    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
-      const activeEl = document.activeElement;
-      const tag = activeEl ? activeEl.tagName : '';
-      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !activeEl?.isContentEditable && !globalDeleteShortcutBlocked() && state.mode !== 'moves') {
-        const searchInput = $('#searchInput');
-        if (searchInput && !searchInput.disabled) {
-          e.preventDefault();
-          searchInput.focus();
-          searchInput.select?.();
-        }
-      }
-    }
-    if ((e.key === 'e' || e.key === 'E') && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
-      const activeEl = document.activeElement;
-      const tag = activeEl ? activeEl.tagName : '';
-      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !activeEl?.isContentEditable && !globalDeleteShortcutBlocked() && state.mode !== 'moves') {
-        e.preventDefault();
-        setEditMode(!(state.editMode || state.selectedIds.size > 0));
-      }
-    }
-    if ((e.key === 'a' || e.key === 'A') && (e.ctrlKey || e.metaKey) && !e.altKey) {
-      const activeEl = document.activeElement;
-      const tag = activeEl ? activeEl.tagName : '';
-      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !activeEl?.isContentEditable && state.mode !== 'moves' && !globalDeleteShortcutBlocked()) {
-        const selectAllBtn = $('#editSelectAllBtn');
-        if (selectAllBtn && typeof selectAllBtn.click === 'function' && (state.editMode || state.selectedIds.size > 0 || (state.allItems && state.allItems.length > 0))) {
-          e.preventDefault();
-          selectAllBtn.click();
-        }
-      }
-    }
-    if ((e.key === 'Delete' || e.key === 'Backspace') && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      const activeEl = document.activeElement;
-      const tag = activeEl ? activeEl.tagName : '';
-      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !activeEl?.isContentEditable && state.mode !== 'moves' && !globalDeleteShortcutBlocked()) {
-        if (state.selectedIds.size > 0 && !state.readOnlyMode) {
-          e.preventDefault();
-          deleteSelectedMediaItems();
-        }
-      }
-    }
-    if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
-      const activeEl = document.activeElement;
-      const tag = activeEl ? activeEl.tagName : '';
-      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !activeEl?.isContentEditable && state.mode !== 'moves' && !globalDeleteShortcutBlocked()) {
-        if (state.selectedIds.size > 0 && state.currentArtist && !state.readOnlyMode) {
-          e.preventDefault();
-          openItemMoveFolderDialog();
-        }
-      }
-    }
-    if ((e.key === 'd' || e.key === 'D') && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      const activeEl = document.activeElement;
-      const tag = activeEl ? activeEl.tagName : '';
-      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !activeEl?.isContentEditable && state.mode !== 'moves' && !globalDeleteShortcutBlocked()) {
-        if (state.selectedIds.size > 0 && state.currentArtist && !state.readOnlyMode) {
-          e.preventDefault();
-          repeatLastBundleSelectedItems();
-        }
-      }
-    }
-    if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      const activeEl = document.activeElement;
-      const tag = activeEl ? activeEl.tagName : '';
-      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !activeEl?.isContentEditable && !globalDeleteShortcutBlocked()) {
-        const guideDialog = $('#maintenanceGuideDialog');
-        if (guideDialog && typeof guideDialog.showModal === 'function' && !guideDialog.open) {
-          e.preventDefault();
-          guideDialog.showModal();
-        }
-      }
-    }
-    // Focus trap for open filter drawer / lightbox dialogs.
-    if (e.key === 'Tab' && !hasOpenModalDialog()) {
-      const lightboxEl = $('#lightbox');
-      const lightboxOpen = Boolean(lightboxEl && lightboxEl.style?.display === 'flex' && !lightboxEl.classList?.contains('is-closing'));
-      const trapRoot = state.filterDrawerOpen
-        ? $('#filterSidebar')
-        : (lightboxOpen ? lightboxEl : null);
-      if (trapRoot) {
-        const focusables = [...trapRoot.querySelectorAll(
-          'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),video[controls],[tabindex]:not([tabindex="-1"])'
-        )].filter(el => !el.hasAttribute('inert') && el.offsetParent !== null);
-        if (focusables.length) {
-          const first = focusables[0];
-          const last = focusables[focusables.length - 1];
-          if (e.shiftKey && document.activeElement === first) {
-            e.preventDefault();
-            last.focus();
-          } else if (!e.shiftKey && document.activeElement === last) {
-            e.preventDefault();
-            first.focus();
-          } else if (!trapRoot.contains(document.activeElement)) {
-            e.preventDefault();
-            first.focus();
-          }
-        }
-      }
-    }
-  });
-  document.addEventListener('keyup', e => {
-    if (e.key === 'Control' || e.key === 'Meta') state.selectionModifierDown = e.ctrlKey || e.metaKey;
-  });
-  window.addEventListener('blur', () => {
-    state.selectionModifierDown = false;
+    if (!$('#searchControl').contains(e.target)) closeSearchOptions();
   });
 
-  $('#lightbox').addEventListener('click', e => {
-    if (consumeLightboxJustPanned()) return;
-    const eventTarget = e.target;
-    const closeButton = eventTarget instanceof Element ? eventTarget.closest('.close') : null;
-    if (eventTarget === $('#lightbox') || eventTarget === $('#lightboxStage') || (closeButton && $('#lightbox').contains(closeButton))) {
-      if (!closeButton && closeLightboxInlineEditors()) return;
-      closeLightbox();
-    }
-  });
-  $('#lightbox').addEventListener('wheel', onLightboxWheel, {passive: false});
-  const lightboxImg = $('#lightboxImg');
-  lightboxImg.addEventListener('dragstart', e => e.preventDefault());
-  lightboxImg.addEventListener('pointerdown', startLightboxPan);
-  lightboxImg.addEventListener('pointermove', moveLightboxPan);
-  lightboxImg.addEventListener('pointerup', stopLightboxPan);
-  lightboxImg.addEventListener('pointercancel', stopLightboxPan);
-  lightboxImg.addEventListener('dblclick', e => {
-    e.stopPropagation();
-    setLightboxZoom(state.lightboxZoom > 1 ? 1 : LIGHTBOX_DOUBLE_CLICK_ZOOM);
-  });
-  $('#lightboxDownloadBtn').addEventListener('click', e => {
-    e.stopPropagation();
-  });
-  $('#lightboxFavoriteBtn').addEventListener('click', e => {
-    e.stopPropagation();
-    const favId = parseInt(e.currentTarget.dataset.favorite);
-    const item = itemsByIdMap().get(favId) || (state.allItems || []).find(row => row.id === favId);
-    toggleItemFavorite(item);
-  });
-  const deleteBtn = $('#lightboxDeleteBtn');
-  if (deleteBtn) {
-    deleteBtn.addEventListener('click', e => {
-      e.stopPropagation();
-      onLightboxDelete(deleteBtn);
-    });
-  }
-  const infoToggleBtn = $('#lightboxInfoToggleBtn');
-  if (infoToggleBtn) {
-    infoToggleBtn.addEventListener('click', e => {
-      e.stopPropagation();
-      toggleLightboxCaption();
-    });
-  }
-  $('#lightbox .prev').addEventListener('click', e => {
-    e.stopPropagation();
-    moveLightbox(-1);
-  });
-  $('#lightbox .next').addEventListener('click', e => {
-    e.stopPropagation();
-    moveLightbox(1);
-  });
+  bindGlobalShortcuts();
+  bindLightboxControls();
   bindArtistLinks();
   bindArtistProfileLinks();
   bindArchiveModal();
@@ -1056,7 +890,7 @@ export function bindEvents() {
     closeNamingMigration: () => { closeNamingMigration(); },
     closeErrorArtistsDialog,
     closeArtistLinksDialog,
-    handleLightboxEscape: () => { return handleLightboxEscape(); },
+    handleLightboxEscape: () => handleLightboxEscape(),
     closeFilterDrawer,
     closeEditTagPicker,
     closeArtistDropdown,
@@ -1065,9 +899,3 @@ export function bindEvents() {
     exitEditMode: () => setEditMode(false),
   });
 }
-
-// Late imports closing remaining cycles; every use is inside a function body.
-import { maybeLoadMoreOnScroll as runMaybeLoadMoreOnScroll, isCurrentScanScopeActive } from './views/sidebar.js';
-import { toggleItemFavorite } from './views/grid.js';
-import { focusArtistPicker, renderArtistDropdown, moveArtistDropdownActive, moveArtistDropdownToEdge, selectFirstArtistResult } from './router.js';
-import { isActionBusy, setActionBusy } from './store.js';
